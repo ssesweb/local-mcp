@@ -7019,6 +7019,10 @@ test("Issue #6: cloudflare_auth verification failure, registration timeout, stal
       "      process.exit(0);",
       "    }",
       '    if (args.includes("run")) {',
+      '      if (args[args.indexOf("--protocol") + 1] !== "auto") {',
+      '        process.stderr.write("TLS handshake with edge error: EOF (HTTP/2 blocked)\\n");',
+      '        process.exit(1);',
+      '      }',
       "      if (process.env.__FAKE_CF_PID_FILE) {",
       '        fs.writeFileSync(process.env.__FAKE_CF_PID_FILE, String(process.pid), "utf8");',
       "      }",
@@ -7083,6 +7087,8 @@ test("Issue #6: cloudflare_auth verification failure, registration timeout, stal
       () => manager.connectAndVerifyTunnel("cloudflare_auth", manager.generation, 14078, "test-secret"),
       /502 Bad Gateway/
     );
+    const tunnelConfig = await readFile(path.join(manager.artifactDir, "cf-auth-session.yml"), "utf8");
+    assert.match(tunnelConfig, /^protocol: auto\r?$/m);
     const failedVerifyPid = Number.parseInt(await readFile(pidFile, "utf8"), 10);
     assert.ok(Number.isFinite(failedVerifyPid) && failedVerifyPid > 0);
     assert.equal(await waitForPidDead(failedVerifyPid), true, "Orphan cloudflared must be killed when verifyPublicEndpoint fails");

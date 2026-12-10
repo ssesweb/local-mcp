@@ -43,6 +43,7 @@ const {
 } = require("./tunnel-subdomain.cjs");
 
 const execFileAsync = promisify(execFile);
+const CLOUDFLARE_TUNNEL_PROTOCOL = "auto";
 
 const UPDATE_SOURCES = [
   "https://api.github.com/repos/ssesweb/local-mcp/releases/latest",
@@ -4224,7 +4225,7 @@ class RuntimeManager extends EventEmitter {
     const yml = [
       `tunnel: ${tunnelId}`,
       `credentials-file: ${credFile.replace(/\\/g, "/")}`,
-      "protocol: http2",
+      `protocol: ${CLOUDFLARE_TUNNEL_PROTOCOL}`,
       "no-autoupdate: true",
       "ingress:",
       `  - hostname: ${hostname}`,
@@ -4252,7 +4253,7 @@ class RuntimeManager extends EventEmitter {
 
       child = spawn(
         cfBin,
-        ["tunnel", "--config", cfgPath, "--protocol", "http2", "--no-autoupdate", "--metrics", `127.0.0.1:${metricsPort}`, "run"],
+        ["tunnel", "--config", cfgPath, "--protocol", CLOUDFLARE_TUNNEL_PROTOCOL, "--no-autoupdate", "--metrics", `127.0.0.1:${metricsPort}`, "run"],
         {
           cwd: this.dataDir,
           env: cfEnv,
@@ -4405,7 +4406,7 @@ class RuntimeManager extends EventEmitter {
 
       child = spawn(
         cfBin,
-        ["tunnel", "--url", localUrl, "--protocol", "http2", "--no-autoupdate", "--metrics", `127.0.0.1:${metricsPort}`],
+        ["tunnel", "--url", localUrl, "--protocol", CLOUDFLARE_TUNNEL_PROTOCOL, "--no-autoupdate", "--metrics", `127.0.0.1:${metricsPort}`],
         {
           cwd: this.dataDir,
           env: buildCleanTunnelEnv(),
