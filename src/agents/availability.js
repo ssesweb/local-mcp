@@ -508,6 +508,50 @@ export function inspectZCodeCliAuth({ home = os.homedir(), env = process.env } =
   return { configured: true, loggedIn: true, reason: "ok" };
 }
 
+// Read only scalar strings needed for Codex auth; never execute config or the CLI.
+function readCodexProviderConfig(codexHome) {
+  const sections = new Map([["[]", new Map()]]);
+  let section = sections.get("[]");
+  let multiline = "";
+  const decode = (value) => value.startsWith("'") ? value.slice(1, -1) : JSON.parse(value);
+  try {
+    for (const line of readTextSafe(path.join(codexHome, "config.toml")).split(/\r?\n/)) {
+      if (multiline) {
+        if (line.includes(multiline)) multiline = "";
+        continue;
+      }
+      const longString = line.match(/^[^#=]+\s*=\s*("""|''')/);
+      if (longString) {
+        if (!line.slice(longString[0].length).includes(longString[1])) multiline = longString[1];
+        continue;
+      }
+      const header = line.match(/^\s*\[([^\]]+)\]\s*(?:#.*)?$/);
+      if (header) {
+        const keyPattern = /"(?:[^"\\]|\\.)*"|'[^']*'|[A-Za-z0-9_-]+/g;
+        const parts = header[1].match(keyPattern) || [];
+        const separators = header[1].replace(keyPattern, "").replace(/\s/g, "");
+        if (!parts.length || separators !== ".".repeat(parts.length - 1)) return null;
+        const key = JSON.stringify(parts.map((part) => /^["']/.test(part) ? decode(part) : part));
+        if (!sections.has(key)) sections.set(key, new Map());
+        section = sections.get(key);
+        continue;
+      }
+      if (line.trimStart().startsWith("[")) {
+        section = null;
+        continue;
+      }
+      const scalar = line.match(/^\s*([A-Za-z0-9_-]+)\s*=\s*("(?:[^"\\]|\\.)*"|'[^']*')\s*(?:#.*)?$/);
+      if (scalar && section) section.set(scalar[1], decode(scalar[2]));
+    }
+    const root = sections.get("[]");
+    const profile = sections.get(JSON.stringify(["profiles", root.get("profile")]));
+    const provider = profile?.get("model_provider") ?? root.get("model_provider");
+    return provider ? sections.get(JSON.stringify(["model_providers", provider])) : null;
+  } catch {
+    return null;
+  }
+}
+
 export function inspectCodexAuth({ home = os.homedir(), env = process.env } = {}) {
   if (hasNonEmptyString(env?.OPENAI_API_KEY) || hasNonEmptyString(env?.CODEX_API_KEY)) {
     return { loggedIn: true, reason: "env_api_key" };
@@ -530,6 +574,14 @@ export function inspectCodexAuth({ home = os.homedir(), env = process.env } = {}
     ) {
       return { loggedIn: true, reason: "auth_json" };
     }
+  }
+  const provider = readCodexProviderConfig(codexHome);
+  if (hasNonEmptyString(provider?.get("experimental_bearer_token"))) {
+    return { loggedIn: true, reason: "provider_bearer_token" };
+  }
+  const envKey = provider?.get("env_key");
+  if (hasNonEmptyString(envKey) && hasNonEmptyString(env?.[envKey])) {
+    return { loggedIn: true, reason: "provider_env_key" };
   }
   return { loggedIn: false, reason: "no_credentials" };
 }

@@ -7187,6 +7187,74 @@ test("Issue #6: cloudflare_auth verification failure, registration timeout, stal
   }
 });
 
+test("Codex custom provider credentials make the CLI ready without executing auth commands", async t => {
+  const { inspectCodexAuth } = await import("../src/agents/availability.js");
+  const home = await temporary(t);
+  const codexHome = path.join(home, "custom-codex-home");
+  await mkdir(codexHome, { recursive: true });
+  await writeFile(path.join(codexHome, "auth.json"), JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: null }));
+  const binDir = path.join(home, "bin");
+  await mkdir(binDir);
+  const bin = path.join(binDir, process.platform === "win32" ? "codex.cmd" : "codex");
+  await writeFile(bin, "must never be executed");
+  const env = { PATH: binDir, CODEX_HOME: codexHome, LOCALMCP_DISABLE_EVERYTHING_PROBE: "1" };
+  const spawnCalls = [];
+  const configPath = path.join(codexHome, "config.toml");
+  const providerConfig = (fields) => `model_provider = "custom"\n[model_providers.custom]\n${fields}\n`;
+  const cases = [
+    ["inline bearer token", providerConfig('experimental_bearer_token = "fixture#token" # comment'), {}, true],
+    ["provider env key", providerConfig('env_key = "CUSTOM_CODEX_KEY"'), { CUSTOM_CODEX_KEY: "fixture-key" }, true],
+    ["missing provider env key", providerConfig('env_key = "CUSTOM_CODEX_KEY"'), {}, false],
+    ["blank provider env key", providerConfig('env_key = "CUSTOM_CODEX_KEY"'), { CUSTOM_CODEX_KEY: "  " }, false],
+    ["empty bearer token", providerConfig('experimental_bearer_token = "  "'), {}, false],
+    ["URL is not a credential", providerConfig('base_url = "https://example.invalid/v1"'), {}, false],
+    ["inactive provider token", 'model_provider = "other"\n[model_providers.custom]\nexperimental_bearer_token = "fixture"', {}, false],
+    ["no selected provider", '[model_providers.custom]\nexperimental_bearer_token = "fixture"', {}, false],
+    ["commented token", providerConfig('# experimental_bearer_token = "fixture"'), {}, false],
+    ["nested table token", providerConfig('[model_providers.custom.http_headers]\nexperimental_bearer_token = "fixture"'), {}, false],
+    ["quoted provider and literal string", "model_provider = 'custom.provider'\n[model_providers.'custom.provider']\nexperimental_bearer_token = 'fixture'", {}, true],
+    ["selected profile", 'profile = "work"\n[profiles.work]\nmodel_provider = "custom"\n[model_providers.custom]\nexperimental_bearer_token = "fixture"', {}, true],
+    ["profile overrides provider", 'profile = "work"\nmodel_provider = "custom"\n[profiles.work]\nmodel_provider = "other"\n[model_providers.custom]\nexperimental_bearer_token = "fixture"', {}, false],
+    ["multiline text is not config", 'description = """\nmodel_provider = "custom"\n[model_providers.custom]\nexperimental_bearer_token = "fixture"\n"""', {}, false],
+    ["auth.json API key", "", {}, true, { OPENAI_API_KEY: "fixture" }],
+    ["auth.json OAuth token", "", {}, true, { tokens: { access_token: "fixture" } }],
+    ["environment API key", "", { OPENAI_API_KEY: "fixture" }, true],
+  ];
+  for (const [label, config, extraEnv, expected, auth] of cases) {
+    await writeFile(configPath, config);
+    await writeFile(path.join(codexHome, "auth.json"), JSON.stringify(auth || { auth_mode: "apikey", OPENAI_API_KEY: null }));
+    const probeEnv = { ...env, ...extraEnv };
+    assert.equal(inspectCodexAuth({ home, env: probeEnv }).loggedIn, expected, label);
+    const adapter = createCodexAdapter({
+      findBin: () => bin,
+      homeDir: home,
+      env: probeEnv,
+      probeQueue: () => { throw new Error("auth precheck must not execute the CLI"); },
+      spawnCli: (opts) => { spawnCalls.push(opts); return { pid: process.pid }; },
+    });
+    const probe = adapter.probe();
+    assert.equal(probe.available, expected, label);
+    assert.equal(probe.cliReady, expected, label);
+    assert.equal(probe.issue, expected ? null : "not_logged_in", label);
+    if (label === "inline bearer token") {
+      const hub = createAgentHub({
+        baseDir: path.join(home, "hub"),
+        defaultCwd: home,
+        homeDir: home,
+        providers: new Map([["codex", adapter]]),
+      });
+      try {
+        const created = await hub.dispatchTask({ engine: "codex", prompt: "fixture", cwd: home });
+        assert.equal(created.transport, "codex_exec");
+        assert.equal(spawnCalls.length, 1);
+        assert.ok(spawnCalls[0].args.includes("fixture"));
+      } finally {
+        await hub.close();
+      }
+    }
+  }
+});
+
 test("Auth availability prechecks: ZCode v2/runner-home/cli priority, consistent available=false blocking in hub.dispatchTask, and zero-execution checks for DSH/Codex/WorkBuddy/OpenCode/Gemini", async t => {
   const {
     inspectZCodeCliAuth,
