@@ -14341,3 +14341,43 @@ test("cloudflare_auth fast reconnect skips list/create/route, invalidates delete
 
 
 
+
+test("Linux locate search reports truncation so pattern matches past the cap fall back to the walk", async t => {
+  if (process.platform === "win32") return;
+  const { searchViaLocate } = await import("../src/core/fast-search.js");
+  const dir = await realpath(await temporary(t));
+  const names = [];
+  for (let i = 1; i <= 12; i += 1) {
+    const name = `file-${String(i).padStart(2, "0")}.txt`;
+    names.push(name);
+    await writeFile(path.join(dir, name), "x\n");
+  }
+  // Fake plocate: honors -l and prints paths under the prefix in name order.
+  const fakeBin = path.join(dir, "fake-plocate");
+  await writeFile(fakeBin, [
+    "#!/usr/bin/env node",
+    "const fs = require('node:fs');",
+    "const path = require('node:path');",
+    "const args = process.argv.slice(2);",
+    "let limit = Infinity; let prefix = '';",
+    "for (let i = 0; i < args.length; i += 1) {",
+    "  if (args[i] === '-l') limit = Number(args[i + 1]);",
+    "  if (args[i] === '--') prefix = args[i + 1];",
+    "}",
+    "const root = prefix.replace(/\\/$/, '');",
+    "const entries = fs.readdirSync(root).sort().map((name) => path.join(root, name));",
+    "process.stdout.write(entries.slice(0, limit).join('\\n') + '\\n');",
+    "",
+  ].join("\n"));
+  await chmod(fakeBin, 0o755);
+
+  const capped = await searchViaLocate({ rootDir: dir, fetchLimit: 5, bin: fakeBin });
+  assert.ok(capped, "locate result expected");
+  assert.equal(capped.rawFetchedCount, 5);
+  assert.ok(capped.rawTotal > capped.rawFetchedCount, "truncation must be visible to the caller");
+  assert.equal(capped.items.length, 5);
+
+  const complete = await searchViaLocate({ rootDir: dir, fetchLimit: 50, bin: fakeBin });
+  assert.ok(complete, "locate result expected");
+  assert.equal(complete.rawTotal, complete.rawFetchedCount);
+});
