@@ -794,16 +794,20 @@ function detectLinuxLocateBin() {
   return "";
 }
 
-async function searchViaLocate({ rootDir, fileType = "file", fetchLimit }) {
-  const bin = detectLinuxLocateBin();
+export async function searchViaLocate({ rootDir, fileType = "file", fetchLimit, bin = detectLinuxLocateBin() }) {
   if (!bin) return null;
   const prefix = rootDir.endsWith("/") ? rootDir : `${rootDir}/`;
   try {
-    const { stdout } = await execFileAsync(bin, ["-i", "-l", String(fetchLimit), "--", prefix], {
+    // Ask for one extra row so truncation is detectable: locate filters by
+    // path prefix only, while pattern/extension/time filters run afterwards.
+    // Without the extra row a capped result looked complete (rawTotal equaled
+    // the fetched count) and matches past the cap were silently lost.
+    const { stdout } = await execFileAsync(bin, ["-i", "-l", String(fetchLimit + 1), "--", prefix], {
       maxBuffer: 16 * 1024 * 1024,
       timeout: 4000,
     });
-    const lines = stdout.split(/\r?\n/).filter(Boolean);
+    const allLines = stdout.split(/\r?\n/).filter(Boolean);
+    const lines = allLines.slice(0, fetchLimit);
     const items = [];
     for (const line of lines) {
       if (!isPathInside(rootDir, line)) continue;
@@ -818,7 +822,7 @@ async function searchViaLocate({ rootDir, fileType = "file", fetchLimit }) {
       engine: path.basename(bin),
       paths: items.map((entry) => entry.fullPath),
       items,
-      rawTotal: lines.length,
+      rawTotal: allLines.length,
       rawFetchedCount: lines.length,
       authoritativeZero: false,
       engineSortedBy: null,
@@ -929,7 +933,7 @@ export async function fastSearchCandidateFiles({
   if (rawWasTruncated) {
     const hasUnpushedFilter = maxDepth !== null
       || (raw.engine === "everything" && hasTimeFilter)
-      || (raw.engine !== "everything" && raw.engine !== "mdfind" && (hasTimeFilter || normalizedExtensions.length > 0));
+      || (raw.engine !== "everything" && raw.engine !== "mdfind" && (hasTimeFilter || normalizedExtensions.length > 0 || Boolean(pattern)));
     const sortUnreliable = needsFullSort && (
       raw.engineSortedBy !== sortBy
       || (sortBy === "ctime" && rawItems.some((item) => !Number.isFinite(item.birthtimeMs)))
