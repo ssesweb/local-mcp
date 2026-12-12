@@ -4668,6 +4668,7 @@ export default function App() {
                       </div>
                     </div>
                     <div className="flex flex-col divide-y divide-border px-4">
+                      <DeviceIconPicker lang={state.settings.language || "auto"} />
                       <div className="flex h-12 items-center justify-between gap-3">
                         <span className="text-[14px] text-foreground">{dCopy.settings.languageLabel}</span>
                         <div className="inline-grid h-8 shrink-0 grid-flow-col auto-cols-[64px] items-center rounded-[2px] border border-border bg-muted/40 p-0.5">
@@ -4745,7 +4746,6 @@ export default function App() {
                           ))}
                         </div>
                       </div>
-                      <DeviceIconPicker lang={state.settings.uiLanguage || "auto"} />
                     </div>
                   </div>
 
