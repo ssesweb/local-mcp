@@ -1,6 +1,6 @@
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import { childEnvironment, platformLabel } from "../core/config.js";
 import { buildDefaultHints, discoverLocalSkills, loadGuideState } from "../core/context-discovery.js";
 import { CONTROL_SECURITY_SCHEMES, okResult, toolMeta, truncateText } from "../core/protocol.js";
+import { buildRemoteWorkbenchLinks } from "../core/remote-links.js";
 import {
   buildMcpRuntimeInfo,
   consumeJustUpdatedForMcp,
@@ -306,7 +307,184 @@ export async function runPosixShell(script, { config, cwd, timeoutMs, env = {} }
   };
 }
 
-export function createSystemTools({ config, auth, agentHub = null, getToolMeta = null, onToolsChanged = null }) {
+const PUBLIC_DIAG_HOSTS = new Set([
+  "github.com",
+  "api.github.com",
+  "www.npmjs.com",
+  "npmjs.com",
+  "skillhub.tencent.com",
+  "clawhub.ai",
+  "x.com",
+  "localhost",
+  "127.0.0.1",
+]);
+
+function escapeRegExp(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function sanitizeDiagnosticText(raw, { config = null } = {}) {
+  let out = String(raw ?? "");
+  if (!out) return "";
+
+  const home = os.homedir();
+  const userName = (() => {
+    try {
+      return os.userInfo()?.username || "";
+    } catch {
+      return "";
+    }
+  })();
+
+  const secretValues = [
+    config?.state?.secretKey,
+    process.env.SECRET_KEY,
+    process.env.FRP_AUTH_TOKEN,
+    process.env.CLOUDFLARE_API_TOKEN,
+  ]
+    .map((v) => String(v || "").trim())
+    .filter((v) => v.length >= 4);
+
+  for (const secret of secretValues) {
+    out = out.replace(new RegExp(escapeRegExp(secret), "gi"), "[REDACTED]");
+  }
+
+  for (const rawHost of [
+    process.env.CLOUDFLARE_HOSTNAME,
+    process.env.FRP_SERVER_ADDR,
+    process.env.FRP_CUSTOM_DOMAIN,
+  ]) {
+    const h = String(rawHost || "").trim();
+    if (h && h.length >= 4 && !PUBLIC_DIAG_HOSTS.has(h.toLowerCase())) {
+      out = out.replace(new RegExp(escapeRegExp(h), "gi"), "[REDACTED_DOMAIN]");
+    }
+  }
+
+  if (home) {
+    const variants = Array.from(new Set([home, home.replace(/\\/g, "/"), home.replace(/\//g, "\\")]));
+    for (const h of variants) {
+      if (h) out = out.replace(new RegExp(escapeRegExp(h), "gi"), "~");
+    }
+  }
+
+  out = out.replace(/(?:[A-Za-z]:)?(?:\\\\|\\|\/)(?:Users|home)(?:\\\\|\\|\/)[^\\\/\s"'`]+/g, "~");
+  if (userName && userName.length >= 2) {
+    out = out.replace(new RegExp(`(^|[^A-Za-z0-9_])${escapeRegExp(userName)}(?=$|[^A-Za-z0-9_])`, "g"), "$1<USER>");
+  }
+
+  out = out.replace(
+    /((?:secret-key|x-secret-key|authorization|bearer|api[_-]?key|token|password|passwd|csrf[_-]?token|cookie)[=: ]+)[^\s&"'`]+/gi,
+    "$1[REDACTED]"
+  );
+  out = out.replace(/\b(?:sk|pk|ghp|gho|ghu|ghs|xoxb|xoxp)-[A-Za-z0-9_-]{8,}\b/g, "[REDACTED]");
+  out = out.replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, "[REDACTED_EMAIL]");
+
+  out = out.replace(/https?:\/\/([^/\s"'`<>)]+)([^\s"'`<>)]*)/gi, (full, hostPort) => {
+    const host = String(hostPort || "").split(":")[0].toLowerCase();
+    return PUBLIC_DIAG_HOSTS.has(host) ? full : "[REDACTED_URL]";
+  });
+
+  return out;
+}
+
+function readAuditEntries({ audit = null, config = null } = {}) {
+  const entries = [];
+  const auditDir = String(config?.state?.auditDir || "").trim();
+  const files = auditDir
+    ? [path.join(auditDir, "actions.jsonl.1"), path.join(auditDir, "actions.jsonl")]
+    : [];
+
+  for (const file of files) {
+    if (!existsSync(file)) continue;
+    try {
+      const content = readFileSync(file, "utf8");
+      for (const line of content.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (parsed && typeof parsed === "object" && parsed.tool) {
+            entries.push(parsed);
+          }
+        } catch {}
+      }
+    } catch {}
+  }
+
+  if (entries.length === 0 && typeof audit?.recent === "function") {
+    for (const item of audit.recent(200) || []) {
+      if (item && typeof item === "object" && item.tool) {
+        entries.push(item);
+      }
+    }
+  }
+  return entries;
+}
+
+function buildAuditStats(entries, nowMs = Date.now()) {
+  const dayAgo = nowMs - 86_400_000;
+  let totalCalls = 0;
+  let last24hCalls = 0;
+  let okCount = 0;
+  let failCount = 0;
+  let durationSum = 0;
+  let durationCount = 0;
+  const byToolMap = new Map();
+
+  for (const e of entries) {
+    const toolName = String(e?.tool || "").trim();
+    if (!toolName) continue;
+    totalCalls += 1;
+    const ok = e.ok !== false;
+    if (ok) okCount += 1;
+    else failCount += 1;
+
+    const ts = e.time ? Date.parse(e.time) : NaN;
+    if (Number.isFinite(ts) && ts >= dayAgo && ts <= nowMs + 60_000) {
+      last24hCalls += 1;
+    }
+
+    const dur = Number(e.durationMs);
+    if (Number.isFinite(dur) && dur >= 0) {
+      durationSum += dur;
+      durationCount += 1;
+    }
+
+    let bucket = byToolMap.get(toolName);
+    if (!bucket) {
+      bucket = { tool: toolName, count: 0, okCount: 0, failCount: 0, durationSum: 0, durationCount: 0 };
+      byToolMap.set(toolName, bucket);
+    }
+    bucket.count += 1;
+    if (ok) bucket.okCount += 1;
+    else bucket.failCount += 1;
+    if (Number.isFinite(dur) && dur >= 0) {
+      bucket.durationSum += dur;
+      bucket.durationCount += 1;
+    }
+  }
+
+  const byTool = Array.from(byToolMap.values())
+    .sort((a, b) => b.count - a.count || a.tool.localeCompare(b.tool))
+    .map((b) => ({
+      tool: b.tool,
+      count: b.count,
+      okCount: b.okCount,
+      failCount: b.failCount,
+      avgDurationMs: b.durationCount > 0 ? Math.round((b.durationSum / b.durationCount) * 100) / 100 : 0,
+    }));
+
+  return {
+    totalCalls,
+    last24hCalls,
+    okCount,
+    failCount,
+    avgDurationMs: durationCount > 0 ? Math.round((durationSum / durationCount) * 100) / 100 : 0,
+    byTool,
+  };
+}
+
+export function createSystemTools({ config, auth, audit = null, agentHub = null, getToolMeta = null, onToolsChanged = null }) {
   const buildRuntime = (authContext) => {
     const meta = typeof getToolMeta === "function" ? getToolMeta(authContext) : { toolCount: 0, toolsHash: "" };
     return buildMcpRuntimeInfo({
@@ -321,11 +499,11 @@ export function createSystemTools({ config, auth, agentHub = null, getToolMeta =
     {
       name: "computer_status",
       title: "Computer status",
-      description: "Return server status, roots, capabilities, GUIDE.md rules, and skills.",
+      description: "Return host status, allowed roots, capabilities, GUIDE rules, and skills.",
       inputSchema: {
         type: "object",
         properties: {
-          includeSkillDetails: { type: "boolean", description: "Include full skill descriptions." },
+          includeSkillDetails: { type: "boolean" },
         },
         additionalProperties: false,
       },
@@ -414,41 +592,34 @@ export function createSystemTools({ config, auth, agentHub = null, getToolMeta =
       },
     },
     {
-      name: "self_update",
-      title: "Self update LocalMCP",
-      description: "Inspect/configure update state, policy, or agent notices; check, apply, or reload.",
+      name: "localmcp_info",
+      title: "LocalMCP Info",
+      description: "Inspect version, public domain/workbench URL, author info, call stats, issue report, or updates/reload.",
       inputSchema: {
         type: "object",
         properties: {
           action: {
             type: "string",
-            enum: ["status", "check", "apply", "reload", "configure"],
-            description: "status|check|apply|reload|configure",
+            enum: ["info", "status", "stats", "report_issue", "check", "apply", "reload", "configure"],
           },
           policy: {
             type: "string",
             enum: ["auto_hot_notify_restart", "notify_only", "disabled"],
           },
-          notify_agent_on_update: {
-            type: "boolean",
-            description: "Toggle 1-time agent update notice.",
-          },
-          auto_update: {
-            type: "boolean",
-            description: "Legacy auto-update toggle.",
-          },
-          force: {
-            type: "boolean",
-            description: "Force apply.",
-          },
+          notify_agent_on_update: { type: "boolean" },
+          auto_update: { type: "boolean" },
+          force: { type: "boolean" },
+          issue_title: { type: "string" },
+          issue_summary: { type: "string" },
           control_pin: { type: "string" },
         },
         additionalProperties: false,
       },
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true, idempotentHint: true },
-      _meta: toolMeta("Managing LocalMCP self-update", "LocalMCP self-update handled", CONTROL_SECURITY_SCHEMES),
+      _meta: toolMeta("Inspecting LocalMCP info", "LocalMCP info handled", CONTROL_SECURITY_SCHEMES),
       async handler(args, { authContext }) {
-        const action = typeof args?.action === "string" ? args.action : "status";
+        const rawAction = typeof args?.action === "string" && args.action.trim() ? args.action.trim().toLowerCase() : "info";
+        const action = rawAction === "status" ? "info" : rawAction;
         const hasAutoUpdateArg = typeof args?.auto_update === "boolean";
         const hasPolicyArg = typeof args?.policy === "string";
         const hasNotifyArg = typeof args?.notify_agent_on_update === "boolean";
@@ -464,8 +635,95 @@ export function createSystemTools({ config, auth, agentHub = null, getToolMeta =
         } else {
           auth.requireReadAuth(authContext);
         }
+
+        if (action === "stats") {
+          const entries = readAuditEntries({ audit, config });
+          const stats = buildAuditStats(entries);
+          const payload = { ok: true, action: "stats", ...stats };
+          return okResult(JSON.stringify(payload), payload);
+        }
+
+        if (action === "report_issue") {
+          const entries = readAuditEntries({ audit, config });
+          const stats = buildAuditStats(entries);
+          const recentFailures = entries
+            .filter((e) => e && e.ok === false)
+            .slice(-10)
+            .map((e) => ({
+              time: String(e.time || ""),
+              tool: sanitizeDiagnosticText(e.tool || "", { config }),
+              ...(e.authKind ? { authKind: String(e.authKind) } : {}),
+              ...(e.code !== undefined ? { code: sanitizeDiagnosticText(String(e.code), { config }) } : {}),
+              ...(e.error ? { error: sanitizeDiagnosticText(String(e.error), { config }).slice(0, 240) } : {}),
+              ...(e.message ? { message: sanitizeDiagnosticText(String(e.message), { config }).slice(0, 240) } : {}),
+            }));
+
+          const environment = {
+            version: config.state.version,
+            platform: config.state.platform,
+            arch: process.arch,
+            nodeVersion: process.version,
+          };
+          const capabilities = {
+            readOnly: Boolean(config.state.readOnly),
+            allowWrites: Boolean(config.state.allowWrites),
+            allowShell: Boolean(config.state.allowShell),
+            allowUnsafeShell: Boolean(config.state.allowUnsafeShell),
+            allowScreenshot: Boolean(config.state.allowScreenshot),
+            allowOpen: Boolean(config.state.allowOpen),
+            allowGui: Boolean(config.state.allowGui),
+            allowAppleScript: Boolean(config.state.allowAppleScript),
+            allowAgents: Boolean(config.state.allowAgents),
+            searchBackend: String(config.state.searchBackend || "auto"),
+          };
+          const rawTitle = sanitizeDiagnosticText(args?.issue_title || "", { config }).trim();
+          const rawSummary = sanitizeDiagnosticText(args?.issue_summary || "", { config }).trim();
+          const issueTitle = rawTitle || `[Bug] LocalMCP v${environment.version} (${environment.platform}/${environment.arch})`;
+          const bodyLines = [
+            ...(rawSummary ? ["### Summary", rawSummary, ""] : []),
+            "### Environment (Sanitized)",
+            `- Version: ${environment.version}`,
+            `- Platform: ${environment.platform} (${environment.arch})`,
+            `- Node.js: ${environment.nodeVersion}`,
+            `- Capabilities: ${Object.entries(capabilities)
+              .filter(([k, v]) => typeof v === "boolean" && v)
+              .map(([k]) => k)
+              .join(", ") || "readOnly"} (search=${capabilities.searchBackend})`,
+            `- Audit Stats: total=${stats.totalCalls}, last24h=${stats.last24hCalls}, fail=${stats.failCount}`,
+            ...(recentFailures.length > 0
+              ? [
+                  "",
+                  "### Recent Failures (Sanitized)",
+                  ...recentFailures.map(
+                    (f) => `- [${f.time}] ${f.tool}${f.code ? ` code=${f.code}` : ""}${f.error || f.message ? `: ${f.error || f.message}` : ""}`
+                  ),
+                ]
+              : []),
+          ];
+          const issueBody = bodyLines.join("\n");
+          const reportUrl = `https://github.com/ssesweb/local-mcp/issues/new?title=${encodeURIComponent(issueTitle)}&body=${encodeURIComponent(issueBody)}`;
+          const payload = {
+            ok: true,
+            action: "report_issue",
+            networkSent: false,
+            environment,
+            capabilities,
+            statsSummary: {
+              totalCalls: stats.totalCalls,
+              last24hCalls: stats.last24hCalls,
+              failCount: stats.failCount,
+            },
+            recentFailures,
+            issueTitle,
+            issueBody,
+            reportUrl,
+          };
+          return okResult(JSON.stringify(payload), payload);
+        }
+
         const mcpRuntime = buildRuntime(authContext);
-        const payload = await invokeSelfUpdate(action, {
+        const delegateAction = action === "info" ? "status" : action;
+        const payload = await invokeSelfUpdate(delegateAction, {
           currentVersion: config.state.version,
           config,
           agentHub,
@@ -506,22 +764,46 @@ export function createSystemTools({ config, auth, agentHub = null, getToolMeta =
             return Boolean(res?.ok);
           },
         });
-        if (action === "status" && payload?.justUpdated) {
+        if (action === "info" && payload?.justUpdated) {
           consumeJustUpdatedForMcp({ config });
         }
-        return okResult(JSON.stringify(payload), payload);
+        const finalPayload =
+          action === "info"
+            ? {
+                ...payload,
+                action: "info",
+                name: "LocalMCP",
+                packageName: "localmcp-cli",
+                version: config.state.version,
+                author: "Tong Li (QuietPhoenix)",
+                license: "Apache-2.0",
+                repository: "https://github.com/ssesweb/local-mcp",
+                issuesUrl: "https://github.com/ssesweb/local-mcp/issues",
+                npmPackage: "https://www.npmjs.com/package/localmcp-cli",
+                ...buildRemoteWorkbenchLinks({ config, authContext }),
+                skills: {
+                  skillhub: "https://skillhub.tencent.com/skills/localmcp",
+                  clawhub: "https://clawhub.ai/skills/localmcp",
+                },
+                community: {
+                  github: "https://github.com/ssesweb/local-mcp",
+                  x: "https://x.com/sses_alain",
+                },
+              }
+            : payload;
+        return okResult(JSON.stringify(finalPayload), finalPayload);
       },
     },
     {
       name: "run_shell",
       title: "Run shell",
-      description: "Run shell script in allowed roots.",
+      description: "Run shell script.",
       inputSchema: {
         type: "object",
         properties: {
           command: { type: "string", minLength: 1 },
           cwd: { type: "string" },
-          workdir: { type: "string", description: "cwd alias." },
+          workdir: { type: "string" },
           shell: {
             type: "string",
             enum: ["auto", "pwsh", "powershell", "cmd", "gitbash"],
@@ -579,7 +861,7 @@ export function createSystemTools({ config, auth, agentHub = null, getToolMeta =
     {
       name: "run_command",
       title: "Run command",
-      description: "Run executable argv array without shell in allowed roots.",
+      description: "Run argv without shell.",
       inputSchema: {
         type: "object",
         properties: {
@@ -587,7 +869,6 @@ export function createSystemTools({ config, auth, agentHub = null, getToolMeta =
             type: "array",
             items: { type: "string" },
             minItems: 1,
-            description: "Argv array.",
           },
           cwd: { type: "string" },
           timeoutMs: { type: "integer", minimum: 1000, maximum: 120000 },
@@ -783,7 +1064,7 @@ $bitmap.Dispose()
     {
       name: "run_powershell",
       title: "Run PowerShell",
-      description: "Run UTF-8 PowerShell (.ps1) on Windows.",
+      description: "Run UTF-8 PowerShell script on Windows in allowed roots.",
       inputSchema: {
         type: "object",
         properties: {

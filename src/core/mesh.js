@@ -145,6 +145,7 @@ function summarizeRuntimeCapabilities(runtimeSummary = null) {
     version,
     localPort,
     capTag,
+    enabled,
     descriptions: {
       zh: sanitizeSkillDescription(
         `内置通用动态本地 MCP 连接器，直连本机 LocalMCP /mcp 端点实时拉取工具列表并调用已授权能力（含 ${zhParts.join("、")}）。当用户需要查看或调用 LocalMCP 工具、毫秒搜文件、读写代码、后台桌面操控、端口透出或跨会话协同发消息/派发任务时触发。`
@@ -183,7 +184,7 @@ function renderMeshSkillDocs(
   meshWatchCmd = "node mesh-inbox-watch.mjs",
   runtimeSummary = null
 ) {
-  const { version, capTag, descriptions } = summarizeRuntimeCapabilities(runtimeSummary);
+  const { version, capTag, descriptions, enabled } = summarizeRuntimeCapabilities(runtimeSummary);
   return {
     zh: normalizeLf(`---
 name: localmcp-mesh
@@ -238,7 +239,7 @@ ${MESH_MANAGED_MARKER}
 6. **注册身份与收件箱兜底**：
    - 注册：\`${cmd} register <AGENT_ID> [--engine <e>] [--target-id <id>] [--mode push|inbox] [--workspace "<目录>"] [--role <r>]\`
    - 发送通知：\`${cmd} notify <TO_AGENT> "<消息>" [--from <agent>] [--session <sid>] [--reply-to <target>] [--title "<标题>"] [--task-id <id>]\`
-   - 查看收件箱：\`${cmd} inbox <AGENT_ID> [--all]\`
+   - 查看收件箱：\`${cmd} inbox <AGENT_ID> [--all]\`${enabled.agents ? `\n\n- 在线工作台深链：\`agent_dispatch\` / \`agent_result\` 会返回无密钥 \`sessionUrl\`，也可以用 \`localmcp_info\` 或 \`list\` 顶层 \`sessionUrlTemplate\` 结合任意会话 \`{ engine, sessionId }\` 拼出预览链接发给用户点击查看。` : ""}
 
 ## ZCode / Claude Code 活会话前台唤醒（\`zcode_inbox\` / \`claude_inbox\`）
 - ZCode 桌面端与 Claude Code CLI 均不暴露外部控制端口；如需让外部智能体实时唤醒并连续排队到某条运行中的会话，**目标会话需先用后台 Shell（\`run_in_background\`）挂起监听**：
@@ -302,7 +303,7 @@ ${MESH_MANAGED_MARKER}
 6. **Register identity & inbox fallback**:
    - Register: \`${cmd} register <AGENT_ID> [--engine <e>] [--target-id <id>] [--mode push|inbox] [--workspace "<dir>"] [--role <r>]\`
    - Notify: \`${cmd} notify <TO_AGENT> "<message>" [--from <agent>] [--session <sid>] [--reply-to <target>] [--title "<title>"] [--task-id <id>]\`
-   - Read inbox: \`${cmd} inbox <AGENT_ID> [--all]\`
+   - Read inbox: \`${cmd} inbox <AGENT_ID> [--all]\`${enabled.agents ? `\n\n- Remote Workbench live links: \`agent_dispatch\` / \`agent_result\` return a key-free \`sessionUrl\`, or combine \`localmcp_info\` / \`list\` top-level \`sessionUrlTemplate\` with \`{ engine, sessionId }\` to share a direct preview link.` : ""}
 
 ## ZCode / Claude Code Live Session Wakeup (\`zcode_inbox\` / \`claude_inbox\`)
 - Neither ZCode Desktop nor Claude Code CLI exposes an external local control port. To allow external agents to wake and queue messages into an active session, **the target session must first arm the watcher with background Shell (\`run_in_background\`)**:
@@ -366,7 +367,7 @@ ${MESH_MANAGED_MARKER}
 6. **エージェント登録と受信箱**：
    - 登録：\`${cmd} register <AGENT_ID> [--engine <e>] [--target-id <id>] [--mode push|inbox] [--workspace "<ディレクトリ>"] [--role <r>]\`
    - 通知送信：\`${cmd} notify <TO_AGENT> "<メッセージ>" [--from <agent>] [--session <sid>] [--reply-to <target>] [--title "<タイトル>"] [--task-id <id>]\`
-   - 受信箱確認：\`${cmd} inbox <AGENT_ID> [--all]\`
+   - 受信箱確認：\`${cmd} inbox <AGENT_ID> [--all]\`${enabled.agents ? `\n\n- リモートワークベンチ直通リンク：\`agent_dispatch\` / \`agent_result\` がキー不要の \`sessionUrl\` を返却します。任意セッションは \`localmcp_info\` / \`list\` の \`sessionUrlTemplate\` と \`{ engine, sessionId }\` から組み立ててユーザーへ共有できます。` : ""}
 
 ## ZCode / Claude Code ライブセッション起動（\`zcode_inbox\` / \`claude_inbox\`）
 - ZCode デスクトップおよび Claude Code CLI は外部制御ポートを公開していません。稼働中のセッションを外部からリアルタイム起動・キュー投入するには、**対象セッション内でバックグラウンド Shell（\`run_in_background\`）を使って監視プロセスを待機させてください**：

@@ -58,10 +58,15 @@
   --topbar-h: calc(50px + env(safe-area-inset-top, 0px));
   --pane-head-h: 50px;
   --edge-x: 16px;
-  --edge-action-w: 88px;
+  --grid-unit: 64px;
+  --grid-gap: 8px;
+  --btn-mod-w: 128px;
+  --btn-icon-mod-w: 32px;
+  --pane-resizer-w: 5px;
+  --right-pane-default-w: calc(var(--btn-mod-w) * 3 + var(--grid-gap) * 3 - var(--pane-resizer-w));
   --chat-col-max: 820px;
   --btn-radius: 2px;
-  --btn-h: 34px;
+  --btn-h: 32px;
   --btn-h-sm: 28px;
   --btn-h-composer: 32px;
 
@@ -81,14 +86,6 @@
   --sh-heading: #cf222e;
   --wb-gutter-fg: rgba(22, 21, 19, 0.42);
   --wb-editor-selection: rgba(54, 110, 199, 0.22);
-}
-
-html[lang="en"] {
-  --edge-action-w: 112px;
-}
-
-html[lang="ja"] {
-  --edge-action-w: 138px;
 }
 
 html.dark {
@@ -329,7 +326,7 @@ button {
 .topbar-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--grid-gap);
   flex-shrink: 0;
 }
 
@@ -449,7 +446,7 @@ button {
 }
 
 .cockpit-body.right-panel-open {
-  grid-template-columns: var(--left-w, 308px) 5px minmax(0, 1fr) 5px var(--right-w, 400px);
+  grid-template-columns: var(--left-w, 308px) 5px minmax(0, 1fr) 5px var(--right-w, var(--right-pane-default-w));
 }
 
 .cockpit-body.pc-sidebar-collapsed {
@@ -457,7 +454,7 @@ button {
 }
 
 .cockpit-body.pc-sidebar-collapsed.right-panel-open {
-  grid-template-columns: 0px 0px minmax(0, 1fr) 5px var(--right-w, 400px);
+  grid-template-columns: 0px 0px minmax(0, 1fr) 5px var(--right-w, var(--right-pane-default-w));
 }
 
 .cockpit-body.pc-sidebar-collapsed .session-pane,
@@ -778,14 +775,14 @@ button {
 .combo-item-badge {
   display: inline-flex;
   align-items: center;
-  height: 18px;
-  padding: 0 5px;
+  height: 20px;
+  padding: 0 6px;
   border-radius: 2px;
   background: var(--gold-soft);
   border: 1px solid rgba(223, 176, 83, 0.45);
   color: var(--gold);
   font-family: var(--font-sans);
-  font-size: 11px;
+  font-size: 13px;
   font-weight: 600;
   line-height: 1;
 }
@@ -1119,7 +1116,7 @@ button {
   height: 24px;
   padding: 0;
   border: 1px solid transparent;
-  border-radius: 4px;
+  border-radius: 2px;
   background: transparent;
   color: var(--muted);
   cursor: pointer;
@@ -1172,7 +1169,7 @@ button {
   color: var(--fg);
   background: var(--bg);
   border: 1px solid var(--accent, #e0ac42);
-  border-radius: 4px;
+  border-radius: 2px;
   outline: none;
 }
 
@@ -1190,7 +1187,7 @@ button {
   height: 26px;
   padding: 0;
   border: 1px solid var(--border);
-  border-radius: 4px;
+  border-radius: 2px;
   background: var(--surface);
   color: var(--fg);
   cursor: pointer;
@@ -1212,7 +1209,7 @@ button {
   z-index: 9999;
   max-width: min(440px, calc(100vw - 24px));
   padding: 8px 11px;
-  border-radius: 6px;
+  border-radius: 3px;
   border: 1px solid var(--border);
   background: var(--surface);
   color: var(--fg);
@@ -1241,7 +1238,7 @@ button {
   margin-top: 4px;
   padding-top: 4px;
   border-top: 1px dashed var(--border);
-  font-size: 12px;
+  font-size: 13px;
   color: var(--muted);
 }
 
@@ -1276,7 +1273,7 @@ button {
 .detail-header-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--grid-gap);
   flex-shrink: 0;
 }
 
@@ -2023,7 +2020,7 @@ html.dark .sh-bool {
 
 .md-fn-ref {
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 13px;
   color: var(--md-link);
 }
 
@@ -2168,7 +2165,7 @@ html.dark .sh-bool {
 
 .timeline-running-tool {
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 13px;
   color: var(--muted);
   padding: 1px 6px;
   border-radius: 2px;
@@ -2242,19 +2239,19 @@ html.dark .sh-bool {
 .queue-banner-badge {
   display: inline-flex;
   align-items: center;
-  height: 20px;
+  height: 22px;
   padding: 0 6px;
   border-radius: 2px;
   background: var(--gold);
   color: #161616;
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
   white-space: nowrap;
   flex-shrink: 0;
 }
 
 .queue-banner-meta {
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--fg);
   white-space: nowrap;
@@ -2275,7 +2272,7 @@ html.dark .sh-bool {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 12.5px;
+  font-size: 13px;
   color: var(--muted);
 }
 
@@ -2287,7 +2284,7 @@ html.dark .sh-bool {
 
 .queue-banner-more {
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 13px;
   color: var(--muted);
   flex-shrink: 0;
 }
@@ -2307,7 +2304,7 @@ html.dark .sh-bool {
   display: flex;
   align-items: center;
   gap: 7px;
-  font-size: 12.5px;
+  font-size: 13px;
   line-height: 1.35;
   color: var(--muted);
 }
@@ -2351,7 +2348,7 @@ html.dark .sh-bool {
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 12.5px;
+  font-size: 13px;
   line-height: 1.35;
 }
 
@@ -2377,7 +2374,7 @@ html.dark .sh-bool {
 .composer-secret-ignore-btn {
   height: 24px;
   padding: 0 8px;
-  font-size: 12px;
+  font-size: 13px;
 }
 
 .env-secret-modal-card {
@@ -2517,7 +2514,7 @@ html.dark .sh-bool {
 
 .composer-att-meta {
   font-family: var(--font-mono);
-  font-size: 12.5px;
+  font-size: 13px;
   color: var(--muted);
   white-space: nowrap;
   flex-shrink: 0;
@@ -4232,13 +4229,28 @@ html:not(.dark) .wb-image-checker {
   }
 }
 
-@media (min-width: 760px) {
-  .topbar .edge-action-btn,
-  .detail-header .edge-action-btn {
-    width: var(--edge-action-w);
-    min-width: var(--edge-action-w);
-    padding: 0 10px;
+@media (min-width: 960px) {
+  .topbar-actions,
+  .detail-header-actions {
+    gap: var(--grid-gap);
+  }
+
+  .topbar-actions .btn:not(.btn-icon),
+  .detail-header-actions .btn:not(.btn-icon) {
+    width: var(--btn-mod-w);
+    min-width: var(--btn-mod-w);
+    height: var(--btn-h);
+    padding: 0 6px;
+    font-size: 13px;
     justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .topbar .btn-icon,
+  .detail-header .btn-icon {
+    width: var(--btn-icon-mod-w);
+    height: var(--btn-h);
+    padding: 0;
     flex-shrink: 0;
   }
 }
@@ -4360,15 +4372,12 @@ html:not(.dark) .wb-image-checker {
   }
 
   .topbar-actions {
-    gap: 5px;
-  }
-
-  .topbar .btn {
-    padding: 0 9px;
+    gap: var(--grid-gap);
   }
 
   .topbar .btn-icon {
-    width: var(--btn-h);
+    width: var(--btn-icon-mod-w);
+    height: var(--btn-h);
     padding: 0;
   }
 
@@ -4389,7 +4398,8 @@ html:not(.dark) .wb-image-checker {
   }
 }
 
-@media (min-width: 960px) and (max-width: 1039px) {
+@media (min-width: 960px) and (max-width: 1199px) {
+  .brand-code,
   .server-name {
     display: none;
   }
@@ -4503,14 +4513,32 @@ html:not(.dark) .wb-image-checker {
   }
 }
 
-@media (min-width: 640px) and (max-width: 759px) {
+@media (min-width: 640px) and (max-width: 959px) {
+  .topbar-actions,
+  .detail-header-actions {
+    gap: var(--grid-gap);
+  }
+
   .topbar .btn-icon-mobile .btn-label-desktop {
     display: none;
   }
 
   .topbar .btn-icon-mobile {
-    width: 34px;
+    width: var(--btn-icon-mod-w);
+    height: var(--btn-h);
     padding: 0;
+    flex-shrink: 0;
+  }
+
+  .topbar .btn:not(.btn-icon):not(.btn-icon-mobile),
+  .detail-header-actions .btn:not(.btn-icon) {
+    width: var(--btn-mod-w);
+    min-width: var(--btn-mod-w);
+    height: var(--btn-h);
+    padding: 0 6px;
+    font-size: 13px;
+    justify-content: center;
+    flex-shrink: 0;
   }
 }
 
@@ -4815,7 +4843,7 @@ html:not(.dark) .wb-image-checker {
   .composer-stop-btn {
     height: var(--btn-h-composer);
     padding: 0 8px;
-    font-size: 12.5px;
+    font-size: 13px;
   }
 
   .composer-popover,
@@ -4991,14 +5019,14 @@ html:not(.dark) .wb-image-checker {
 .theme-dots {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  margin-left: 2px;
+  gap: 3px;
+  margin-left: 1px;
   flex-shrink: 0;
 }
 
 .theme-dot {
-  width: 6px;
-  height: 6px;
+  width: 5px;
+  height: 5px;
   border-radius: 9999px;
   background: var(--dot-inactive);
   transition: background-color 120ms ease;
@@ -5482,14 +5510,14 @@ html:not(.dark) .wb-image-checker {
 }
 
 .ask-opt-indicator {
-  width: 16px;
-  height: 16px;
-  margin-top: 2px;
+  width: 20px;
+  height: 20px;
+  margin-top: 1px;
   border-radius: 50%;
   border: 1.5px solid var(--border-strong);
   background: var(--card);
   color: var(--gold-ink);
-  font-size: 10px;
+  font-size: 13px;
   line-height: 1;
   display: inline-flex;
   align-items: center;
@@ -5499,7 +5527,7 @@ html:not(.dark) .wb-image-checker {
 
 .ask-opt-indicator.is-multi {
   border-radius: 2px;
-  font-size: 11px;
+  font-size: 13px;
   font-weight: 700;
 }
 
@@ -5845,6 +5873,12 @@ html:not(.dark) .wb-image-checker {
   background: var(--gold-soft);
 }
 
+.pane-kicker-icon-btn {
+  width: var(--btn-icon-mod-w);
+  padding: 0;
+  justify-content: center;
+}
+
 .session-item.is-batch-checked {
   background: var(--gold-soft);
 }
@@ -5963,7 +5997,7 @@ html:not(.dark) .wb-image-checker {
 
 .quota-badge {
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 13px;
   padding: 1px 6px;
   border-radius: 2px;
   border: 1px solid var(--border-strong);
@@ -6087,7 +6121,7 @@ html:not(.dark) .wb-image-checker {
 
 .quota-provider-section-label {
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: 13px;
   color: var(--muted);
   letter-spacing: 0.03em;
   text-transform: uppercase;
@@ -6130,9 +6164,9 @@ html:not(.dark) .wb-image-checker {
 
 .quota-source-pill {
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 13px;
   line-height: 1.3;
-  padding: 0 5px;
+  padding: 1px 6px;
   border-radius: 2px;
   border: 1px solid var(--border-strong);
   color: var(--muted);
@@ -6154,9 +6188,9 @@ html:not(.dark) .wb-image-checker {
 
 .quota-default-pill {
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 13px;
   line-height: 1.3;
-  padding: 0 4px;
+  padding: 1px 5px;
   border-radius: 2px;
   background: var(--ok-soft);
   color: var(--ok);
@@ -6165,7 +6199,7 @@ html:not(.dark) .wb-image-checker {
 }
 
 .quota-provider-name {
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--fg);
   min-width: 0;
@@ -6176,7 +6210,7 @@ html:not(.dark) .wb-image-checker {
 
 .quota-provider-status {
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: 13px;
   color: var(--muted);
   white-space: nowrap;
   flex-shrink: 0;
@@ -6196,7 +6230,7 @@ html:not(.dark) .wb-image-checker {
 
 .quota-provider-meta {
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: 13px;
   color: var(--muted);
   line-height: 1.35;
   overflow-wrap: anywhere;

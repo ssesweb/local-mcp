@@ -25,6 +25,7 @@ const {
   setDeviceIconPreset,
   importCustomDeviceIcon,
 } = require("./device-icon.cjs");
+const { buildMacAppMenuKey, buildMacAppMenuTemplate } = require("./mac-menu.cjs");
 
 function isSafeExternalUrl(rawUrl) {
   const trimmed = String(rawUrl || "").trim();
@@ -231,6 +232,7 @@ class McpDesktopApplication {
     this.idleUpdateTimer = null;
     this.overrideRendererIndex = "";
     this.lastTrayLevel = "";
+    this.lastMacAppMenuKey = "";
     this.rendererWatcher = null;
     this.uiCopyMod = null;
     this.cfAuthOverlayWin = null;
@@ -462,7 +464,9 @@ class McpDesktopApplication {
         if (preferred) process.env.LOCAL_MCP_SYSTEM_LOCALE = String(preferred).trim();
       } catch {}
     }
-    Menu.setApplicationMenu(null);
+    if (process.platform !== "darwin") {
+      Menu.setApplicationMenu(null);
+    }
     this.refreshHardwareProfile();
     app.on("child-process-gone", (_event, details) => {
       if (this.quitting || !details || details.type !== "GPU") return;
@@ -482,6 +486,7 @@ class McpDesktopApplication {
     try {
       this.uiCopyMod = await import("../src/ui/copy.js");
     } catch {}
+    this.rebuildMacAppMenu(this.runtime.getSnapshot());
     this.registerIpcHandlers();
     this.bindRuntimeEvents();
     if (!IS_SMOKE_TEST) {
@@ -1233,7 +1238,7 @@ class McpDesktopApplication {
       `- CLI One-Line Repair Command:`,
       `  ${cliRepairCmd}`,
       "",
-      "建议动作：如果 LocalMCP MCP 工具仍在线可先调用 self_update；否则在终端执行上述单行修复命令覆盖安装最新版，或根据下方堆栈定位源码问题。",
+      "建议动作：如果 LocalMCP MCP 工具仍在线可先调用 localmcp_info；否则在终端执行上述单行修复命令覆盖安装最新版，或根据下方堆栈定位源码问题。",
       "",
       report,
     ].join("\n");
@@ -1432,14 +1437,68 @@ async function doOpenDir(){
     return null;
   }
 
+  rebuildMacAppMenu(snapshot = this.runtime.getSnapshot(), copy = this.getTrayCopy(snapshot)) {
+    if (process.platform !== "darwin") return;
+    const key = buildMacAppMenuKey(snapshot, copy, process.platform);
+    if (!key || key === this.lastMacAppMenuKey) return;
+    const template = buildMacAppMenuTemplate({
+      platform: process.platform,
+      snapshot,
+      copy,
+      defaultAppName: APP_DISPLAY_NAME,
+      handlers: {
+        onShowWindow: () => this.showMainWindow(),
+        onToggleConnection: () => {
+          const curPhase = this.runtime.getSnapshot()?.phase;
+          if (curPhase === "connected") {
+            void this.runtime.stopSession();
+          } else {
+            this.showMainWindow();
+            void this.runtime.startSession();
+          }
+        },
+        onCopyUrl: async () => {
+          const full = this.runtime.getConnectorUrl({ masked: false });
+          if (!full) return;
+          if (!(await this.confirmSecretCopyIfNeeded())) return;
+          clipboard.writeText(full);
+        },
+        onOpenCockpit: () => {
+          const uiUrl = this.runtime.getWebUiUrl({ masked: false });
+          if (uiUrl) shell.openExternal(uiUrl);
+        },
+        onResetZoom: () => {
+          if (this.win && !this.win.isDestroyed()) {
+            this.syncAdaptiveZoom(this.win);
+          }
+        },
+        onReloadWindow: () => {
+          if (this.win && !this.win.isDestroyed()) {
+            this.win.webContents.reloadIgnoringCache();
+          } else {
+            this.showMainWindow();
+          }
+        },
+        onQuit: () => {
+          this.quitting = true;
+          app.quit();
+        },
+      },
+    });
+    if (!template) return;
+    Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+    this.lastMacAppMenuKey = key;
+  }
+
   updateTray(snapshot) {
+    const copy = this.getTrayCopy(snapshot);
+    this.rebuildMacAppMenu(snapshot, copy);
     if (!this.tray) return;
     const level = snapshot.trayLevel || "stopped";
     if (level !== this.lastTrayLevel) {
       this.tray.setImage(this.trayIcons[level] || this.trayIcons.stopped);
       this.lastTrayLevel = level;
     }
-    const copy = this.getTrayCopy(snapshot);
     const t = copy?.desktop?.tray || {
       idle: "未连接",
       connecting: "正在建立隧道",
@@ -1598,7 +1657,7 @@ async function doOpenDir(){
     this.runtime.on("request-full-apply", (prep) => {
       const wasVisible = Boolean(this.win && !this.win.isDestroyed() && this.win.isVisible());
       void this.launchPreparedFullUpdate({ prep, forceSilent: !wasVisible }).catch((err) => {
-        this.runtime.writeAppLog("error", `MCP self_update full-apply failed: ${err?.message || err}`);
+        this.runtime.writeAppLog("error", `MCP localmcp_info full-apply failed: ${err?.message || err}`);
       });
     });
     this.runtime.on("local-port-changed", ({ previousPort, nextPort } = {}) => {

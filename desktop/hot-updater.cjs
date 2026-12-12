@@ -46,7 +46,7 @@ function computeMainProcessHash(appDir) {
     h.update(norm);
     h.update("\n");
   }
-  for (const optRel of ["desktop/perf-profile.cjs", "desktop/runtime-manager.cjs", "desktop/device-icon.cjs"]) {
+  for (const optRel of ["desktop/perf-profile.cjs", "desktop/runtime-manager.cjs", "desktop/device-icon.cjs", "desktop/mac-menu.cjs"]) {
     const optFile = path.join(appDir, optRel);
     if (fs.existsSync(optFile)) {
       const norm = fs.readFileSync(optFile, "utf8").replace(/\r\n/g, "\n");

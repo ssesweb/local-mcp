@@ -36,11 +36,15 @@ export function scanWorkBuddySessions(homeDir) {
         cwd,
         status: wbStatus,
         mtimeMs: updatedMs,
+        sourcePath: dbPath,
         sourceMtimeMs: updatedMs,
         preview: summarizeTitle(row.title || "", ""),
         canReply: true,
         canStop: false,
-        extra: !isWorkingFlag ? { _logTerminalDone: true } : undefined,
+        extra: {
+          source: "workbuddy_sqlite",
+          ...(!isWorkingFlag ? { _logTerminalDone: true } : {}),
+        },
       });
     });
   } catch {

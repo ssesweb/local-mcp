@@ -2,9 +2,9 @@
 
 <h1>LocalMCP</h1>
 
-<p><strong>One-Click Open-Source Desktop Bridge for Cloud Gemini &amp; ChatGPT, Multi-Engine Agent Orchestration, and Remote /ui Workbench</strong></p>
+<p><strong>Local MCP Desktop for Cloud Gemini &amp; ChatGPT, Multi-Engine Agent Orchestration, and Remote Workbench</strong></p>
 
-<p>Zero-Login Tunneling · Multi-Engine Session Orchestration · 5-Breakpoint /ui Remote Workbench · Millisecond Search · Cua Background Control</p>
+<p>Zero-Login Tunneling · Multi-Engine Session Orchestration · 5-Breakpoint Remote Workbench · Millisecond Search · Cua Background Control</p>
 
 <p>
   <a href="https://github.com/ssesweb/local-mcp/releases/latest"><img src="https://raw.githubusercontent.com/ssesweb/local-mcp/main/docs/badges/version.svg" alt="version" /></a>
@@ -22,7 +22,7 @@
 </p>
 
 <p>
-  <a href="#download">Download</a> · <a href="#core-capabilities">Capabilities</a> · <a href="#quick-start">Quick Start</a> · <a href="#built-in-tools--skills">Tools & Skills</a> · <a href="https://skillhub.cn/skills/localmcp">SkillHub</a> · <a href="https://github.com/ssesweb/local-mcp/releases/latest">Releases</a> · <a href="https://github.com/ssesweb/local-mcp/issues">Issues</a>
+  <a href="#download">Download</a> · <a href="#core-capabilities">Capabilities</a> · <a href="#quick-start">Quick Start</a> · <a href="#built-in-tools--skills">Tools & Skills</a> · <a href="https://skillhub.cn/skills/localmcp">SkillHub</a> · <a href="https://clawhub.ai/skills/localmcp">ClawHub</a> · <a href="https://github.com/ssesweb/local-mcp/releases/latest">Releases</a> · <a href="https://github.com/ssesweb/local-mcp/issues">Issues</a>
 </p>
 
 </div>
@@ -45,11 +45,9 @@
 | :--- | :--- | :--- |
 | Windows x64 | One-Click Silent MSI Installer | [LocalMCP-win-x64.msi](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-win-x64.msi) |
 | Windows x64 | Portable ZIP | [LocalMCP-win-x64-portable.zip](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-win-x64-portable.zip) |
-| macOS Apple Silicon (M1–M4) | Disk Image (DMG) | [LocalMCP-mac-arm64.dmg](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-mac-arm64.dmg) |
+| macOS Apple Silicon | Disk Image (DMG) | [LocalMCP-mac-arm64.dmg](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-mac-arm64.dmg) |
 
 > Releases & `SHA256SUMS.txt`: [GitHub Releases](https://github.com/ssesweb/local-mcp/releases/latest) · macOS unsigned: `System Settings > Privacy & Security > Open Anyway`
-
-**Updating an older Windows portable copy.** If **Update now** opens a ZIP or asks you to choose an archive app, exit LocalMCP from the system tray. Extract the latest Portable ZIP from the table into a new folder, then copy the old `data/` folder next to the new `LocalMCP.exe` before launching it. Keep the old folder until you have verified your settings. In-place portable updates are supported starting with v0.2.5.
 
 - **Agent Auto-Setup**: [docs/AGENT_SETUP.md](docs/AGENT_SETUP.md) (`Install > Launch > FRP`)
 
@@ -65,7 +63,7 @@ Read https://raw.githubusercontent.com/ssesweb/local-mcp/main/docs/AGENT_SETUP.m
 
 ### 1. Start & Copy URL
 
-`Open App > Click Ring > Copy Connector URL` · Mobile: `Mobile Remote > Scan QR`
+`Open App > Click Ring > Copy Connector URL` · Mobile: `Workbench > Scan QR`
 
 ### 2. Connect Cloud AI
 
@@ -113,11 +111,11 @@ Unifies discovery, scheduling, and collaboration across local AI coding sessions
 - **Cross-Session Dispatch & Receipts**: Delegate tasks across engines and workspaces (`agent_dispatch`), track progress, and collect structured results (`agent_result` / `agent_notify`) without switching windows.
 - **Global Quota & Readiness**: Observe engine availability, auth status, and live quota usage across connected engines at a glance.
 
-### Remote Workbench (`/ui`)
-A five-breakpoint adaptive web cockpit built for phone, tablet, and desktop browsers—accessible locally or over your encrypted tunnel.
+### Remote Workbench
+A five-breakpoint adaptive web cockpit built for phone, tablet, and desktop browsers—accessible locally or over your encrypted tunnel (`/remote/chat`).
 - **Millisecond Session Search & Workspace**: Filter cross-engine sessions in milliseconds, browse project trees, and preview or edit files directly in the browser.
 - **Media Streaming & Online Terminal**: Adaptive WebP image preview, HTTP `206` range streaming for audio and video, and an interactive web terminal.
-- **One-Tap Mobile Access**: Scan the desktop QR code in `Mobile Remote` to jump straight into `/ui` with session authentication ready.
+- **One-Tap Mobile Access**: Scan the desktop QR code in `Workbench` to jump straight into Remote Workbench with session authentication ready.
 
 <br>
 
@@ -143,14 +141,14 @@ Auto-pruned per OS on connect, with `GUIDE.md` rules and localized local skills 
 | Shell & Tunnel | `code_diagnostics` | Collect code diagnostics and errors |
 | Shell & Tunnel | `run_shell` / `run_powershell` / `run_command` | Run guarded shell commands |
 | Shell & Tunnel | `expose_port` | SSH-free local port & reverse sandbox preview over active tunnel |
-| Shell & Tunnel | `self_update` | Zero-drop in-place reload & SHA-256 silent upgrade |
+| Shell & Tunnel | `localmcp_info` | Metadata, call stats, issue report, live reload & silent upgrade |
 | Desktop Control | `desktop_inspect` | Read accessibility UI tree in background without stealing focus |
 | Desktop Control | `desktop_act` | Background click / type & pointer fallback |
 | Desktop Control | `take_screenshot` | Capture screen or window screenshot |
 | Desktop Control | `open_target` | Open local files, apps, or URLs |
 | Desktop Control | `run_applescript` | Native macOS AppleScript automation |
-| Multi-Agent | `agent_list` / `agent_register` | Discover and register local agent sessions |
-| Multi-Agent | `agent_dispatch` / `agent_result` / `agent_notify` | Cross-session task dispatch, results, and notifications |
+| Multi-Agent | `agent_list` / `agent_project` / `agent_register` | Discover agents, create/register projects, and register sessions |
+| Multi-Agent | `agent_dispatch` / `agent_result` / `agent_notify` | Cross-session dispatch, preview links, results, and notifications |
 | Skill Packs | `localmcp-mesh` | Multi-agent collaboration skill pack |
 | Skill Packs | `localmcp-calendar` | Local calendar & reminders skill pack (Windows + macOS) |
 

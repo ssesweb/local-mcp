@@ -361,6 +361,23 @@ export class AgentStore {
     return next;
   }
 
+  repairTaskSessionId(taskId, realSessionId) {
+    const cleanId = normalizeId(realSessionId);
+    if (!cleanId) return null;
+    const current = this.getTask(taskId);
+    if (!current || current.sessionId === cleanId) return current;
+    const next = {
+      ...current,
+      sessionId: cleanId,
+      ...(current.result && typeof current.result === "object" && "sessionId" in current.result
+        ? { result: { ...current.result, sessionId: cleanId } }
+        : {}),
+    };
+    const dir = this._taskDir(taskId);
+    atomicWriteJson(path.join(dir, "meta.json"), next);
+    return next;
+  }
+
   appendTaskOutput(taskId, chunk) {
     if (!chunk) return;
     const dir = this._taskDir(taskId);

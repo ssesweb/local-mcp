@@ -770,9 +770,9 @@ function consumeAgentUpdateNotice({
   const actionHint =
     state === "ready_to_restart"
       ? activeTaskCount > 0
-        ? `LocalMCP v${targetVer} is verified and ready_to_restart (${activeTaskCount} active task(s) running). Wait for idle or call self_update(action='apply', force=true) to restart.`
-        : `LocalMCP v${targetVer} is verified and ready_to_restart. Call self_update(action='apply') to restart, or self_update(notify_agent_on_update=false) to mute.`
-      : `LocalMCP v${targetVer} is available (${updateInfo.updateType}). Call self_update for details or self_update(notify_agent_on_update=false) to mute.`;
+        ? `LocalMCP v${targetVer} is verified and ready_to_restart (${activeTaskCount} active task(s) running). Wait for idle or call localmcp_info(action='apply', force=true) to restart.`
+        : `LocalMCP v${targetVer} is verified and ready_to_restart. Call localmcp_info(action='apply') to restart, or localmcp_info(notify_agent_on_update=false) to mute.`
+      : `LocalMCP v${targetVer} is available (${updateInfo.updateType}). Call localmcp_info for details or localmcp_info(notify_agent_on_update=false) to mute.`;
 
   return {
     version: targetVer,

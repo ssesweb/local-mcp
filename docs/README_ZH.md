@@ -2,15 +2,16 @@
 
 <h1>LocalMCP · 本地智控</h1>
 
-<p><strong>一键连通云端 Gemini / ChatGPT、多引擎智能体编排与远程 /ui 工作台的开源桌面端</strong></p>
+<p><strong>一键连通云端 Gemini / ChatGPT、多引擎智能体编排与远程工作台</strong></p>
 
-<p>免登录加密穿透 · 多引擎跨会话编排 · 五档自适应 /ui 远程工作台 · Everything / Spotlight 毫秒检索 · Cua 无焦点操控</p>
+<p>免登录加密穿透 · 多引擎跨会话编排 · 五档自适应远程工作台 · Everything / Spotlight 毫秒检索 · Cua 无焦点操控</p>
 
 <p>
   <a href="https://github.com/ssesweb/local-mcp/releases/latest"><img src="badges/version.svg" alt="version" /></a>
   <img src="badges/platform.svg" alt="platform" />
   <a href="https://www.npmjs.com/package/localmcp-cli"><img src="https://img.shields.io/npm/v/localmcp-cli?label=npx%20localmcp-cli" alt="npx localmcp-cli" /></a>
   <a href="https://skillhub.cn/skills/localmcp"><img src="https://img.shields.io/badge/SkillHub.cn-localmcp-151412?labelColor=dfb053" alt="SkillHub.cn" /></a>
+  <a href="https://clawhub.ai/skills/localmcp"><img src="https://img.shields.io/badge/ClawHub-localmcp-151412" alt="ClawHub" /></a>
   <a href="https://github.com/ssesweb/local-mcp/actions/workflows/ci.yml"><img src="https://github.com/ssesweb/local-mcp/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="../LICENSE"><img src="badges/license.svg" alt="Apache-2.0 License" /></a>
   <a href="https://github.com/ssesweb/local-mcp/stargazers"><img src="https://img.shields.io/github/stars/ssesweb/local-mcp?style=flat&color=dfb053" alt="GitHub Stars" /></a>
@@ -21,7 +22,7 @@
 </p>
 
 <p>
-  <a href="#下载">立即下载</a> · <a href="#核心能力">核心能力</a> · <a href="#快速使用">快速使用</a> · <a href="#内置工具与技能">内置工具</a> · <a href="https://skillhub.cn/skills/localmcp">SkillHub.cn</a> · <a href="https://github.com/ssesweb/local-mcp/releases/latest">版本发布</a> · <a href="https://github.com/ssesweb/local-mcp/issues">问题反馈</a>
+  <a href="#下载">立即下载</a> · <a href="#核心能力">核心能力</a> · <a href="#快速使用">快速使用</a> · <a href="#内置工具与技能">内置工具</a> · <a href="https://skillhub.cn/skills/localmcp">SkillHub</a> · <a href="https://clawhub.ai/skills/localmcp">ClawHub</a> · <a href="https://github.com/ssesweb/local-mcp/releases/latest">版本发布</a> · <a href="https://github.com/ssesweb/local-mcp/issues">问题反馈</a>
 </p>
 
 </div>
@@ -44,11 +45,9 @@
 | :--- | :--- | :--- |
 | Windows x64 | 安装版（MSI 一键静默安装与升级） | [LocalMCP-win-x64.msi](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-win-x64.msi) |
 | Windows x64 | 绿色便携版（解压即用） | [LocalMCP-win-x64-portable.zip](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-win-x64-portable.zip) |
-| macOS Apple Silicon (M1–M4) | 安装镜像（DMG） | [LocalMCP-mac-arm64.dmg](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-mac-arm64.dmg) |
+| macOS Apple Silicon | 安装镜像（DMG） | [LocalMCP-mac-arm64.dmg](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-mac-arm64.dmg) |
 
 > 历史版本 / `SHA256SUMS.txt`：[GitHub Releases](https://github.com/ssesweb/local-mcp/releases/latest) · macOS 未签名：`系统设置 > 隐私与安全性 > 仍要打开`
-
-**升级旧版 Windows 便携版。** 如果点击「立即更新」后打开压缩包或弹出压缩工具选择框，请先从系统托盘退出 LocalMCP。将上表中的最新版便携 ZIP 解压到新目录，再把旧目录的 `data/` 复制到新 `LocalMCP.exe` 同级后启动。请保留旧目录，直到确认设置正常。便携版从 v0.2.5 起支持原地更新。
 
 - **Agent 自动安装**：[AGENT_SETUP.md](AGENT_SETUP.md)（自动安装 > 启动 > FRP 配置）
 
@@ -64,7 +63,7 @@
 
 ### 1. 启动并复制地址
 
-`打开应用 > 点击圆环 > 复制连接地址` · 手机远程：`手机遥控 > 扫码`
+`打开应用 > 点击圆环 > 复制连接地址` · 手机远程：`工作台 > 扫码`
 
 ### 2. 接入云端 AI
 
@@ -98,7 +97,7 @@
 
 - **连接地址只给自己用**：默认分配随机临时加密地址（断开即失效）且仅开放已勾选的文件夹；带 `secret-key` 的地址等同本机钥匙，请勿发给他人或群聊，点「随机」换新密钥即可让旧链接立即作废。
 - **直接关窗口不断连、更省内存**：连上后点击右上角 `×` 只是收进系统托盘轻量运行，会自动释放前端界面内存并保持连接在线。
-- **绑定专属网址免重填**：绑定 Cloudflare 域名，或在「系统设置 → 自定义 FRP」一键复制提示词交给本地 AI Agent 自动部署后，重启电脑网址也不变，网页 AI 绑一次长期有效。
+- **绑定专属网址免重填**：绑定 Cloudflare 域名，或在「通用设置 → 自定义 FRP」一键复制提示词交给本地 AI Agent 自动部署后，重启电脑网址也不变，网页 AI 绑一次长期有效。
 - **预设默认规矩与常用技能**：在 `05 引导` 关联全局 `AGENTS.md`，在 `06 技能` 将最多 10 个常用技能点图钉置顶，云端 AI 每次连上都会自动优先读取。
 
 </details>
@@ -112,11 +111,11 @@
 - **跨会话派活与结果回执**：通过 `agent_dispatch` 向不同引擎或工作区指派任务，并由 `agent_result` / `agent_notify` 回收结构化结果与状态通知。
 - **全局额度与可用性观测**：集中呈现各引擎的就绪状态、鉴权健康度与实时配额消耗，跨工具协同更从容。
 
-### 远程工作台（`/ui`）
-针对手机、平板与桌面端五档断点自适应设计的网页控制台，本机直连或经加密隧道均可随时接管。
+### 远程工作台
+针对手机、平板与桌面端五档断点自适应设计的网页控制台（`/remote/chat`），本机直连或经加密隧道均可随时接管。
 - **毫秒级会话检索与文件协作**：跨引擎会话毫秒过滤，支持工程目录浏览、在线文件预览与轻量编辑。
 - **多媒体流式预览与在线终端**：内置 WebP 图像自适应转码、音视频 HTTP `206` 分片流式播放，以及可交互在线终端。
-- **移动端一键接入**：在桌面端「手机遥控」扫码即可携带鉴权直达 `/ui`，随时随地查看进度或下发指令。
+- **移动端一键接入**：在桌面端「工作台」扫码即可携带鉴权直达远程工作台，随时随地查看进度或下发指令。
 
 <br>
 
@@ -142,14 +141,14 @@
 | 终端与端口 | `code_diagnostics` | 获取代码诊断与报错信息 |
 | 终端与端口 | `run_shell` / `run_powershell` / `run_command` | 受控执行终端命令 |
 | 终端与端口 | `expose_port` | 免 SSH 复用当前隧道透出本地端口或反向预览 |
-| 终端与端口 | `self_update` | 不断隧道原地重载与 SHA-256 静默升级 |
+| 终端与端口 | `localmcp_info` | 信息自检、调用统计、脱敏上报、原地重载与静默升级 |
 | 无焦点操控 | `desktop_inspect` | 后台读取无障碍 UI 树（不抢焦点） |
 | 无焦点操控 | `desktop_act` | 后台点按 / 输入与键鼠兜底 |
 | 无焦点操控 | `take_screenshot` | 截取屏幕或窗口画面 |
 | 无焦点操控 | `open_target` | 打开本地文件、应用或 URL |
 | 无焦点操控 | `run_applescript` | macOS 原生 AppleScript 控制 |
-| 多智能体 | `agent_list` / `agent_register` | 发现与注册本机智能体会话 |
-| 多智能体 | `agent_dispatch` / `agent_result` / `agent_notify` | 跨会话派发任务、取回执与通知 |
+| 多智能体 | `agent_list` / `agent_project` / `agent_register` | 发现智能体、跨引擎建项纳管与注册身份 |
+| 多智能体 | `agent_dispatch` / `agent_result` / `agent_notify` | 跨会话派发任务、预览深链、取回执与通知 |
 | 内置技能包 | `localmcp-mesh` | 多智能体协同技能包 |
 | 内置技能包 | `localmcp-calendar` | Windows / macOS 本地日程提醒技能包 |
 

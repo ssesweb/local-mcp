@@ -304,6 +304,7 @@ export function openUiDb(dbPath) {
       ...(s.watcherPid ? { watcherPid: s.watcherPid } : {}),
       ...(s.registeredAgentId ? { registeredAgentId: s.registeredAgentId } : {}),
       ...(s.activeTaskId ? { activeTaskId: s.activeTaskId } : {}),
+      ...(s.source ? { source: s.source } : {}),
       ...(s.rolloutPath ? { rolloutPath: s.rolloutPath } : {}),
       ...(s._logTerminalDone ? { _logTerminalDone: true } : {}),
       ...(s._dshMeta ? { _dshMeta: s._dshMeta } : {}),
@@ -387,6 +388,28 @@ export function openUiDb(dbPath) {
       throw err;
     }
     return items.length;
+  }
+
+  function deleteSessions(ids) {
+    if (closed) return 0;
+    const cleanIds = Array.from(new Set((Array.isArray(ids) ? ids : []).map((x) => String(x || "").trim()).filter(Boolean)));
+    if (cleanIds.length === 0) return 0;
+    let deleted = 0;
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const delSession = db.prepare("DELETE FROM sessions WHERE id = ?");
+      for (const id of cleanIds) {
+        const res = delSession.run(id);
+        deleted += Number(res?.changes || 0);
+        stmtDeleteFtsById?.run(id);
+        stmtDeleteTurnsById.run(id);
+      }
+      db.exec("COMMIT");
+    } catch (err) {
+      try { db.exec("ROLLBACK"); } catch {}
+      throw err;
+    }
+    return deleted;
   }
 
   function countSessions() {
@@ -859,6 +882,7 @@ export function openUiDb(dbPath) {
     ftsMode,
     countSessions,
     upsertSessions,
+    deleteSessions,
     getAllSessions,
     getSession,
     getSourceFingerprints,

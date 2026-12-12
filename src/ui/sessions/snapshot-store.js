@@ -8,6 +8,7 @@ import { scanCodexSessions } from "./codex.js";
 import {
   attachReplyCapabilities,
   getTasksGroupedBySession,
+  isFallbackSessionTitle,
   mergeCollabSummaries,
   resolveSessionTaskCalibration,
 } from "./controller-helpers.js";
@@ -56,6 +57,34 @@ export function createSnapshotStore({
     return projects;
   }
 
+  function isActiveTaskStatus(status) {
+    return status === "running" || status === "waiting";
+  }
+
+  function hasSessionDiskBacking(s) {
+    return Boolean(
+      s &&
+        (s.sourcePath ||
+          s.rolloutPath ||
+          s._dshMeta?.zstdFile ||
+          s.transport === "acp" ||
+          s.source === "codex_sqlite" ||
+          s.source === "workbuddy_sqlite" ||
+          Number(s.totalTurns || 0) > 0)
+    );
+  }
+
+  function pruneEmptyVirtualShells(byKey) {
+    const prunedIds = [];
+    for (const [id, session] of byKey.entries()) {
+      if (!hasSessionDiskBacking(session) && !isActiveTaskStatus(session?.status)) {
+        byKey.delete(id);
+        prunedIds.push(id);
+      }
+    }
+    return prunedIds;
+  }
+
   function applyTasksOverlay(byKey, probeMap) {
     const grouped = getTasksGroupedBySession(agentHub);
     const touched = [];
@@ -91,8 +120,15 @@ export function createSnapshotStore({
           existing.updatedAt = new Date(taskUpdatedMs).toISOString();
         }
         if (!existing.cwd && authTask.cwd) existing.cwd = authTask.cwd;
+        if (
+          authTask.title &&
+          !authTask.title.startsWith("Task ") &&
+          (!existing.title || isFallbackSessionTitle(existing.title))
+        ) {
+          existing.title = authTask.title;
+        }
         touched.push(existing);
-      } else {
+      } else if (isActiveTaskStatus(effStatus) || authTask.transport === "acp") {
         const ts = taskUpdatedMs || Date.now();
         const outPreview = sanitizeSensitiveText(authTask.result?.summary || authTask.statusMessage || "").slice(0, 140);
         const probeForEngine = probeMap.get(authTask.engine);
@@ -208,9 +244,11 @@ export function createSnapshotStore({
     }
 
     applyTasksOverlay(byKey, probeMap);
+    pruneEmptyVirtualShells(byKey);
 
     const sortedList = Array.from(byKey.values())
       .filter((s) => !disabledSet.has(String(s.engine || "").toLowerCase()))
+      .filter((s) => hasSessionDiskBacking(s) || isActiveTaskStatus(s.status))
       .sort((a, b) => {
         if (a.status === "running" && b.status !== "running") return -1;
         if (b.status === "running" && a.status !== "running") return 1;
@@ -322,16 +360,27 @@ export function createSnapshotStore({
 
       attachReplyCapabilities(cachedRows, probeMap, registered);
       const byKey = new Map();
+      const staleCachedIds = [];
       for (const s of cachedRows) {
-        if (s?.id && !byKey.has(s.id)) byKey.set(s.id, s);
+        if (!s?.id || byKey.has(s.id)) continue;
+        if (!hasSessionDiskBacking(s) && !isActiveTaskStatus(s.status)) {
+          staleCachedIds.push(s.id);
+          continue;
+        }
+        byKey.set(s.id, s);
       }
       const touchedTasks = applyTasksOverlay(byKey, probeMap);
+      const prunedOverlayIds = pruneEmptyVirtualShells(byKey);
+      const allPrunedIds = [...staleCachedIds, ...prunedOverlayIds];
       const sortedList = Array.from(byKey.values()).sort((a, b) => {
         if (a.status === "running" && b.status !== "running") return -1;
         if (b.status === "running" && a.status !== "running") return 1;
         return (b.mtimeMs || 0) - (a.mtimeMs || 0);
       });
       const collabCtx = applyCollabSummariesToList(sortedList, registered);
+      if (allPrunedIds.length > 0) {
+        uiDb.deleteSessions?.(allPrunedIds);
+      }
       if (touchedTasks.length > 0) {
         const projectsForTouched = getCachedProjects(cachedRows);
         uiDb.upsertSessions(annotateSessionsWithProjects(touchedTasks, projectsForTouched), { pruneIds: false });

@@ -286,7 +286,7 @@ export function createDesktopCuaTools({ config, auth }) {
     {
       name: "desktop_inspect",
       title: "Inspect desktop state",
-      description: "Inspect apps, windows, and accessibility trees in background without stealing focus.",
+      description: "Inspect apps, windows, and accessibility UI trees in background without stealing focus.",
       inputSchema: {
         type: "object",
         additionalProperties: false,
@@ -303,7 +303,7 @@ export function createDesktopCuaTools({ config, auth }) {
               "describe",
             ],
           },
-          arguments: { type: "object", description: "Cua Driver args (e.g. { pid, window_id } or { tool })." },
+          arguments: { type: "object" },
           control_pin: { type: "string" },
         },
         required: ["action"],
@@ -355,7 +355,7 @@ export function createDesktopCuaTools({ config, auth }) {
     {
       name: "desktop_act",
       title: "Act on desktop app",
-      description: "Operate desktop apps in background via Cua Driver.",
+      description: "Execute background UI action on desktop app without stealing focus (inspect target first).",
       inputSchema: {
         type: "object",
         additionalProperties: false,

@@ -525,7 +525,7 @@ export async function invokeSelfUpdate(
       const requestId = randomUUID();
       const timer = setTimeout(() => {
         process.off("message", onMessage);
-        reject(new Error(`Desktop supervisor self_update timed out after ${timeoutMs}ms.`));
+        reject(new Error(`Desktop supervisor localmcp_info timed out after ${timeoutMs}ms.`));
       }, timeoutMs);
 
       function onMessage(msg) {
@@ -567,7 +567,7 @@ export async function invokeSelfUpdate(
     if (resolvedAction === "reload" && supervisorRes?.reloading) {
       recordReloadNotificationMarker(artifactDir);
       try {
-        onToolsChanged?.({ reason: "self_update_reload" });
+        onToolsChanged?.({ reason: "localmcp_info_reload" });
       } catch {}
     }
 

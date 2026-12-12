@@ -1,11 +1,34 @@
 import { CONTROL_SECURITY_SCHEMES, okResult, toolMeta } from "../core/protocol.js";
+import { buildRemoteSessionUrl, buildRemoteWorkbenchLinks } from "../core/remote-links.js";
+
+function withTaskRemoteLinks(result, { config, authContext, fallbackEngine = "" } = {}) {
+  if (!result || typeof result !== "object") return result;
+  const links = buildRemoteWorkbenchLinks({ config, authContext });
+  const taskObj = result.task && typeof result.task === "object" ? result.task : null;
+  const engine = taskObj?.engine || result.engine || fallbackEngine || "";
+  const sessionId = taskObj?.sessionId || result.sessionId || taskObj?.result?.sessionId || "";
+  const sessionUrl = buildRemoteSessionUrl({ config, authContext, engine, sessionId });
+  return {
+    ...result,
+    workbenchUrl: links.workbenchUrl,
+    ...(sessionUrl ? { sessionUrl } : {}),
+    ...(taskObj
+      ? {
+          task: {
+            ...taskObj,
+            ...(sessionUrl ? { sessionUrl } : {}),
+          },
+        }
+      : {}),
+  };
+}
 
 export function createAgentTools({ config, auth, agentHub }) {
   return [
     {
       name: "agent_list",
-      title: "List local and registered agents",
-      description: "List engines, projects, sessions, tasks.",
+      title: "List agents",
+      description: "List engines, projects, sessions, tasks, and template.",
       inputSchema: {
         type: "object",
         properties: {
@@ -22,14 +45,20 @@ export function createAgentTools({ config, auth, agentHub }) {
       _meta: toolMeta("Listing local agents", "Agent directory ready", CONTROL_SECURITY_SCHEMES),
       async handler(args, { authContext }) {
         auth.requireCapability("ALLOW_AGENTS", config.state.allowAgents, args.control_pin, authContext);
-        const result = await agentHub.listAgents(args, { caller: authContext?.caller });
+        const raw = await agentHub.listAgents(args, { caller: authContext?.caller });
+        const links = buildRemoteWorkbenchLinks({ config, authContext });
+        const result = {
+          ...raw,
+          workbenchUrl: links.workbenchUrl,
+          sessionUrlTemplate: links.sessionUrlTemplate,
+        };
         return okResult(JSON.stringify(result), result);
       },
     },
     {
       name: "agent_project",
-      title: "List, create, or register agent projects",
-      description: "List/create/register projects across agents.",
+      title: "Manage projects",
+      description: "List/create/register projects.",
       inputSchema: {
         type: "object",
         properties: {
@@ -58,7 +87,7 @@ export function createAgentTools({ config, auth, agentHub }) {
     },
     {
       name: "agent_register",
-      title: "Register or renew an agent",
+      title: "Register agent",
       description: "Register/renew an agent.",
       inputSchema: {
         type: "object",
@@ -89,7 +118,7 @@ export function createAgentTools({ config, auth, agentHub }) {
     {
       name: "agent_dispatch",
       title: "Dispatch task to an agent",
-      description: "Dispatch a task to an agent or engine.",
+      description: "Dispatch a task to an agent or engine; returns sessionUrl for live Remote Workbench preview.",
       inputSchema: {
         type: "object",
         properties: {
@@ -108,7 +137,7 @@ export function createAgentTools({ config, auth, agentHub }) {
           headless: { type: "boolean" },
           wait_seconds: { type: "integer", minimum: 0, maximum: 20 },
           ttl_seconds: { type: "integer", minimum: 60, maximum: 604800 },
-          from_agent: { type: "string", description: "Caller id." },
+          from_agent: { type: "string", description: "Caller." },
           from_session: { type: "string" },
           reply_to: { type: "string" },
           control_pin: { type: "string" },
@@ -120,13 +149,14 @@ export function createAgentTools({ config, auth, agentHub }) {
       _meta: toolMeta("Dispatching agent task", "Agent task dispatched", CONTROL_SECURITY_SCHEMES),
       async handler(args, { authContext }) {
         auth.requireCapability("ALLOW_AGENTS", config.state.allowAgents, args.control_pin, authContext);
-        const result = await agentHub.dispatchTask(args, { caller: authContext?.caller });
+        const raw = await agentHub.dispatchTask(args, { caller: authContext?.caller });
+        const result = withTaskRemoteLinks(raw, { config, authContext, fallbackEngine: args?.engine || "" });
         return okResult(JSON.stringify(result), result);
       },
     },
     {
       name: "agent_result",
-      title: "Query, cancel, or update an agent task",
+      title: "Agent task result",
       description: "Query, cancel, or report task results.",
       inputSchema: {
         type: "object",
@@ -137,7 +167,7 @@ export function createAgentTools({ config, auth, agentHub }) {
           result_text: { type: "string" },
           output_cursor: { type: "integer", minimum: 0 },
           max_chars: { type: "integer", minimum: 200, maximum: 32000 },
-          from_agent: { type: "string", description: "Caller id." },
+          from_agent: { type: "string" },
           from_session: { type: "string" },
           control_pin: { type: "string" },
         },
@@ -148,13 +178,14 @@ export function createAgentTools({ config, auth, agentHub }) {
       _meta: toolMeta("Checking agent task result", "Agent task status ready", CONTROL_SECURITY_SCHEMES),
       async handler(args, { authContext }) {
         auth.requireCapability("ALLOW_AGENTS", config.state.allowAgents, args.control_pin, authContext);
-        const result = await agentHub.getOrUpdateResult(args, { caller: authContext?.caller });
+        const raw = await agentHub.getOrUpdateResult(args, { caller: authContext?.caller });
+        const result = withTaskRemoteLinks(raw, { config, authContext });
         return okResult(JSON.stringify(result), result);
       },
     },
     {
       name: "agent_notify",
-      title: "Send agent notification or read inbox",
+      title: "Notify agent or inbox",
       description: "Send notifications or read inbox.",
       inputSchema: {
         type: "object",
@@ -167,7 +198,7 @@ export function createAgentTools({ config, auth, agentHub }) {
           cwd: { type: "string" },
           as_user: { type: "boolean" },
           task_id: { type: "string" },
-          from_agent: { type: "string", description: "Caller id." },
+          from_agent: { type: "string" },
           from_session: { type: "string" },
           reply_to: { type: "string" },
           mark_read: { type: "boolean" },

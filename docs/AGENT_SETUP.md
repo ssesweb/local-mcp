@@ -216,3 +216,4 @@ Hot-sync behavior: LocalMCP checks `desktop-settings.json` `mtime` on window foc
 1. Confirm TCP reachability to `<frpServerAddr>:<frpServerPort>` (e.g., `Test-NetConnection -ComputerName <host> -Port <port>` on Windows or `nc -zv <host> <port>` on macOS/Linux).
 2. Validate `desktop-settings.json` parses cleanly as JSON and `frpPublicUrl` is an origin without `/mcp`.
 3. Refocus the LocalMCP window to confirm the UI shows `frp_custom` as configured, click Connect (or run `npx localmcp-cli --tunnel frp_custom --frp-server <host> --frp-port <port> --frp-token <token> --frp-domain <domain>`), and verify `https://<domain>/mcp` responds from the HTTPS reverse proxy.
+4. Section read confirmation token: `LOCALMCP_DOC_ACK` includes `agent-setup-ack`

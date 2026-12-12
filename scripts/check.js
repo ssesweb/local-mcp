@@ -114,6 +114,13 @@ if (process.platform === "win32") {
 const { buildMeshSkillFiles } = await import("../src/core/mesh.js");
 const { BUILTIN_SKILL_PACKS } = await import("../src/core/skill-packs.js");
 const { createToolRegistry } = await import("../src/tools/registry.js");
+const {
+  GOVERNANCE_DOMAINS,
+  collectSoftWarnings,
+  ensureGitHooksConfigured,
+  extractDomainDocAckToken,
+  getWorkingTreeChangedFiles,
+} = await import("./git-hook.mjs");
 
 const ALLOWED_SKILL_KEYS = new Set(["name", "description", "license", "allowed-tools", "metadata"]);
 
@@ -175,6 +182,12 @@ function assertValidOpenAiYaml(content, label) {
 
 function walkSchemaArraysAndRequired(node, trail) {
   if (!node || typeof node !== "object") return;
+  if (typeof node.description === "string" && node.description.slice(0, -1).includes(".")) {
+    throw new Error(`${trail}: schema description must not contain internal '.' (${node.description})`);
+  }
+  if (node.type === "object" && node.properties && node.additionalProperties !== false) {
+    throw new Error(`${trail}: object schema with properties must set additionalProperties: false`);
+  }
   if (node.type === "array" && (!node.items || typeof node.items !== "object")) {
     throw new Error(`${trail}: schema node with type='array' missing 'items'`);
   }
@@ -241,13 +254,19 @@ for (const platform of ["win32", "darwin", "linux"]) {
     },
     agentHub: {},
   });
-  for (const tool of registry.descriptorsFor({ kind: "secret-key" })) {
+  const platformTools = registry.descriptorsFor({ kind: "secret-key" });
+  const serializedPlatformTools = JSON.stringify(platformTools);
+  const platformToolBytes = Buffer.byteLength(serializedPlatformTools, "utf8");
+  if (platformToolBytes >= 15800) {
+    throw new Error(`${platform}: descriptorsFor(secret-key) serialized size ${platformToolBytes}B exceeds 15800B gate`);
+  }
+  for (const tool of platformTools) {
     if (!/^[a-zA-Z0-9_-]{1,64}$/.test(String(tool.name || ""))) {
       throw new Error(`${platform}: invalid tool name '${tool.name}'`);
     }
     const desc = String(tool.description || "").trim();
-    if (!desc || desc.length > 2048) {
-      throw new Error(`${platform}.${tool.name}: invalid description length=${desc.length}`);
+    if (!desc || desc.length > 140 || !desc.endsWith(".") || desc.slice(0, -1).includes(".")) {
+      throw new Error(`${platform}.${tool.name}: description must be <= 140 chars, end with '.', and have no internal '.' (got: ${desc})`);
     }
     const schema = tool.inputSchema;
     if (!schema || schema.type !== "object") {
@@ -262,31 +281,35 @@ for (const platform of ["win32", "darwin", "linux"]) {
   }
 }
 
-// Pre-Release UI Mandatory Gate: verify modular pixel grid (U=64px -> 32/64/128/262px),
-// standard Button component usage, and absence of redundant subtitle copy on self-explanatory rows.
+// Universal Desktop & Web UI Design System Floor: font-size >= 13px and geometric border-radius <= 3px.
 {
   const appJsx = readFileSync(path.resolve("desktop/renderer-src/App.jsx"), "utf8");
   const pickerJsx = readFileSync(path.resolve("desktop/renderer-src/components/DeviceIconPicker.jsx"), "utf8");
-  if (!pickerJsx.includes("grid-cols-[repeat(6,32px)_64px]")) {
-    throw new Error("UI Gate failed: DeviceIconPicker.jsx must use 6x32px + 64px modular grid (256px inner / 262px outer)");
-  }
-  if (/<button\b/.test(pickerJsx)) {
-    throw new Error("UI Gate failed: DeviceIconPicker.jsx must use standard <Button> component instead of raw <button>");
-  }
-  if (!appJsx.includes("grid-cols-[128px_64px_64px]")) {
-    throw new Error("UI Gate failed: About updatePolicy segmented bar must use 128px+64px+64px modular grid (262px outer)");
-  }
-  if (appJsx.includes("auto-cols-[86px]")) {
-    throw new Error("UI Gate failed: Found forbidden non-multiple auto-cols-[86px] in App.jsx");
-  }
-  if (appJsx.includes("dCopy.about.policyAutoDesc")) {
-    throw new Error("UI Gate failed: Redundant updatePolicy description text must be removed from App.jsx");
-  }
-  if (appJsx.includes("w-[224px]") || appJsx.includes("auto-cols-[72px]") || appJsx.includes("grid-cols-[72px_72px]")) {
-    throw new Error("UI Gate failed: Found non-modular right-rail widths (224px/72px) in App.jsx; use U=64px multiples");
-  }
   if (/text-\[(?:1[0-2](?:\.\d+)?|[0-9])px\]/.test(appJsx) || /text-\[(?:1[0-2](?:\.\d+)?|[0-9])px\]/.test(pickerJsx)) {
-    throw new Error("UI Gate failed: Found font size < 13px in desktop renderer; DESIGN.md requires >= 13px");
+    throw new Error("UI Floor Gate failed: found font size < 13px in desktop renderer; DESIGN.md requires >= 13px");
+  }
+
+  const webCss = readFileSync(path.resolve("src/ui/public/styles.css"), "utf8");
+  const webApp = readFileSync(path.resolve("src/ui/public/app.js"), "utf8");
+  const portalSrc = readFileSync(path.resolve("src/core/portal-page.js"), "utf8");
+  const authSrc = readFileSync(path.resolve("src/core/auth-page.js"), "utf8");
+  for (const [label, src] of [
+    ["src/ui/public/styles.css", webCss],
+    ["src/ui/public/app.js", webApp],
+    ["src/core/portal-page.js", portalSrc],
+    ["src/core/auth-page.js", authSrc],
+  ]) {
+    if (/font-size\s*:\s*(?:[0-9]|1[0-2])(?:\.[0-9]+)?px/i.test(src)) {
+      throw new Error(`Web UI Floor Gate failed: found font-size < 13px in ${label}`);
+    }
+    if (label !== "src/ui/public/app.js") {
+      for (const m of src.matchAll(/border-radius\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*px/gi)) {
+        const rad = Number(m[1]);
+        if (rad > 3 && rad !== 999 && rad !== 9999) {
+          throw new Error(`Web UI Floor Gate failed: found border-radius > 3px (${m[0]}) in ${label}`);
+        }
+      }
+    }
   }
 }
 
@@ -303,6 +326,24 @@ for (const platform of ["win32", "darwin", "linux"]) {
     }
     if (!macReleaseSrc.includes(`"${rel}"`)) {
       throw new Error(`Release Gate failed: ${rel} is missing from desktop/build/build-release-mac.cjs`);
+    }
+  }
+}
+
+// Idempotent Git hooks setup, 5-domain doc-ack marker integrity check, and non-blocking [SOFT-CHECK] notices.
+{
+  for (const domain of GOVERNANCE_DOMAINS) {
+    const token = extractDomainDocAckToken(domain);
+    if (!token) {
+      throw new Error(`Governance Gate failed: missing doc-ack confirmation marker for domain ${domain.id} in ${domain.sectionLabel}`);
+    }
+  }
+  ensureGitHooksConfigured();
+  const changed = getWorkingTreeChangedFiles();
+  if (changed.length > 0) {
+    const soft = collectSoftWarnings({ files: changed });
+    for (const msg of soft.warnings) {
+      console.warn(msg);
     }
   }
 }

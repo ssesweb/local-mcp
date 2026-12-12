@@ -805,7 +805,7 @@ test("hot-updater safely cleans legacy hot-update junctions without harming targ
   }
 });
 
-test("MCP self_update tool verifies full installer SHA-256, rejects corrupted binaries, and triggers post-response request-full-apply", async t => {
+test("MCP localmcp_info tool verifies full installer SHA-256, rejects corrupted binaries, and triggers post-response request-full-apply", async t => {
   const dataDir = await temporary(t);
   const payload = Buffer.alloc(192 * 1024, 0x42);
   const validSha = createHash("sha256").update(payload).digest("hex");
@@ -860,7 +860,7 @@ test("MCP self_update tool verifies full installer SHA-256, rejects corrupted bi
       assert.equal(res.status, 200);
       return (await res.json()).result.structuredContent;
     };
-    const checkRes = await callMcp("self_update", { action: "check" });
+    const checkRes = await callMcp("localmcp_info", { action: "check" });
     assert.equal(checkRes.hasUpdate, true);
     assert.equal(checkRes.updateMode, "full");
     assert.equal(checkRes.expectedBytes, payload.length);
@@ -868,7 +868,7 @@ test("MCP self_update tool verifies full installer SHA-256, rejects corrupted bi
     await assert.rejects(() => manager.downloadAndPrepareUpdate(), /SHA-256/);
     assert.equal(existsSync(path.join(manager.downloadsDir, assetName)), false);
     manager.updateInfo.sha256Map = { [assetName]: validSha };
-    const applyRes = await callMcp("self_update", { action: "apply" });
+    const applyRes = await callMcp("localmcp_info", { action: "apply" });
     assert.equal(applyRes.ok, true);
     assert.equal(applyRes.mode, "full-installer");
     assert.equal(applyRes.sha256, validSha);
@@ -10115,7 +10115,7 @@ test("agent_project MCP tool, agent_dispatch create_project, /api/ui/projects/cr
   assert.equal(rpcCalls.at(-1).arguments.git_init, false);
 });
 
-test("self_update & computer_status expose mcpRuntime code hashes, reloadRequired, upgradeInfo, and auto_update policy guards", async (t) => {
+test("localmcp_info & computer_status expose mcpRuntime code hashes, reloadRequired, upgradeInfo, and auto_update policy guards", async (t) => {
   const tempRoot = await temporary(t);
   const appCopy = path.join(tempRoot, "app");
   const dataDir = path.join(tempRoot, "data");
@@ -10150,12 +10150,14 @@ test("self_update & computer_status expose mcpRuntime code hashes, reloadRequire
   assert.equal(status0.update.autoUpdate, true);
   assert.equal(status0.update.hasUpdate, false);
 
-  // 2. Default self_update action="status" returns mcpRuntime + upgradeInfo without network
-  const selfStatus0 = (await registry.callTool({ params: { name: "self_update", arguments: {} } }, authCtx)).structuredContent;
-  assert.equal(selfStatus0.action, "status");
+  // 2. Default localmcp_info action returns action="info", mcpRuntime + upgradeInfo + key-free links without network
+  const selfStatus0 = (await registry.callTool({ params: { name: "localmcp_info", arguments: {} } }, authCtx)).structuredContent;
+  assert.equal(selfStatus0.action, "info");
   assert.equal(selfStatus0.mcpRuntime.reloadRequired, false);
   assert.equal(selfStatus0.upgradeInfo.autoUpdate, true);
   assert.equal(selfStatus0.upgradeInfo.currentVersion, config.state.version);
+  assert.ok(selfStatus0.workbenchUrl.includes("/remote/chat"));
+  assert.ok(selfStatus0.sessionUrlTemplate.includes("/{engine}/session/{sessionId}"));
 
   // 3. Modifying src/ on disk flips diskCodeHash & reloadRequired === true immediately
   await writeFile(
@@ -10166,9 +10168,9 @@ test("self_update & computer_status expose mcpRuntime code hashes, reloadRequire
   assert.notEqual(statusDirty.mcpRuntime.diskCodeHash, statusDirty.mcpRuntime.loadedCodeHash);
   assert.equal(statusDirty.mcpRuntime.reloadRequired, true);
 
-  // 4. Persisting auto_update=false in standalone mode survives status & computer_status
+  // 4. Persisting auto_update=false in standalone mode survives info & computer_status
   const cfgRes = (
-    await registry.callTool({ params: { name: "self_update", arguments: { action: "configure", auto_update: false } } }, authCtx)
+    await registry.callTool({ params: { name: "localmcp_info", arguments: { action: "configure", auto_update: false } } }, authCtx)
   ).structuredContent;
   assert.equal(cfgRes.ok, true);
   assert.equal(cfgRes.configured, true);
@@ -10257,7 +10259,7 @@ test("self_update & computer_status expose mcpRuntime code hashes, reloadRequire
       return await res.json();
     };
 
-    const checkBody = (await postMcp("tools/call", { name: "self_update", arguments: { action: "check" } })).result.structuredContent;
+    const checkBody = (await postMcp("tools/call", { name: "localmcp_info", arguments: { action: "check" } })).result.structuredContent;
     assert.equal(checkBody.upgradeInfo.latestVersion, "9.8.7");
     assert.equal(checkBody.upgradeInfo.hasUpdate, true);
     assert.equal(checkBody.upgradeInfo.updateMode, "full");
@@ -10266,18 +10268,18 @@ test("self_update & computer_status expose mcpRuntime code hashes, reloadRequire
     assert.deepEqual(checkBody.upgradeInfo.notesI18n.ja, ["日本語リリースノート"]);
     assert.equal(checkBody.upgradeInfo.autoUpdate, true);
 
-    // Non-blocking status & computer_status reflect cached update without hitting mockSrv again
-    const cachedStatus = (await postMcp("tools/call", { name: "self_update", arguments: {} })).result.structuredContent;
-    assert.equal(cachedStatus.action, "status");
+    // Non-blocking info & computer_status reflect cached update without hitting mockSrv again
+    const cachedStatus = (await postMcp("tools/call", { name: "localmcp_info", arguments: {} })).result.structuredContent;
+    assert.equal(cachedStatus.action, "info");
     assert.equal(cachedStatus.upgradeInfo.latestVersion, "9.8.7");
     const csCached = (await postMcp("tools/call", { name: "computer_status", arguments: {} })).result.structuredContent;
     assert.equal(csCached.update.hasUpdate, true);
     assert.equal(csCached.update.latestVersion, "9.8.7");
     assert.deepEqual(csCached.update.notes, ["English release notes"]);
 
-    // Disable auto_update via self_update(configure)
+    // Disable auto_update via localmcp_info(configure)
     const disableRes = (
-      await postMcp("tools/call", { name: "self_update", arguments: { action: "configure", auto_update: false } })
+      await postMcp("tools/call", { name: "localmcp_info", arguments: { action: "configure", auto_update: false } })
     ).result.structuredContent;
     assert.equal(disableRes.configured, true);
     assert.equal(disableRes.autoUpdate, false);
@@ -10293,7 +10295,7 @@ test("self_update & computer_status expose mcpRuntime code hashes, reloadRequire
 
     // Unforced apply is blocked when autoUpdate=false
     const blockedApply = (
-      await postMcp("tools/call", { name: "self_update", arguments: { action: "apply" } })
+      await postMcp("tools/call", { name: "localmcp_info", arguments: { action: "apply" } })
     ).result.structuredContent;
     assert.equal(blockedApply.ok, false);
     assert.equal(blockedApply.blocked, true);
@@ -10301,7 +10303,7 @@ test("self_update & computer_status expose mcpRuntime code hashes, reloadRequire
     assert.equal(blockedApply.reason, "auto_update_disabled");
 
     // Re-enable auto_update, then modify disk src/ -> silent stage & unforced apply are blocked by local_code_modified guard
-    await postMcp("tools/call", { name: "self_update", arguments: { action: "configure", auto_update: true } });
+    await postMcp("tools/call", { name: "localmcp_info", arguments: { action: "configure", auto_update: true } });
     assert.equal(manager.settings.autoUpdate, true);
     await writeFile(
       path.join(appCopy, "src", "core", "protocol.js"),
@@ -10312,7 +10314,7 @@ test("self_update & computer_status expose mcpRuntime code hashes, reloadRequire
     assert.equal(silentLocalSkip.reason, "local_code_modified");
 
     const blockedLocalApply = (
-      await postMcp("tools/call", { name: "self_update", arguments: { action: "apply" } })
+      await postMcp("tools/call", { name: "localmcp_info", arguments: { action: "apply" } })
     ).result.structuredContent;
     assert.equal(blockedLocalApply.ok, false);
     assert.equal(blockedLocalApply.blocked, true);
@@ -10323,7 +10325,7 @@ test("self_update & computer_status expose mcpRuntime code hashes, reloadRequire
   }
 });
 
-test("self_update(action='reload') preserves tunnel & port, refreshes localmcp-mesh, declares tools.listChanged, and pushes SSE notification", async (t) => {
+test("localmcp_info(action='reload') preserves tunnel & port, refreshes localmcp-mesh, declares tools.listChanged, and pushes SSE notification", async (t) => {
   const tempRoot = await temporary(t);
   const appCopy = path.join(tempRoot, "app");
   const dataDir = path.join(tempRoot, "data");
@@ -10452,17 +10454,17 @@ test("self_update(action='reload') preserves tunnel & port, refreshes localmcp-m
     const preReloadRes = await fetch(mcpUrl, {
       method: "POST",
       headers: { ...baseHeaders, "mcp-session-id": sid },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "self_update", arguments: { action: "status" } } }),
+      body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "localmcp_info", arguments: { action: "info" } } }),
     });
     const preReload = (await preReloadRes.json()).result.structuredContent;
     assert.equal(preReload.mcpRuntime.reloadRequired, true);
     assert.equal(preReload.mcpRuntime.callerIdentity.id, "ReloadTester:reload-sse-1");
 
-    // 4. Call self_update(action="reload") -> returns reloading: true immediately, sends notifications/tools/list_changed, restarts child on same port & tunnel, refreshes localmcp-mesh
+    // 4. Call localmcp_info(action="reload") -> returns reloading: true immediately, sends notifications/tools/list_changed, restarts child on same port & tunnel, refreshes localmcp-mesh
     const reloadCallRes = await fetch(mcpUrl, {
       method: "POST",
       headers: { ...baseHeaders, "mcp-session-id": sid },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "self_update", arguments: { action: "reload" } } }),
+      body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "localmcp_info", arguments: { action: "reload" } } }),
     });
     assert.equal(reloadCallRes.status, 200);
     const reloadBody = (await reloadCallRes.json()).result.structuredContent;
@@ -10482,7 +10484,7 @@ test("self_update(action='reload') preserves tunnel & port, refreshes localmcp-m
           const r = await fetch(mcpUrl, {
             method: "POST",
             headers: { ...baseHeaders, "mcp-session-id": sid },
-            body: JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "self_update", arguments: { action: "status" } } }),
+            body: JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "localmcp_info", arguments: { action: "info" } } }),
           });
           if (r.ok) {
             postReload = (await r.json()).result.structuredContent;
@@ -12786,7 +12788,7 @@ test("unified update state machine, compact release digest, emit-once agent noti
   assert.equal(secondStatus.structuredContent.update.lastNotifiedVersion, "9.1.0");
 
   const freshRegistry = createToolRegistry({ config, auth, audit, agentHub });
-  const newSessionCall = await freshRegistry.callTool({ params: { name: "self_update", arguments: { action: "status" } } }, authCtx);
+  const newSessionCall = await freshRegistry.callTool({ params: { name: "localmcp_info", arguments: { action: "info" } } }, authCtx);
   assert.equal(newSessionCall.structuredContent._updateNotice, undefined);
 
   // Remote publishes higher version 9.2.0 -> re-triggers exactly once
@@ -12814,7 +12816,7 @@ test("unified update state machine, compact release digest, emit-once agent noti
   // Mute notify_agent_on_update=false -> higher version 9.3.0 must NOT trigger _updateNotice
   const mutedRes = (
     await freshRegistry.callTool(
-      { params: { name: "self_update", arguments: { action: "configure", notify_agent_on_update: false } } },
+      { params: { name: "localmcp_info", arguments: { action: "configure", notify_agent_on_update: false } } },
       authCtx
     )
   ).structuredContent;
@@ -12835,7 +12837,7 @@ test("unified update state machine, compact release digest, emit-once agent noti
   // policy=disabled -> blocks unforced check/apply, hides update in status and /api/ui/update-status
   const disabledCfg = (
     await freshRegistry.callTool(
-      { params: { name: "self_update", arguments: { action: "configure", policy: "disabled", notify_agent_on_update: true } } },
+      { params: { name: "localmcp_info", arguments: { action: "configure", policy: "disabled", notify_agent_on_update: true } } },
       authCtx
     )
   ).structuredContent;
@@ -12844,7 +12846,7 @@ test("unified update state machine, compact release digest, emit-once agent noti
   assert.equal(disabledCfg._updateNotice, undefined);
 
   const disabledCheck = (
-    await freshRegistry.callTool({ params: { name: "self_update", arguments: { action: "check" } } }, authCtx)
+    await freshRegistry.callTool({ params: { name: "localmcp_info", arguments: { action: "check" } } }, authCtx)
   ).structuredContent;
   assert.equal(disabledCheck.blocked, true);
   assert.equal(disabledCheck.reason, "updates_disabled");
@@ -12852,7 +12854,7 @@ test("unified update state machine, compact release digest, emit-once agent noti
 
   // Re-enable to notify_only and verify /api/ui/update-status + /api/ui/bootstrap
   await freshRegistry.callTool(
-    { params: { name: "self_update", arguments: { action: "configure", policy: "notify_only" } } },
+    { params: { name: "localmcp_info", arguments: { action: "configure", policy: "notify_only" } } },
     authCtx
   );
   const { createUiRouter } = await import("../src/ui/api.js");
@@ -12878,7 +12880,7 @@ test("unified update state machine, compact release digest, emit-once agent noti
 
   // When policy is disabled, /api/ui/bootstrap and /api/ui/update-status both reflect disabled with hasUpdate=false
   await freshRegistry.callTool(
-    { params: { name: "self_update", arguments: { action: "configure", policy: "disabled" } } },
+    { params: { name: "localmcp_info", arguments: { action: "configure", policy: "disabled" } } },
     authCtx
   );
   const disabledUiRes = await fetch(`${uiOrigin}/api/ui/update-status`);
@@ -12989,7 +12991,7 @@ test("unified update state machine, compact release digest, emit-once agent noti
     assert.equal(idleCheck.activeTaskCount, 1);
 
     // Unforced apply downloads & verifies, transitions through verifying -> ready_to_restart, then defers restart!
-    const deferredApply = await callDesktopMcp("self_update", { action: "apply" });
+    const deferredApply = await callDesktopMcp("localmcp_info", { action: "apply" });
     assert.equal(deferredApply.deferred, true);
     assert.equal(deferredApply.reason, "active_agent_tasks_running");
     assert.equal(deferredApply.state, "ready_to_restart");
@@ -13002,7 +13004,7 @@ test("unified update state machine, compact release digest, emit-once agent noti
 
     // Mark task completed -> activeTaskCount drops to 0 and apply succeeds
     activeHub.store.updateTask(activeTask.taskId, { status: "completed" });
-    const postCompleteApply = await callDesktopMcp("self_update", { action: "apply" });
+    const postCompleteApply = await callDesktopMcp("localmcp_info", { action: "apply" });
     assert.equal(postCompleteApply.ok, true);
     assert.equal(postCompleteApply.mode, "full-installer");
     for (let i = 0; i < 30 && applyEvents.length === 0; i += 1) await delay(50);
@@ -14879,6 +14881,493 @@ test("session controller persists custom session renames and restores original t
   const afterClearJson = JSON.parse(await readFile(path.join(tmpDir, "session-titles.json"), "utf8"));
   assert.equal(afterClearJson["antigravity:demo-123"], undefined);
 });
+
+test("localmcp_info info/stats/report_issue and agent_* tools return sanitized diagnostics and key-free sessionUrl links", async (t) => {
+  const dir = await temporary(t);
+  const convId = "11111111-2222-3333-4444-555555555555";
+  const cfg = createRuntimeConfig({
+    cwd: dir,
+    env: {
+      SECRET_KEY: "super-secret-live-key",
+      CONNECTION_MODE: "tunnel",
+      PUBLIC_MCP_URL: "https://fallback.example.com/mcp?secret-key=SHOULD_NOT_LEAK",
+      ALLOW_AGENTS: "1",
+      ALLOW_WRITES: "1",
+      ALLOW_SHELL: "1",
+    },
+  });
+  const auth = createAuthService({ config: cfg });
+  const audit = createAuditLogger({ auditDir: cfg.state.auditDir });
+
+  const agAdapter = createAntigravityAdapter({
+    findLsExe: () => "language_server_mock",
+    findAgyCli: () => "",
+    findActiveHub: () => ({ pid: process.pid, httpPort: 54999, csrfToken: "csrf-link" }),
+    brainDir: path.join(dir, "brain"),
+    execAgentApi: async (_file, args) => {
+      if (args[1] === "new-conversation") {
+        return { stdout: JSON.stringify({ response: { newConversation: { conversationId: convId } } }), stderr: "" };
+      }
+      return { stdout: "ok", stderr: "" };
+    },
+  });
+  const hub = createAgentHub({
+    baseDir: path.join(dir, "hub"),
+    defaultCwd: dir,
+    providers: new Map([["antigravity", agAdapter]]),
+  });
+  const registry = createToolRegistry({ config: cfg, auth, audit, agentHub: hub });
+
+  // Legacy self_update is completely absent from registered tools
+  const tools = registry.descriptorsFor({ kind: "secret-key" });
+  assert.equal(tools.some((item) => item.name === "self_update"), false);
+  assert.equal(tools.some((item) => item.name === "localmcp_info"), true);
+
+  // Auth extracts forwarded proxy origin cleanly
+  const reqOriginCtx = auth.authenticateRequest(
+    {
+      headers: {
+        "x-secret-key": "super-secret-live-key",
+        "x-forwarded-proto": "https",
+        "x-forwarded-host": "mcp-win.example.com",
+      },
+      socket: { remoteAddress: "127.0.0.1" },
+    },
+    new URL("https://mcp-win.example.com/mcp")
+  );
+  assert.equal(reqOriginCtx.requestOrigin, "https://mcp-win.example.com");
+
+  const infoRes = (await registry.callTool({ params: { name: "localmcp_info", arguments: { action: "info" } } }, reqOriginCtx)).structuredContent;
+  assert.equal(infoRes.action, "info");
+  assert.equal(infoRes.publicOrigin, "https://mcp-win.example.com");
+  assert.equal(infoRes.portalUrl, "https://mcp-win.example.com/");
+  assert.ok(infoRes.workbenchUrl.startsWith("https://mcp-win.example.com/remote/chat/"));
+  assert.equal(infoRes.sessionUrlTemplate, `${infoRes.workbenchUrl}/{engine}/session/{sessionId}`);
+  assert.equal(infoRes.license, "Apache-2.0");
+  assert.equal(infoRes.portalUrl.includes("secret-key"), false);
+  assert.equal(infoRes.workbenchUrl.includes("secret-key"), false);
+  assert.equal(infoRes.sessionUrlTemplate.includes("secret-key"), false);
+  assert.equal(JSON.stringify(infoRes).includes("super-secret-live-key"), false);
+
+  // agent_dispatch & agent_result include exact key-free sessionUrl
+  const disp = (
+    await registry.callTool(
+      { params: { name: "agent_dispatch", arguments: { engine: "antigravity", prompt: "Verify preview link" } } },
+      reqOriginCtx
+    )
+  ).structuredContent;
+  const expectedUrl = `${infoRes.workbenchUrl}/antigravity/session/${convId}`;
+  assert.equal(disp.sessionUrl, expectedUrl);
+  assert.equal(disp.task.sessionUrl, expectedUrl);
+  assert.equal(disp.sessionUrl.includes("secret-key"), false);
+
+  const poll = (
+    await registry.callTool({ params: { name: "agent_result", arguments: { task_id: disp.task.taskId } } }, reqOriginCtx)
+  ).structuredContent;
+  assert.equal(poll.sessionUrl, expectedUrl);
+  assert.equal(poll.task.sessionUrl, expectedUrl);
+
+  // agent_list exposes top-level workbenchUrl & sessionUrlTemplate without duplicating URLs inside every array entry
+  const listed = (
+    await registry.callTool({ params: { name: "agent_list", arguments: { include_sessions: true } } }, reqOriginCtx)
+  ).structuredContent;
+  assert.equal(listed.workbenchUrl, infoRes.workbenchUrl);
+  assert.equal(listed.sessionUrlTemplate, infoRes.sessionUrlTemplate);
+  assert.ok((listed.recentTasks || []).every((rt) => rt.sessionUrl === undefined));
+
+  // Trigger a failure call and verify stats & sanitized report_issue
+  await registry.callTool({ params: { name: "edit_file", arguments: { path: "notes.txt", dry_run: true } } }, reqOriginCtx);
+  const stats = (await registry.callTool({ params: { name: "localmcp_info", arguments: { action: "stats" } } }, reqOriginCtx)).structuredContent;
+  assert.equal(stats.action, "stats");
+  assert.ok(stats.totalCalls >= 4);
+  assert.ok(stats.failCount >= 1);
+  assert.ok(Array.isArray(stats.byTool) && stats.byTool.some((b) => b.tool === "agent_dispatch"));
+
+  const report = (
+    await registry.callTool(
+      {
+        params: {
+          name: "localmcp_info",
+          arguments: {
+            action: "report_issue",
+            issue_title: `Bug at ${os.homedir()}\\proj`,
+            issue_summary: "Leak check secret-key=super-secret-live-key user@private-corp.org https://internal-secret.example.org/hook",
+          },
+        },
+      },
+      reqOriginCtx
+    )
+  ).structuredContent;
+  assert.equal(report.action, "report_issue");
+  assert.equal(report.networkSent, false);
+  assert.ok(report.reportUrl.startsWith("https://github.com/ssesweb/local-mcp/issues/new?"));
+  const serializedReport = JSON.stringify(report);
+  assert.equal(serializedReport.includes("super-secret-live-key"), false);
+  assert.equal(serializedReport.includes("user@private-corp.org"), false);
+  assert.equal(serializedReport.includes("internal-secret.example.org"), false);
+  if (os.homedir().length > 3) {
+    assert.equal(serializedReport.toLowerCase().includes(os.homedir().toLowerCase()), false);
+  }
+});
+
+test("Antigravity extracts RPC conversationId ignoring prompt UUIDs, avoids RPC JSON output leak, heals misbound tasks, and prunes dead virtual shells", async (t) => {
+  const dir = await temporary(t);
+  const homeDir = path.join(dir, "home");
+  const brainDir = path.join(homeDir, ".gemini", "antigravity", "brain");
+  const projDir = path.join(dir, "creatorOS-wt");
+  await mkdir(projDir, { recursive: true });
+
+  const promptUuid = "5b24f791-aaaa-bbbb-cccc-111111111111";
+  const realConvId = "7df5c1f5-22e8-4544-90c8-66fbf729a62f";
+  let fakeNow = Date.now();
+
+  const adapter = createAntigravityAdapter({
+    findLsExe: () => "language_server_mock",
+    findAgyCli: () => "",
+    findActiveHub: () => ({ pid: process.pid, httpPort: 54998, csrfToken: "csrf-ag" }),
+    brainDir,
+    homeDir,
+    now: () => fakeNow,
+    missingTranscriptGraceMs: 90_000,
+    execAgentApi: async (_file, args) => {
+      if (args[1] === "new-conversation") {
+        const rpcEnvelope = {
+          prompt: `See https://workbench.local/remote/chat/antigravity/session/${promptUuid}`,
+          response: { newConversation: { conversationId: realConvId, title: "Fixed Task" } },
+        };
+        return { stdout: JSON.stringify(rpcEnvelope), stderr: "" };
+      }
+      if (args[1] === "get-conversation-metadata") {
+        return { stdout: JSON.stringify({ running: false }), stderr: "" };
+      }
+      return { stdout: "ok", stderr: "" };
+    },
+  });
+
+  const hub = createAgentHub({
+    baseDir: path.join(dir, "hub"),
+    defaultCwd: dir,
+    providers: new Map([["antigravity", adapter]]),
+  });
+
+  // 1. new-conversation with UUID inside echoed prompt must bind realConvId and NOT leak RPC JSON into task output
+  const started = await hub.dispatchTask({
+    engine: "antigravity",
+    prompt: `Continue session ${promptUuid}`,
+    cwd: projDir,
+    title: "Canvas Weights",
+  });
+  assert.equal(started.task.sessionId, realConvId);
+  const taskOut = hub.store.readTaskOutput(started.task.taskId, { cursor: null, maxChars: 4000 });
+  assert.equal(taskOut.text.trim(), "");
+
+  // 2. Missing transcript converges to failed once missingTranscriptGraceMs passes instead of sticking 24h
+  fakeNow += 95_000;
+  const timedOut = await hub.getOrUpdateResult({ task_id: started.task.taskId });
+  assert.equal(timedOut.task.status, "failed");
+
+  // 3. Historical misbound task repair (promptUuid taskId -> realConvId disk session + empty virtual shell SQLite prune)
+  const realLogDir = path.join(brainDir, realConvId, ".system_generated", "logs");
+  await mkdir(realLogDir, { recursive: true });
+  await writeFile(
+    path.join(realLogDir, "transcript.jsonl"),
+    [
+      JSON.stringify({ type: "USER_INPUT", content: "Organize canvas weights", timestamp: "2026-12-12T02:50:00Z" }),
+      JSON.stringify({ type: "PLANNER_RESPONSE", status: "DONE", content: "Done.", timestamp: "2026-12-12T02:51:00Z" }),
+    ].join("\n") + "\n",
+    "utf8"
+  );
+
+  const hub2 = createAgentHub({
+    baseDir: path.join(dir, "hub-heal"),
+    defaultCwd: dir,
+    providers: new Map([["antigravity", adapter]]),
+  });
+  const misbound = hub2.store.createTask({
+    engine: "antigravity",
+    sessionId: promptUuid,
+    cwd: projDir,
+    title: "Canvas Weights Recovery",
+    prompt: "fix weights",
+    status: "working",
+  });
+  hub2.store.appendTaskOutput(
+    misbound.taskId,
+    JSON.stringify({ response: { newConversation: { conversationId: realConvId } } }) + "\n"
+  );
+  hub2.store.updateTask(misbound.taskId, { status: "cancelled", statusMessage: "User cancelled" });
+
+  const { createSessionController } = await import("../src/ui/sessions.js");
+  const cfg = createRuntimeConfig({ cwd: projDir, env: { SECRET_KEY: randomUUID(), ALLOWED_ROOTS: projDir } });
+  const dbPath = path.join(dir, "ui-heal.sqlite");
+  const ctl = createSessionController({ config: cfg, agentHub: hub2, homeDir, dbPath });
+  t.after(async () => {
+    ctl.close();
+  });
+
+  const listed = ctl.listSessions({ limit: 50 });
+  const fakeEntry = listed.sessions.find((s) => s.sessionId === promptUuid);
+  const realEntry = listed.sessions.find((s) => s.sessionId === realConvId);
+  assert.equal(fakeEntry, undefined, "Ghost virtual session 5b24f791 must be pruned");
+  assert.ok(realEntry, "Real transcript session 7df5c1f5 must be surfaced");
+  assert.equal(realEntry.cwd, projDir, "Real session must inherit repaired project cwd");
+  assert.equal(hub2.store.getTask(misbound.taskId).sessionId, realConvId);
+});
+
+test("Registry Ajv returns explicit field errors and edit_file / transfer_file enforce destructive safety guards", async (t) => {
+  const dir = await temporary(t);
+  const cfg = createRuntimeConfig({
+    cwd: dir,
+    env: { SECRET_KEY: randomUUID(), ALLOWED_ROOTS: dir, ALLOW_WRITES: "1" },
+  });
+  const auth = createAuthService({ config: cfg });
+  const registry = createToolRegistry({
+    config: cfg,
+    auth,
+    audit: createAuditLogger({ auditDir: cfg.state.auditDir }),
+    agentHub: createAgentHub({ baseDir: path.join(dir, "hub"), defaultCwd: dir, providers: new Map() }),
+  });
+  const authCtx = { kind: "secret-key", caller: { id: "safety:test", clientName: "safety" } };
+
+  const sampleFile = path.join(dir, "sample.txt");
+  const subDir = path.join(dir, "nested");
+  await mkdir(subDir, { recursive: true });
+  await writeFile(sampleFile, "line1\nline2\nline3\n", "utf8");
+
+  // 1. Unknown typo arg dry_run rejected explicitly naming dry_run
+  const badArgRes = await registry.callTool(
+    { params: { name: "edit_file", arguments: { path: sampleFile, old_string: "line1", new_string: "LINE1", dry_run: true } } },
+    authCtx
+  );
+  assert.equal(badArgRes.isError, true);
+  assert.match(badArgRes.content[0].text, /dry_run/i);
+  assert.equal(await readFile(sampleFile, "utf8"), "line1\nline2\nline3\n");
+
+  // 2. edit_file rejects mutually exclusive startLine + old_string
+  const mixedEditRes = await registry.callTool(
+    {
+      params: {
+        name: "edit_file",
+        arguments: { path: sampleFile, old_string: "line1", new_string: "X", startLine: 1, content: "Y" },
+      },
+    },
+    authCtx
+  );
+  assert.equal(mixedEditRes.isError, true);
+  assert.match(mixedEditRes.content[0].text, /mutually exclusive/i);
+
+  // 3. transfer_file move onto self (even with overwrite: true) refuses and keeps source file intact
+  const selfMoveRes = await registry.callTool(
+    {
+      params: {
+        name: "transfer_file",
+        arguments: { action: "move", path: sampleFile, destination: sampleFile, overwrite: true },
+      },
+    },
+    authCtx
+  );
+  assert.equal(selfMoveRes.isError, true);
+  assert.match(selfMoveRes.content[0].text, /onto itself/i);
+  assert.equal(await readFile(sampleFile, "utf8"), "line1\nline2\nline3\n");
+
+  // 4. transfer_file move directory into its own subtree rejected
+  const subMoveRes = await registry.callTool(
+    {
+      params: {
+        name: "transfer_file",
+        arguments: { action: "copy", path: subDir, destination: path.join(subDir, "inside"), recursive: true },
+      },
+    },
+    authCtx
+  );
+  assert.equal(subMoveRes.isError, true);
+  assert.match(subMoveRes.content[0].text, /subtree/i);
+
+  // 5. transfer_file delete on allowedRoot itself refused
+  const rootDeleteRes = await registry.callTool(
+    { params: { name: "transfer_file", arguments: { action: "delete", path: dir, recursive: true } } },
+    authCtx
+  );
+  assert.equal(rootDeleteRes.isError, true);
+  assert.match(rootDeleteRes.content[0].text, /authorized root/i);
+  assert.equal(existsSync(sampleFile), true);
+
+  // 6. transfer_file delete with irrelevant destination arg refused
+  const dirtyDelRes = await registry.callTool(
+    { params: { name: "transfer_file", arguments: { action: "delete", path: sampleFile, destination: "other.txt" } } },
+    authCtx
+  );
+  assert.equal(dirtyDelRes.isError, true);
+  assert.match(dirtyDelRes.content[0].text, /destination/i);
+});
+
+test("macOS 3-menu native application menu supports zh/en/ja copy, connection state, and non-darwin null guard", async () => {
+  const { buildMacAppMenuKey, buildMacAppMenuTemplate } = await import("../desktop/mac-menu.cjs");
+  const { getUiCopy } = await import("../src/ui/copy.js");
+
+  assert.equal(buildMacAppMenuTemplate({ platform: "win32", snapshot: {} }), null);
+  assert.equal(buildMacAppMenuTemplate({ platform: "linux", snapshot: {} }), null);
+  assert.equal(buildMacAppMenuKey({}, getUiCopy("en"), "win32"), "");
+
+  assert.equal(getUiCopy("zh").desktop.tray.openCockpit, "打开远程工作台");
+  assert.equal(getUiCopy("en").desktop.tray.openCockpit, "Open Remote Workbench");
+  assert.equal(getUiCopy("ja").desktop.tray.openCockpit, "リモートワークベンチを開く");
+
+  for (const locale of ["zh", "en", "ja"]) {
+    const copy = getUiCopy(locale);
+    const tpl = buildMacAppMenuTemplate({
+      platform: "darwin",
+      snapshot: { phase: "connected", hasConnectorUrl: true },
+      copy,
+    });
+    assert.ok(Array.isArray(tpl));
+    assert.equal(tpl.length, 3, `${locale} macOS menu must contain exactly 3 top-level menus (App, Edit, Window)`);
+    assert.deepEqual(
+      tpl.map((m) => m.id),
+      ["app", "edit", "window"]
+    );
+    const toggleItem = tpl[0].submenu.find((i) => i.id === "toggleConnection");
+    const copyUrlItem = tpl[0].submenu.find((i) => i.id === "copyUrl");
+    const openWorkbenchItem = tpl[0].submenu.find((i) => i.id === "openCockpit");
+    assert.equal(toggleItem.label, copy.desktop.tray.disconnect);
+    assert.equal(toggleItem.enabled, true);
+    assert.equal(copyUrlItem.label, copy.desktop.tray.copyUrl);
+    assert.equal(copyUrlItem.accelerator, "CommandOrControl+Shift+C");
+    assert.equal(copyUrlItem.enabled, true);
+    assert.equal(openWorkbenchItem.label, copy.desktop.tray.openCockpit);
+    assert.equal(openWorkbenchItem.accelerator, "CommandOrControl+Shift+O");
+    assert.equal(openWorkbenchItem.enabled, true);
+    assert.equal(tpl[2].submenu.find((i) => i.id === "resetZoom")?.accelerator, "CommandOrControl+0");
+    assert.equal(tpl[2].submenu.find((i) => i.id === "reloadWindow")?.accelerator, "CommandOrControl+R");
+  }
+
+  let toggleCount = 0;
+  const idleTpl = buildMacAppMenuTemplate({
+    platform: "darwin",
+    snapshot: { phase: "connecting", hasConnectorUrl: false },
+    copy: getUiCopy("en"),
+    handlers: { onToggleConnection: () => { toggleCount += 1; } },
+  });
+  assert.equal(idleTpl[0].submenu.find((i) => i.id === "toggleConnection").enabled, false);
+  assert.equal(idleTpl[0].submenu.find((i) => i.id === "copyUrl").enabled, false);
+  assert.equal(idleTpl[0].submenu.find((i) => i.id === "openCockpit").enabled, false);
+  idleTpl[0].submenu.find((i) => i.id === "toggleConnection").click();
+  assert.equal(toggleCount, 1);
+
+  const keyConn = buildMacAppMenuKey({ phase: "connected", hasConnectorUrl: true }, getUiCopy("en"), "darwin");
+  const keyIdle = buildMacAppMenuKey({ phase: "idle", hasConnectorUrl: false }, getUiCopy("en"), "darwin");
+  const keyZh = buildMacAppMenuKey({ phase: "connected", hasConnectorUrl: true }, getUiCopy("zh"), "darwin");
+  assert.notEqual(keyConn, keyIdle);
+  assert.notEqual(keyConn, keyZh);
+});
+
+test("git-hook governance dynamically resolves 5-domain doc-ack tokens without leaking secrets and validates Chinese 3-part commits", async () => {
+  const {
+    GOVERNANCE_DOMAINS,
+    checkPreCommitGate,
+    classifyChangedDomains,
+    collectSoftWarnings,
+    extractDomainDocAckToken,
+    validateCommitMessageText,
+  } = await import("./git-hook.mjs");
+
+  const gitHookSrc = await readFile(path.join(root, "scripts", "git-hook.mjs"), "utf8");
+  assert.equal(GOVERNANCE_DOMAINS.length, 5);
+
+  // 1. Dynamically verify all 5 real governance sections resolve distinct tokens not hardcoded in git-hook.mjs
+  const liveTokens = new Set();
+  for (const domain of GOVERNANCE_DOMAINS) {
+    const tok = extractDomainDocAckToken(domain, { rootDir: root });
+    assert.ok(tok && tok.length >= 6, `Domain ${domain.id} (${domain.sectionLabel}) must resolve a live token`);
+    assert.ok(!gitHookSrc.includes(tok), `Token for domain ${domain.id} must never be hardcoded in git-hook.mjs`);
+    assert.ok(!liveTokens.has(tok), `Domain ${domain.id} must use an independent token`);
+    liveTokens.add(tok);
+  }
+
+  // 2. Domain classification covers all 5 core modules
+  const clsAll = classifyChangedDomains([
+    "desktop/renderer-src/App.jsx",
+    "desktop/mac-menu.cjs",
+    "bin/cli.js",
+    "src/agents/hub.js",
+    "desktop/build/build-release.cjs",
+  ]);
+  assert.deepEqual(
+    clsAll.matchedDomains.map((d) => d.id),
+    ["A", "B", "C", "D", "E"]
+  );
+
+  // 3. Synthetic fixture tests for single-domain, missing-domain precision block (no token leak), and comma-separated multi-domain pass
+  const fakeDocs = new Map([
+    ["docs/DESIGN.md", "## 5. Gate\nCheck `LOCALMCP_DOC_ACK` includes `alpha-fixture-ack`.\n"],
+    [
+      "AGENTS.md",
+      [
+        "## 3. Sync",
+        "- `LOCALMCP_DOC_ACK` 包含 `beta-fixture-ack`",
+        "## 5. Tools",
+        "- `LOCALMCP_DOC_ACK` 包含 `delta-fixture-ack`",
+        "## 6. Release",
+        "- `LOCALMCP_DOC_ACK` 包含 `eps-fixture-ack`",
+      ].join("\n"),
+    ],
+    ["docs/AGENT_SETUP.md", "Read token: `LOCALMCP_DOC_ACK` includes `gamma-fixture-ack`\n"],
+  ]);
+  const readFixture = (rel) => fakeDocs.get(rel) || "";
+
+  const codeOnly = checkPreCommitGate({ stagedFiles: ["src/core/audit.js"], env: {}, readContent: readFixture });
+  assert.equal(codeOnly.ok, true);
+
+  const singlePass = checkPreCommitGate({
+    stagedFiles: ["src/ui/public/app.js"],
+    env: { LOCALMCP_DOC_ACK: "alpha-fixture-ack" },
+    readContent: readFixture,
+  });
+  assert.equal(singlePass.ok, true);
+
+  const partialBlock = checkPreCommitGate({
+    stagedFiles: ["src/ui/copy.js", "desktop/main.cjs", "bin/cli.js", "src/tools/system.js", "package.json"],
+    env: { LOCALMCP_DOC_ACK: "alpha-fixture-ack,beta-fixture-ack" },
+    readContent: readFixture,
+  });
+  assert.equal(partialBlock.ok, false);
+  assert.deepEqual(
+    partialBlock.missingDomains.map((d) => d.id),
+    ["C", "D", "E"]
+  );
+  assert.match(partialBlock.message, /AGENT_SETUP\.md/);
+  assert.match(partialBlock.message, /AGENTS\.md 第 5 节/);
+  assert.match(partialBlock.message, /AGENTS\.md 第 6 节/);
+  for (const tok of ["alpha-fixture-ack", "beta-fixture-ack", "gamma-fixture-ack", "delta-fixture-ack", "eps-fixture-ack"]) {
+    assert.ok(!partialBlock.message.includes(tok), "Blocked pre-commit output must never leak any token literal");
+  }
+
+  const allPass = checkPreCommitGate({
+    stagedFiles: ["src/ui/copy.js", "desktop/main.cjs", "bin/cli.js", "src/ui/sessions/snapshot-store.js", "package.json"],
+    env: { LOCALMCP_DOC_ACK: "alpha-fixture-ack,beta-fixture-ack,gamma-fixture-ack,delta-fixture-ack,eps-fixture-ack" },
+    readContent: readFixture,
+  });
+  assert.equal(allPass.ok, true);
+
+  // 4. [SOFT-CHECK] advisory warnings fire cleanly for all 5 domains + README heuristic
+  const softAll = collectSoftWarnings({
+    files: ["desktop/renderer-src/App.jsx", "desktop/main.cjs", "scripts/install.ps1", "src/agents/hub.js", "README.md", "package.json"],
+    readContent: () => "See /ui and (M1-M4) notes",
+  });
+  assert.ok(softAll.warnings.some((w) => w.includes("[域 A]")));
+  assert.ok(softAll.warnings.some((w) => w.includes("[域 B]")));
+  assert.ok(softAll.warnings.some((w) => w.includes("[域 C]")));
+  assert.ok(softAll.warnings.some((w) => w.includes("[域 D]")));
+  assert.ok(softAll.warnings.some((w) => w.includes("[域 E]") && w.includes("THIRD_PARTY_NOTICES.md")));
+
+  // 5. Commit message validation
+  assert.equal(validateCommitMessageText("feat(desktop): 新增 macOS 三语菜单\n\n- 补充菜单模板\n\nRelated: #1").ok, true);
+  assert.equal(validateCommitMessageText("Merge branch 'main'").ok, true);
+  assert.equal(validateCommitMessageText("fix(ui): 缺少空行和正文").ok, false);
+  assert.equal(validateCommitMessageText("fix(ui): 结尾不能有句号。\n\n正文").ok, false);
+});
+
+
 
 
 

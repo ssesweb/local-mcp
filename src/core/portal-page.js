@@ -364,7 +364,7 @@ export function renderPortalPageHtml({
     }
     .ctl-btn {
       appearance: none;
-      height: 30px;
+      height: 32px;
       padding: 0 10px;
       border: 1px solid var(--border);
       border-radius: 2px;
@@ -765,7 +765,6 @@ export function renderPortalPageHtml({
               </span>
               <h2 class="card-title" id="js-slot-title">${htmlEscape(t.extSlotTitle)}</h2>
             </div>
-            <p class="card-desc" id="js-slot-desc">${htmlEscape(t.extSlotDesc)}</p>
           </div>
         </div>
       </section>
@@ -896,7 +895,6 @@ export function renderPortalPageHtml({
         setText("js-rc-desc", d.remoteChatDesc);
         setText("js-rc-cta", d.remoteChatCta);
         setText("js-slot-title", d.extSlotTitle);
-        setText("js-slot-desc", d.extSlotDesc);
 
         var btns = document.querySelectorAll(".lang-opt");
         for (var i = 0; i < btns.length; i++) {

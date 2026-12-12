@@ -7,6 +7,7 @@ import {
   extractCredentialFromInput,
   renderAuthPageHtml,
 } from "./auth-page.js";
+import { extractRequestOrigin } from "./remote-links.js";
 
 export { extractCredentialFromInput };
 
@@ -427,6 +428,7 @@ export function createAuthService({ config }) {
     }
     return {
       ...baseAuth,
+      requestOrigin: extractRequestOrigin(req, config.state.port),
       caller: resolveCaller(req, url, baseAuth),
     };
   }

@@ -47,6 +47,139 @@ import {
 
 const execFileAsync = promisify(execFile);
 
+const DEFAULT_MISSING_TRANSCRIPT_GRACE_MS = 90_000;
+const UUID_CAPTURE_RE = "([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})";
+const STRUCTURED_CONV_KEY_PATTERNS = [
+  new RegExp(`"conversationId"\\s*:\\s*"${UUID_CAPTURE_RE}"`, "i"),
+  new RegExp(`"cascadeId"\\s*:\\s*"${UUID_CAPTURE_RE}"`, "i"),
+  new RegExp(`"conversation_id"\\s*:\\s*"${UUID_CAPTURE_RE}"`, "i"),
+  new RegExp(`"conversation"\\s*:\\s*\\{\\s*"id"\\s*:\\s*"${UUID_CAPTURE_RE}"`, "i"),
+];
+
+function extractUuidFromRpcObject(obj) {
+  if (!obj || typeof obj !== "object") return "";
+  const candidates = [
+    obj?.response?.newConversation?.conversationId,
+    obj?.response?.sendMessage?.conversationId,
+    obj?.newConversation?.conversationId,
+    obj?.conversation?.id,
+    obj?.conversationId,
+    obj?.cascadeId,
+    obj?.conversation_id,
+  ];
+  for (const cand of candidates) {
+    const clean = String(cand || "").trim();
+    if (isUuid(clean)) return clean;
+  }
+  return "";
+}
+
+function scanJsonObjectsInText(text) {
+  const out = [];
+  const src = String(text || "");
+  for (let i = 0; i < src.length; i += 1) {
+    if (src[i] !== "{") continue;
+    let depth = 0;
+    let inStr = false;
+    let esc = false;
+    for (let j = i; j < src.length; j += 1) {
+      const ch = src[j];
+      if (esc) {
+        esc = false;
+        continue;
+      }
+      if (ch === "\\" && inStr) {
+        esc = true;
+        continue;
+      }
+      if (ch === '"') {
+        inStr = !inStr;
+        continue;
+      }
+      if (inStr) continue;
+      if (ch === "{") depth += 1;
+      else if (ch === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          const slice = src.slice(i, j + 1);
+          try {
+            const parsed = JSON.parse(slice);
+            if (parsed && typeof parsed === "object") out.push(parsed);
+          } catch {}
+          i = j;
+          break;
+        }
+      }
+    }
+  }
+  return out;
+}
+
+export function isAntigravityRpcEnvelope(text) {
+  const trimmed = String(text || "").trim();
+  if (!trimmed) return false;
+  if (/^\s*\{\s*"response"\s*:\s*\{\s*"(?:newConversation|sendMessage|startCascade|sendUserCascadeMessage)"\b/i.test(trimmed)) {
+    return true;
+  }
+  for (const obj of scanJsonObjectsInText(trimmed)) {
+    if (
+      obj?.response &&
+      typeof obj.response === "object" &&
+      ("newConversation" in obj.response ||
+        "sendMessage" in obj.response ||
+        "startCascade" in obj.response ||
+        "sendUserCascadeMessage" in obj.response)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function extractAntigravityConversationId(stdout, stderr = "") {
+  const rawOut = String(stdout || "").trim();
+  const combined = `${rawOut}\n${String(stderr || "").trim()}`.trim();
+  if (!combined) return "";
+
+  for (const chunk of [rawOut, combined]) {
+    if (!chunk) continue;
+    try {
+      const parsed = JSON.parse(chunk);
+      const id = extractUuidFromRpcObject(parsed);
+      if (id) return id;
+    } catch {}
+  }
+
+  for (const chunk of [rawOut, combined]) {
+    if (!chunk) continue;
+    for (const line of chunk.split(/\r?\n/)) {
+      const t = line.trim();
+      if (!t.startsWith("{")) continue;
+      try {
+        const parsed = JSON.parse(t);
+        const id = extractUuidFromRpcObject(parsed);
+        if (id) return id;
+      } catch {}
+    }
+    for (const obj of scanJsonObjectsInText(chunk)) {
+      const id = extractUuidFromRpcObject(obj);
+      if (id) return id;
+    }
+  }
+
+  for (const re of STRUCTURED_CONV_KEY_PATTERNS) {
+    const m = combined.match(re);
+    if (m && isUuid(m[1])) return m[1];
+  }
+
+  // Only fall back to bare UUID matching for plain non-JSON CLI text; never pull UUIDs out of echoed prompt/URL JSON payloads.
+  if (!isAntigravityRpcEnvelope(combined) && !/"prompt"\s*:/.test(combined) && !combined.includes("{")) {
+    const bare = combined.match(UUID_FIND_RE);
+    if (bare && isUuid(bare[0])) return bare[0];
+  }
+  return "";
+}
+
 export function createAntigravityAdapter({
   findLsExe: findLsExeOverride,
   findAgyCli: findAgyCliOverride,
@@ -58,6 +191,7 @@ export function createAntigravityAdapter({
   spawnCli: spawnCliOverride,
   now: nowOverride,
   staleReplyWaitWindowMs = DEFAULT_STALE_REPLY_WAIT_WINDOW_MS,
+  missingTranscriptGraceMs = DEFAULT_MISSING_TRANSCRIPT_GRACE_MS,
   cuaClient,
   checkQuarantine,
 } = {}) {
@@ -462,8 +596,7 @@ export function createAntigravityAdapter({
         args.push(prompt);
         const { stdout, stderr } = await runAgentApi(args, 25_000);
         const combined = `${stdout}\n${stderr}`.trim();
-        const match = combined.match(UUID_FIND_RE);
-        const sessionId = match ? match[0] : "";
+        const sessionId = extractAntigravityConversationId(stdout, stderr);
         if (!sessionId) {
           throw new Error(`Antigravity new-conversation did not return a conversation ID: ${combined.slice(0, 240)}`);
         }
@@ -474,7 +607,6 @@ export function createAntigravityAdapter({
           remoteStopSupported: Boolean(findActiveHub()),
           transport: "agentapi",
           foregroundVisible: true,
-          initialOutput: combined,
         };
       };
 
@@ -555,6 +687,32 @@ export function createAntigravityAdapter({
       const nowMs = getNow();
       const tail = readTranscriptTail(task.sessionId, 16, resolveBrainDir());
       const inferred = inferAntigravityState(tail.entries, tail.mtimeMs, nowMs);
+      const runningHint = /"running"\s*:\s*true|STATUS_RUNNING|in_progress/i.test(metadataText);
+      const hadExistingTranscript = Boolean(
+        (Number.isFinite(task.baselineMtimeMs) && Number(task.baselineMtimeMs) > 0) ||
+          (Number.isFinite(task.baselineLineCount) && Number(task.baselineLineCount) > 0) ||
+          (Number.isFinite(task.baselineSize) && Number(task.baselineSize) > 0) ||
+          task.baselineTailFingerprint ||
+          task.baselinePlannerFingerprint ||
+          task.baselineSummary
+      );
+      if (!hadExistingTranscript && tail.entries.length === 0) {
+        const dispatchedAtMs = Number.isFinite(task.dispatchedAtMs)
+          ? Number(task.dispatchedAtMs)
+          : Date.parse(task.createdAt || "") || 0;
+        const elapsedMs = dispatchedAtMs > 0 ? Math.max(0, nowMs - dispatchedAtMs) : 0;
+        const maxHardWaitMs = Math.max(missingTranscriptGraceMs * 4, 300_000);
+        if ((!runningHint && elapsedMs >= missingTranscriptGraceMs) || elapsedMs >= maxHardWaitMs) {
+          return {
+            status: "failed",
+            statusMessage: "Antigravity session did not start (no transcript found)",
+            error: {
+              code: -32000,
+              message: "Antigravity conversation produced no transcript within the startup grace window.",
+            },
+          };
+        }
+      }
 
       if (isTranscriptStillAtBaseline(tail, inferred, task, nowMs, staleReplyWaitWindowMs)) {
         return {
@@ -563,7 +721,6 @@ export function createAntigravityAdapter({
         };
       }
 
-      const runningHint = /"running"\s*:\s*true|STATUS_RUNNING|in_progress/i.test(metadataText);
       let status = inferred.status;
       if (runningHint && status === "completed") {
         status = "working";
@@ -642,12 +799,15 @@ export function createAntigravityAdapter({
           asUserArgs.push(cleanTargetId, message);
           try {
             const { stdout, stderr } = await runAgentApi(asUserArgs, 20_000);
+            const rawOut = `${stdout}\n${stderr}`.trim();
             return {
               delivered: true,
               transport: "agentapi",
               foregroundVisible: true,
               asUser: true,
-              output: `${stdout}\n${stderr}`.trim().slice(0, 400),
+              output: isAntigravityRpcEnvelope(rawOut)
+                ? `Dispatched message to Antigravity (${cleanTargetId.slice(0, 8)})`
+                : rawOut.slice(0, 400),
               baseline,
             };
           } catch {
@@ -658,12 +818,15 @@ export function createAntigravityAdapter({
           ["send-message", `--title=${cleanTitle}`, cleanTargetId, message],
           20_000
         );
+        const rawOut = `${stdout}\n${stderr}`.trim();
         return {
           delivered: true,
           transport: "agentapi",
           foregroundVisible: true,
           asUser: false,
-          output: `${stdout}\n${stderr}`.trim().slice(0, 400),
+          output: isAntigravityRpcEnvelope(rawOut)
+            ? `Dispatched message to Antigravity (${cleanTargetId.slice(0, 8)})`
+            : rawOut.slice(0, 400),
           baseline,
         };
       };

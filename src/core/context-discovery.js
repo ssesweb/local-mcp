@@ -769,7 +769,14 @@ export function buildServerInstructions({ config, guideRawOverride } = {}) {
     lines.push("", `User guide (${guide.path}): empty.`);
   }
 
-  lines.push("", "Default working practices:", ...defaults.map((d) => `- ${d}`));
+  const instrLocale = resolveRuntimeLocale(config.state.uiLanguage || "auto");
+  const sessionPreviewHint =
+    instrLocale === "en"
+      ? "When agent_dispatch / agent_result returns a key-free sessionUrl (or build one from localmcp_info / agent_list sessionUrlTemplate + { engine, sessionId }), share it so the user can open Remote Workbench live."
+      : instrLocale === "ja"
+      ? "agent_dispatch / agent_result が返すキー不要の sessionUrl（または localmcp_info / agent_list の sessionUrlTemplate と { engine, sessionId } による連結URL）を共有すると、ユーザーはリモートワークベンチで即座にライブ確認できます。"
+      : "拿到 agent_dispatch / agent_result 返回的无密钥 sessionUrl（或用 localmcp_info / agent_list 的 sessionUrlTemplate 拼接 { engine, sessionId }）时，可直接发给用户打开远程工作台实时预览或接管。";
+  lines.push("", "Default working practices:", ...defaults.map((d) => `- ${d}`), `- ${sessionPreviewHint}`);
 
   if (skills.skills.length > 0) {
     const preview =

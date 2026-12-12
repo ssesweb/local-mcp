@@ -1,6 +1,11 @@
 import { existsSync, statSync } from "node:fs";
 import path from "node:path";
 
+import {
+  extractAntigravityConversationId,
+  isAntigravityRpcEnvelope,
+} from "../../agents/providers/antigravity.js";
+import { isUuid } from "../../agents/providers/bin-resolve.js";
 import { isPidAlive } from "../../agents/process-utils.js";
 import { sanitizeSensitiveText } from "../../agents/store.js";
 import { buildFastDshIndexEntries } from "../session-index.js";
@@ -12,6 +17,51 @@ import { loadGeminiSessionDetail } from "./gemini.js";
 import { MAX_SESSIONS_PER_ENGINE, normalizeToolStep } from "./io-cache.js";
 import { loadOpenCodeSessionDetail } from "./opencode.js";
 import { loadZCodeSessionDetail } from "./zcode.js";
+
+export function isFallbackSessionTitle(title) {
+  const s = String(title || "").trim();
+  if (!s) return true;
+  return /^(?:会话\s+[0-9a-f]{6,}|(?:Codex|Claude)\s+[0-9a-z_-]{6,})$/i.test(s) || /\s·\s*[0-9a-f]{8}$/i.test(s);
+}
+
+export function sanitizeTaskTimelineOutput(rawText) {
+  const text = String(rawText || "");
+  if (!text.trim()) return "";
+  if (isAntigravityRpcEnvelope(text)) return "";
+  return text;
+}
+
+export function healAntigravityMisboundTask(agentHub, task) {
+  if (!task || task.engine !== "antigravity" || !task.taskId) return task;
+  const candidates = [];
+  if (task.result?.summary) candidates.push(String(task.result.summary));
+  try {
+    const out = agentHub?.store?.readTaskOutput?.(task.taskId, { cursor: null, maxChars: 16384 });
+    if (out?.text) candidates.push(String(out.text));
+  } catch {}
+  for (const raw of candidates) {
+    if (!raw || !raw.includes("conversationId")) continue;
+    if (!isAntigravityRpcEnvelope(raw) && !/"newConversation"\s*:/.test(raw)) continue;
+    const realSid = extractAntigravityConversationId(raw);
+    if (realSid && isUuid(realSid) && realSid !== task.sessionId) {
+      task.sessionId = realSid;
+      try {
+        agentHub?.store?.repairTaskSessionId?.(task.taskId, realSid);
+      } catch {}
+      try {
+        agentHub?._recordSessionIndex?.({
+          engine: task.engine,
+          sessionId: realSid,
+          cwd: task.cwd || "",
+          title: task.title || "",
+          updatedAt: task.lastUpdatedAt || task.createdAt || "",
+        });
+      } catch {}
+      return task;
+    }
+  }
+  return task;
+}
 
 export function mapTaskStatusToUi(task) {
   if (!task) return "ready";
@@ -227,6 +277,7 @@ export function getTasksGroupedBySession(agentHub) {
   const grouped = new Map();
   for (const t of tasks) {
     if (!t?.taskId) continue;
+    healAntigravityMisboundTask(agentHub, t);
     const sid = t.sessionId || "";
     const key = sid ? `${t.engine}:${sid}` : `task:${t.taskId}`;
     let list = grouped.get(key);

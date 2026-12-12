@@ -2343,7 +2343,7 @@ export default function App() {
         (typeof entry?.exitCode === "number" && entry.exitCode !== 0);
       const isAgent = /^(?:agent_|ui_session_)/.test(toolName);
       const isWrite =
-        /^(?:write_file|edit_file|apply_patch|run_shell|run_command|run_powershell|run_applescript|desktop_act|move_mouse|mouse_click|press_keys|type_text|gui_|open_target|open_|transfer_file|expose_port|self_update)/.test(
+        /^(?:write_file|edit_file|apply_patch|run_shell|run_command|run_powershell|run_applescript|desktop_act|move_mouse|mouse_click|press_keys|type_text|gui_|open_target|open_|transfer_file|expose_port|localmcp_info)/.test(
           toolName
         );
       const kind = isErr ? "error" : isAgent ? "agent" : isWrite ? "write" : "read";

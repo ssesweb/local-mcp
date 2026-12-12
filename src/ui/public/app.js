@@ -121,6 +121,8 @@ const ICONS = {
   atSign: `<svg width="14" height="14" ${ICON_ATTR}><circle cx="12" cy="12" r="4"></circle><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8"></path></svg>`,
   fileText: `<svg width="13" height="13" ${ICON_ATTR}><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line></svg>`,
   paperclip: `<svg width="13" height="13" ${ICON_ATTR}><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"></path></svg>`,
+  pause: `<svg width="13" height="13" ${ICON_ATTR}><rect x="6" y="4" width="4" height="16" rx="1"></rect><rect x="14" y="4" width="4" height="16" rx="1"></rect></svg>`,
+  play: `<svg width="13" height="13" ${ICON_ATTR}><polygon points="6 4 20 12 6 20 6 4"></polygon></svg>`,
 };
 
 const mqPhone = window.matchMedia("(max-width: 639px)");
@@ -167,6 +169,11 @@ function readStoredWidth(key) {
   return Number.isFinite(n) && n > 0 ? Math.round(n) : null;
 }
 
+const MOD_BTN_W = 128;
+const MOD_GRID_GAP = 8;
+const PANE_RESIZER_W = 5;
+const ALIGNED_RIGHT_DEFAULT = MOD_BTN_W * 3 + MOD_GRID_GAP * 3 - PANE_RESIZER_W;
+
 function getPaneTierBounds() {
   const vw = window.innerWidth || 1440;
   if (vw >= 1920) {
@@ -174,7 +181,7 @@ function getPaneTierBounds() {
       leftDefault: 360,
       leftMin: 240,
       leftMax: Math.min(520, Math.floor(vw * 0.28)),
-      rightDefault: 620,
+      rightDefault: ALIGNED_RIGHT_DEFAULT,
       rightMin: 360,
       rightMax: Math.min(920, Math.floor(vw * 0.44)),
       minCenter: 540,
@@ -197,7 +204,7 @@ function getPaneTierBounds() {
     leftDefault: 308,
     leftMin: 220,
     leftMax: 440,
-    rightDefault: 420,
+    rightDefault: ALIGNED_RIGHT_DEFAULT,
     rightMin: 300,
     rightMax: 680,
     minCenter: 480,
@@ -353,6 +360,13 @@ const state = {
   pagedSessions: new Set(),
   sessionView: localStorage.getItem("lmcp_ui_session_view") || "projects",
   expandedProjects: new Map(), // projectKey -> boolean
+  anchoredProjectOrder: [],
+  listRefreshPaused: false,
+  listHovering: false,
+  listPointerDown: false,
+  listScrollFrozenUntil: 0,
+  pendingListPatch: false,
+  pendingListSnapshot: null,
   editingSessionId: "",
   editingSessionScope: "",
   editingSessionDraft: "",
@@ -1963,7 +1977,99 @@ async function loadCockpitData({ initial = false, targetId = state.selectedId, k
   return true;
 }
 
-async function refreshSessionsSlice({ skipPatch = false } = {}) {
+let listFreezeFlushTimer = null;
+
+function isLeftListAutoFrozen() {
+  if (state.editingSessionId || state.renamingSession) return true;
+  if (state.openCombo === "engine" || state.openCombo === "project") return true;
+  if (state.listPointerDown || state.listHovering) return true;
+  if (Date.now() < state.listScrollFrozenUntil) return true;
+  try {
+    const pane = typeof document !== "undefined" ? document.querySelector(".session-pane") : null;
+    if (pane && pane.matches(":hover")) return true;
+  } catch {}
+  return false;
+}
+
+function isLeftListRefreshFrozen() {
+  return Boolean(state.listRefreshPaused || isLeftListAutoFrozen());
+}
+
+function resetProjectOrderAnchor() {
+  state.anchoredProjectOrder = [];
+}
+
+function anchorOrderedProjectGroups(rawGroups) {
+  const list = Array.isArray(rawGroups) ? rawGroups : [];
+  if (list.length === 0) return list;
+  if (!Array.isArray(state.anchoredProjectOrder) || state.anchoredProjectOrder.length === 0) {
+    state.anchoredProjectOrder = list.map((g) => g.key);
+    return list;
+  }
+  const byKey = new Map(list.map((g) => [g.key, g]));
+  const ordered = [];
+  const seen = new Set();
+  for (const key of state.anchoredProjectOrder) {
+    const g = byKey.get(key);
+    if (g && !seen.has(key)) {
+      seen.add(key);
+      ordered.push(g);
+    }
+  }
+  for (const g of list) {
+    if (!seen.has(g.key)) {
+      seen.add(g.key);
+      state.anchoredProjectOrder.push(g.key);
+      ordered.push(g);
+    }
+  }
+  return ordered;
+}
+
+function patchListPauseButtonOnly() {
+  const btn = document.getElementById("list-pause-btn");
+  if (!btn) return;
+  const paused = Boolean(state.listRefreshPaused);
+  const tip = paused ? UI_COPY.session.resumeRefresh || "Resume refresh" : UI_COPY.session.pauseRefresh || "Pause refresh";
+  btn.classList.toggle("is-active", paused);
+  btn.title = tip;
+  btn.setAttribute("aria-label", tip);
+  btn.innerHTML = paused ? ICONS.play : ICONS.pause;
+}
+
+function flushPendingListUpdates({ force = false } = {}) {
+  if (!force && isLeftListRefreshFrozen()) {
+    if (Date.now() < state.listScrollFrozenUntil) {
+      scheduleDeferredListFlush(Math.max(80, state.listScrollFrozenUntil - Date.now() + 20));
+    }
+    return false;
+  }
+  const snap = state.pendingListSnapshot;
+  const hadPending = Boolean(state.pendingListPatch || snap);
+  if (snap) {
+    state.pendingListSnapshot = null;
+    state.sessions = snap.sessions;
+    if (Array.isArray(snap.projects)) state.projects = snap.projects;
+    if (snap.stats) state.stats = snap.stats;
+    state.hasMore = snap.hasMore;
+    state.nextOffset = snap.nextOffset;
+  }
+  if (hadPending) {
+    state.pendingListPatch = false;
+    patchSessionListOnly({ force: true });
+    return true;
+  }
+  return false;
+}
+
+function scheduleDeferredListFlush(delayMs = 150) {
+  clearTimeout(listFreezeFlushTimer);
+  listFreezeFlushTimer = setTimeout(() => {
+    flushPendingListUpdates();
+  }, delayMs);
+}
+
+async function refreshSessionsSlice({ skipPatch = false, background = false } = {}) {
   const seq = ++loadSeq;
   const hasAny = state.sessions.length > 0;
   let skelTimer = null;
@@ -1971,7 +2077,7 @@ async function refreshSessionsSlice({ skipPatch = false } = {}) {
     skelTimer = setTimeout(() => {
       if (seq === loadSeq && state.sessions.length === 0) {
         state.listLoading = true;
-        patchSessionListOnly();
+        patchSessionListOnly({ force: true });
       }
     }, 80);
   }
@@ -1980,12 +2086,25 @@ async function refreshSessionsSlice({ skipPatch = false } = {}) {
     const res = await apiFetch(`/api/ui/sessions?${params.toString()}`);
     if (!res.ok || seq !== loadSeq) return;
     state.listLoading = false;
-    state.sessions = res.data.sessions || [];
-    if (Array.isArray(res.data.projects)) state.projects = res.data.projects;
-    if (res.data.stats) state.stats = res.data.stats;
-    state.hasMore = Boolean(res.data.hasMore);
-    state.nextOffset = Number(res.data.nextOffset ?? state.sessions.length);
-    if (!skipPatch) patchSessionListOnly();
+    const incoming = {
+      sessions: res.data.sessions || [],
+      projects: Array.isArray(res.data.projects) ? res.data.projects : null,
+      stats: res.data.stats || null,
+      hasMore: Boolean(res.data.hasMore),
+      nextOffset: Number(res.data.nextOffset ?? (res.data.sessions || []).length),
+    };
+    if (background && isLeftListRefreshFrozen()) {
+      state.pendingListSnapshot = incoming;
+      state.pendingListPatch = true;
+      return;
+    }
+    state.pendingListSnapshot = null;
+    state.sessions = incoming.sessions;
+    if (incoming.projects) state.projects = incoming.projects;
+    if (incoming.stats) state.stats = incoming.stats;
+    state.hasMore = incoming.hasMore;
+    state.nextOffset = incoming.nextOffset;
+    if (!skipPatch) patchSessionListOnly({ force: !background });
   } finally {
     clearTimeout(skelTimer);
     state.listLoading = false;
@@ -1995,7 +2114,7 @@ async function refreshSessionsSlice({ skipPatch = false } = {}) {
 async function loadMoreRecentSessions() {
   if (state.loadingMore || !state.hasMore) return;
   state.loadingMore = true;
-  patchSessionListOnly();
+  patchSessionListOnly({ force: true });
   try {
     const params = buildSessionListQueryParams({ offset: state.nextOffset, limit: 20 });
     const res = await apiFetch(`/api/ui/sessions?${params.toString()}`);
@@ -2008,7 +2127,7 @@ async function loadMoreRecentSessions() {
     }
   } finally {
     state.loadingMore = false;
-    patchSessionListOnly();
+    patchSessionListOnly({ force: true });
   }
 }
 
@@ -2016,7 +2135,7 @@ async function loadMoreProjectSessions(projectKey, pageSize = 15) {
   if (!projectKey || state.loadingProjectKey === projectKey) return;
   const loadedInProj = state.sessions.filter((s) => (s.projectKey || "__ungrouped__") === projectKey);
   state.loadingProjectKey = projectKey;
-  patchSessionListOnly();
+  patchSessionListOnly({ force: true });
   try {
     const params = buildSessionListQueryParams({
       offset: loadedInProj.length,
@@ -2036,7 +2155,7 @@ async function loadMoreProjectSessions(projectKey, pageSize = 15) {
     }
   } finally {
     state.loadingProjectKey = "";
-    patchSessionListOnly();
+    patchSessionListOnly({ force: true });
   }
 }
 
@@ -3005,7 +3124,7 @@ async function syncVisibleCockpitState({ reason = "pulse" } = {}) {
     const prevTurnsSig = document.getElementById("timeline-region")?.dataset.turnsSig || "";
     const prevDetailStatus = state.activeDetail?.status || "";
 
-    await refreshSessionsSlice({ skipPatch: true });
+    await refreshSessionsSlice({ skipPatch: true, background: true });
     let detailChanged = false;
     if (state.selectedId) {
       const detailRes = await fetchSessionDetail(state.selectedId, { silent: true });
@@ -3326,14 +3445,18 @@ function applySessionDelta(delta) {
       Boolean(existingListSess.canStop) !== Boolean(updated.canStop) ||
       Number(existingListSess.queuedCount || 0) !== Number(updated.queuedCount || 0)
     ) {
-      state.sessions[listIdx] = {
-        ...existingListSess,
-        status: updated.status,
-        canStop: updated.canStop,
-        queuedCount: updated.queuedCount,
-        pendingPermission: updated.pendingPermission,
-      };
-      patchSessionListOnly();
+      if (state.listRefreshPaused) {
+        state.pendingListPatch = true;
+      } else {
+        state.sessions[listIdx] = {
+          ...existingListSess,
+          status: updated.status,
+          canStop: updated.canStop,
+          queuedCount: updated.queuedCount,
+          pendingPermission: updated.pendingPermission,
+        };
+        patchSessionListOnly();
+      }
     }
   }
 
@@ -3770,7 +3893,7 @@ function renderComboListMarkup(kind) {
     }
     const skillOverflowHtml =
       skills.length > 80
-        ? `<div class="combo-empty" style="padding:6px 10px;font-size:12px;">+${skills.length - 80} more (type to filter)</div>`
+        ? `<div class="combo-empty" style="padding:6px 10px;font-size:13px;">+${skills.length - 80} more (type to filter)</div>`
         : "";
     const skillRows =
       skills.length > 0
@@ -3846,7 +3969,7 @@ function renderComboListMarkup(kind) {
       .join("");
     const mentionOverflowHtml =
       entries.length > 120
-        ? `<div class="combo-empty" style="padding:6px 10px;font-size:12px;">+${entries.length - 120} more (type to filter)</div>`
+        ? `<div class="combo-empty" style="padding:6px 10px;font-size:13px;">+${entries.length - 120} more (type to filter)</div>`
         : "";
     return `${upHtml}${rowsHtml}${mentionOverflowHtml}`;
   }
@@ -4089,18 +4212,19 @@ function renderSessionListMarkup() {
     }
 
     const hasSubFilter = !isAllEnginesSelected() || state.runningOnly || state.hiddenSessionIds.size > 0;
-    const groups = state.stats.projectGroups.filter((g) => {
+    const filteredGroups = state.stats.projectGroups.filter((g) => {
       if (g.totalCount <= 0) return false;
       if (hasSubFilter) return (byGroup.get(g.key) || []).length > 0;
       return true;
     });
-    if (groups.length === 0) {
+    if (filteredGroups.length === 0) {
       return `
         <div class="empty-state">
           <div class="empty-title">${esc(UI_COPY.session.noMatchTitle)}</div>
         </div>
       `;
     }
+    const groups = anchorOrderedProjectGroups(filteredGroups);
 
     return groups
       .map((g) => {
@@ -5580,7 +5704,7 @@ function renderRightDiffMarkup() {
       .join("");
     const truncationNotice =
       d.filesTruncated || d.truncated
-        ? `<div class="empty-hint" style="padding:6px 10px;font-size:12px;border-bottom:1px solid var(--border);">${
+        ? `<div class="empty-hint" style="padding:6px 10px;font-size:13px;border-bottom:1px solid var(--border);">${
             d.filesTruncated ? `Showing ${(d.files || []).length} of ${d.totalFiles || (d.files || []).length} changed files. ` : ""
           }${d.truncated ? "Diff output truncated." : ""}</div>`
         : "";
@@ -6085,7 +6209,12 @@ function renderBatchBarMarkup() {
   `;
 }
 
-function patchSessionListOnly() {
+function patchSessionListOnly({ force = false } = {}) {
+  if (!force && isLeftListRefreshFrozen()) {
+    state.pendingListPatch = true;
+    return;
+  }
+  state.pendingListPatch = false;
   const listEl = document.getElementById("session-list-region");
   const countEl = document.getElementById("session-count-region");
   if (listEl) {
@@ -6413,8 +6542,8 @@ if (typeof document !== "undefined" && !document.documentElement.dataset.selDelt
   });
 }
 
-function patchLiveRegions({ timelineChanged = false, forceTimeline = false } = {}) {
-  patchSessionListOnly();
+function patchLiveRegions({ timelineChanged = false, forceTimeline = false, forceList = false } = {}) {
+  patchSessionListOnly({ force: forceList });
   if (!state.openCombo || state.openCombo === "skills") {
     const comboEl = document.getElementById("filter-combos-region");
     if (comboEl) comboEl.innerHTML = renderFilterCombosMarkup();
@@ -7343,6 +7472,14 @@ function render() {
               <span id="session-count-region">${esc(getSessionCountLabel())}</span>
               <button
                 type="button"
+                id="list-pause-btn"
+                class="pane-kicker-btn pane-kicker-icon-btn${state.listRefreshPaused ? " is-active" : ""}"
+                data-action="toggle-list-pause"
+                title="${esc(state.listRefreshPaused ? UI_COPY.session.resumeRefresh || "Resume refresh" : UI_COPY.session.pauseRefresh || "Pause refresh")}"
+                aria-label="${esc(state.listRefreshPaused ? UI_COPY.session.resumeRefresh || "Resume refresh" : UI_COPY.session.pauseRefresh || "Pause refresh")}"
+              >${state.listRefreshPaused ? ICONS.play : ICONS.pause}</button>
+              <button
+                type="button"
                 class="pane-kicker-btn${state.batchMode ? " is-active" : ""}"
                 data-action="toggle-batch-mode"
               >${esc(state.batchMode ? UI_COPY.session.batchDone || "Done" : UI_COPY.session.batchSelect || "Select")}</button>
@@ -7427,12 +7564,42 @@ function render() {
 
   bindTimelineScrollTracker();
   bindPaneResizers();
+  const sessPaneEl = document.querySelector(".session-pane");
+  if (sessPaneEl && !sessPaneEl.dataset.freezeBound) {
+    sessPaneEl.dataset.freezeBound = "1";
+    sessPaneEl.addEventListener("pointerenter", () => {
+      state.listHovering = true;
+    });
+    sessPaneEl.addEventListener("pointerleave", () => {
+      state.listHovering = false;
+      if (!state.listPointerDown && !state.listRefreshPaused) {
+        scheduleDeferredListFlush(120);
+      }
+    });
+    sessPaneEl.addEventListener("pointerdown", () => {
+      state.listPointerDown = true;
+    });
+  }
+  if (!document.documentElement.dataset.listPointerUpBound) {
+    document.documentElement.dataset.listPointerUpBound = "1";
+    const clearPointerDown = () => {
+      if (!state.listPointerDown) return;
+      state.listPointerDown = false;
+      if (!isLeftListRefreshFrozen()) {
+        scheduleDeferredListFlush(120);
+      }
+    };
+    window.addEventListener("pointerup", clearPointerDown);
+    window.addEventListener("pointercancel", clearPointerDown);
+  }
   const sessListEl = document.getElementById("session-list-region");
   if (sessListEl && !sessListEl.dataset.scrollBound) {
     sessListEl.dataset.scrollBound = "1";
     sessListEl.addEventListener(
       "scroll",
       () => {
+        state.listScrollFrozenUntil = Date.now() + 1200;
+        scheduleDeferredListFlush(1250);
         const useProjMode =
           state.sessionView === "projects" && isAllProjectsSelected() && !state.searchQuery.trim();
         if (useProjMode || !state.hasMore || state.loadingMore) return;
@@ -7469,11 +7636,15 @@ function render() {
 
 function dismissOpenComboInPlace() {
   if (!state.openCombo) return;
+  const closedCombo = state.openCombo;
   state.openCombo = "";
   state.openComboFromPlus = false;
   state.comboQuery = "";
   document.querySelectorAll("[data-combo-popover]").forEach((el) => el.remove());
   document.querySelectorAll(".combo-trigger.is-open").forEach((el) => el.classList.remove("is-open"));
+  if ((closedCombo === "engine" || closedCombo === "project") && !isLeftListRefreshFrozen()) {
+    scheduleDeferredListFlush(60);
+  }
   const sid = state.activeDetail?.id || "";
   const plusBtn = document.querySelector(".composer-plus-btn");
   if (plusBtn) {
@@ -7871,7 +8042,8 @@ document.addEventListener("click", async (e) => {
         }
       }
     }
-    patchSessionListOnly();
+    resetProjectOrderAnchor();
+    patchSessionListOnly({ force: true });
     clearTimeout(filterRefreshTimer);
     filterRefreshTimer = setTimeout(() => {
       void refreshSessionsSlice();
@@ -7886,10 +8058,22 @@ document.addEventListener("click", async (e) => {
     syncLegacyFilterMirrors();
     state.openCombo = "";
     state.comboQuery = "";
-    patchSessionListOnly();
+    resetProjectOrderAnchor();
+    patchSessionListOnly({ force: true });
     const comboEl = document.getElementById("filter-combos-region");
     if (comboEl) comboEl.innerHTML = renderFilterCombosMarkup();
     await refreshSessionsSlice();
+    return;
+  }
+
+  if (action === "toggle-list-pause") {
+    state.listRefreshPaused = !state.listRefreshPaused;
+    patchListPauseButtonOnly();
+    if (!state.listRefreshPaused) {
+      resetProjectOrderAnchor();
+      flushPendingListUpdates({ force: true });
+      void refreshSessionsSlice();
+    }
     return;
   }
 
@@ -7907,14 +8091,14 @@ document.addEventListener("click", async (e) => {
     for (const s of getFilteredSessions()) {
       state.selectedBatchIds.add(s.id);
     }
-    patchSessionListOnly();
+    patchSessionListOnly({ force: true });
     return;
   }
 
   if (action === "batch-clear") {
     state.selectedBatchIds.clear();
     state.lastBatchAnchorId = "";
-    patchSessionListOnly();
+    patchSessionListOnly({ force: true });
     return;
   }
 
@@ -7972,6 +8156,7 @@ document.addEventListener("click", async (e) => {
     if (state.sessionView !== nextView) {
       state.sessionView = nextView;
       localStorage.setItem("lmcp_ui_session_view", nextView);
+      resetProjectOrderAnchor();
       await refreshSessionsSlice();
       render();
     }
@@ -7988,7 +8173,7 @@ document.addEventListener("click", async (e) => {
       : loadedItems.length > 0 || Boolean(grp?.runningCount);
     const nextOpen = !currentlyOpen;
     state.expandedProjects.set(key, nextOpen);
-    patchLiveRegions();
+    patchLiveRegions({ forceList: true });
     if (nextOpen && loadedItems.length === 0 && grp && grp.totalCount > 0) {
       await loadMoreProjectSessions(key, 10);
     }
@@ -8356,6 +8541,7 @@ document.addEventListener("click", async (e) => {
 
   if (action === "clear-search") {
     state.searchQuery = "";
+    resetProjectOrderAnchor();
     await refreshSessionsSlice();
     render();
     return;
@@ -8711,7 +8897,8 @@ document.addEventListener("change", async (e) => {
     e.target.value = "";
   } else if (e.target.id === "running-only-toggle") {
     state.runningOnly = Boolean(e.target.checked);
-    await loadCockpitData();
+    resetProjectOrderAnchor();
+    await refreshSessionsSlice();
     render();
   } else if (e.target.id === "create-engine") {
     state.createEngine = e.target.value;
@@ -8769,11 +8956,12 @@ document.addEventListener("input", async (e) => {
     state.searchQuery = e.target.value;
     const clearBtn = document.getElementById("session-search-clear");
     if (clearBtn) clearBtn.hidden = !state.searchQuery;
-    patchSessionListOnly();
+    resetProjectOrderAnchor();
+    patchSessionListOnly({ force: true });
     if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
     searchDebounceTimer = setTimeout(async () => {
       await refreshSessionsSlice();
-      patchSessionListOnly();
+      patchSessionListOnly({ force: true });
     }, 150);
   }
 });
@@ -9447,11 +9635,12 @@ async function commitRenameSession() {
     state.editingSessionScope = "";
     state.editingSessionDraft = "";
     state.renamingSession = false;
-    patchSessionListOnly();
+    patchSessionListOnly({ force: true });
     if (state.activeDetail && state.activeDetail.id === id) {
       rerenderRenameRegion("header");
     }
     pushToast(res?.cleared ? UI_COPY.session.renameReset : UI_COPY.session.renameSaved);
+    if (!isLeftListRefreshFrozen()) scheduleDeferredListFlush(60);
   } catch (err) {
     state.renamingSession = false;
     pushToast(`${UI_COPY.session.renameFailed}: ${err?.message || String(err)}`, true);

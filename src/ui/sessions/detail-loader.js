@@ -6,10 +6,12 @@ import {
   buildDetailVersion,
   extractCollabSummaryFromTimeline,
   getTasksGroupedBySession,
+  isFallbackSessionTitle,
   loadFullParsedDetailByEngine,
   mergeCollabSummaries,
   resolveSessionTaskCalibration,
   resolveSourceFingerprint,
+  sanitizeTaskTimelineOutput,
   stripInternalSession,
 } from "./controller-helpers.js";
 import {
@@ -24,12 +26,6 @@ import {
 
 const JSONL_TAIL_ENGINES = new Set(["antigravity", "codex", "claude"]);
 const MAX_TAIL_ANCHOR_SESSIONS = 200;
-
-function isFallbackSessionTitle(title) {
-  const s = String(title || "").trim();
-  if (!s) return true;
-  return /^(?:会话\s+[0-9a-f]{6,}|(?:Codex|Claude)\s+[0-9a-z_-]{6,})$/i.test(s);
-}
 
 export function createDetailLoader({
   agentHub,
@@ -155,8 +151,8 @@ export function createDetailLoader({
           const out = agentHub.store.readTaskOutput(task.taskId, { cursor: null, maxChars: 8000 });
           const items = [];
           if (task.prompt) items.push({ kind: "user", text: task.prompt, time: task.createdAt });
-          const rawOut = out?.text || out?.chunk || task.result?.summary || "";
-          const headTruncated = Boolean(out?.truncated && Number(out?.cursor || 0) > 0);
+          const rawOut = sanitizeTaskTimelineOutput(out?.text || out?.chunk || task.result?.summary || "");
+          const headTruncated = Boolean(rawOut && out?.truncated && Number(out?.cursor || 0) > 0);
           const outText = headTruncated ? `... (earlier output omitted; showing latest)\n\n${rawOut}` : rawOut;
           if (outText) items.push({ kind: "assistant", text: outText, time: task.lastUpdatedAt || "" });
           liveTimeline = foldTimelineItems(items, {
