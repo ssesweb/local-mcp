@@ -57,7 +57,7 @@ if ($errors.Count -gt 0) {
   $errors | ForEach-Object { Write-Error $_.Message }
   exit 1
 }
-$fnNames = @('ConvertFrom-SumsRaw', 'Get-ExpectedSha256FromText', 'Get-ReleaseSumsText')
+$fnNames = @('ConvertFrom-SumsRaw', 'Get-ExpectedSha256FromText', 'Get-ReleaseSumsText', 'Get-AppPkgVer', 'Get-FileSha256Hex', 'Download-WithResume', 'Download-VerifiedArtifact')
 foreach ($fnName in $fnNames) {
   $fnAst = $ast.FindAll({
     param($node)
@@ -218,4 +218,49 @@ test("Get-ReleaseSumsText handles application/octet-stream via curl.exe, Invoke-
     assert.equal(resDirectIwr.status, 0, `${shellBin} SkipCurl path failed: ${resDirectIwr.stderr}`);
     assert.equal(resDirectIwr.stdout.trim(), expectedHex);
   }
+});
+
+test("scripts/install.ps1 includes 1618 retry, portable zip fallback, and Download-VerifiedArtifact auto-cleans corrupt .part", { skip: SHELLS.length === 0 }, async (t) => {
+  const { readFile, writeFile } = await import("node:fs/promises");
+  const ps1Text = await readFile(INSTALL_PS1_PATH, "utf8");
+  assert.match(ps1Text, /\$msiExitCode -eq 1618/);
+  assert.match(ps1Text, /LocalMCP-win-x64-portable\.zip/);
+  assert.match(ps1Text, /Test-Path -LiteralPath \$canonExePre/);
+
+  const goodBytes = Buffer.from("valid-installer-bytes-clean");
+  const goodSha = (await import("node:crypto")).createHash("sha256").update(goodBytes).digest("hex");
+  const server = http.createServer((req, res) => {
+    if (req.url === "/artifact.bin") {
+      if (req.headers.range) {
+        res.writeHead(416, { "content-range": `bytes */${goodBytes.length}` });
+        return res.end();
+      }
+      res.writeHead(200, { "content-type": "application/octet-stream", "content-length": String(goodBytes.length) });
+      return res.end(goodBytes);
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "lmcp-ps1-part-"));
+  t.after(async () => {
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
+    await rm(tmpDir, { recursive: true, force: true });
+  });
+
+  const destPath = path.join(tmpDir, "artifact.bin");
+  await writeFile(`${destPath}.part`, "corrupt-oversized-partial-bytes-that-trigger-416-or-mismatch");
+  const url = `http://127.0.0.1:${server.address().port}/artifact.bin`;
+  const res = await runPsScript(
+    SHELLS[0],
+    `
+    ${AST_LOAD_HELPER_FUNCTIONS}
+    Download-VerifiedArtifact -Url $env:__TEST_URL -DestPath $env:__TEST_DEST -ExpectedHash $env:__TEST_SHA -Label 'artifact.bin'
+    Write-Output "VERIFIED_OK"
+    `,
+    { __INSTALL_PS1: INSTALL_PS1_PATH, __TEST_URL: url, __TEST_DEST: destPath, __TEST_SHA: goodSha }
+  );
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stdout, /VERIFIED_OK/);
+  assert.equal(await readFile(destPath, "utf8"), "valid-installer-bytes-clean");
 });

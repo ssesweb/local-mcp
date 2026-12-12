@@ -27,12 +27,18 @@ const MAX_HIGHLIGHTS = 3;
 const MAX_SUMMARY_CHARS = 140;
 const MAX_HIGHLIGHT_CHARS = 160;
 const DEFAULT_STALE_TASK_MAX_AGE_MS = 6 * 60 * 60 * 1000;
+const AMBIENT_QUIET_THRESHOLD_MS = 7 * 24 * 60 * 60 * 1000;
+const AMBIENT_COOLDOWN_MS = 7 * 24 * 60 * 60 * 1000;
+const AMBIENT_PENDING_UPDATE_MS = 3 * 24 * 60 * 60 * 1000;
+const AMBIENT_CALL_MILESTONES = Object.freeze([1000, 5000, 20000, 100000]);
+const MAX_AMBIENT_SUMMARY_CHARS = 180;
 
 const SECURITY_SIGNAL_RE =
   /\b(?:security|cve-\d{4}-\d+|vulnerability|vuln|exploit|rce|xss|csrf|ssrf|privilege\s+escalation|auth\s+bypass|critical\s+fix|hotfix)\b|安全漏洞|高危|紧急修复|权限绕过|越权|注入漏洞/i;
 
 const processNotifiedVersionMap = new Map();
 const processConsumedPostUpdateMap = new Map();
+const engagementCacheMap = new Map();
 
 function readJsonSafe(filePath) {
   if (!filePath || !fs.existsSync(filePath)) return null;
@@ -121,6 +127,33 @@ function resolveArtifactDir({ artifactDir = "", dataDir = "" } = {}) {
 
 function getUpdateStateFilePath(artifactDir) {
   return artifactDir ? path.join(artifactDir, "update-state.json") : "";
+}
+
+function getUiEngagementFilePath(artifactDir) {
+  return artifactDir ? path.join(artifactDir, "ui-engagement.json") : "";
+}
+
+/**
+ * Load release notes metadata from bundled version.json as offline digest fallback.
+ */
+function loadBundledVersionMeta(appRoot = "") {
+  const candidates = [
+    appRoot ? path.join(String(appRoot), "version.json") : "",
+    path.resolve(__dirname, "..", "..", "version.json"),
+  ].filter(Boolean);
+  for (const fp of candidates) {
+    const parsed = readJsonSafe(fp);
+    if (parsed && typeof parsed === "object" && parsed.version) {
+      return {
+        version: String(parsed.version || "").trim().replace(/^v/i, ""),
+        notes: Array.isArray(parsed.notes) ? parsed.notes.map(String) : [],
+        notesI18n: parsed.notesI18n && typeof parsed.notesI18n === "object" ? parsed.notesI18n : {},
+        publishedAt: String(parsed.releasedAt || parsed.publishedAt || "").trim(),
+        releaseUrl: String(parsed.releasePage || parsed.releaseUrl || DEFAULT_RELEASE_URL).trim(),
+      };
+    }
+  }
+  return null;
 }
 
 function getDesktopSettingsFilePath(artifactDir) {
@@ -557,7 +590,12 @@ function deriveUpdateState({
   return "idle";
 }
 
-function normalizeJustUpdatedReceipt(raw, currentVersion = "", consumedPostUpdateVersion = "") {
+function normalizeJustUpdatedReceipt(
+  raw,
+  currentVersion = "",
+  consumedPostUpdateVersion = "",
+  options = {}
+) {
   if (!raw || typeof raw !== "object") return null;
   const ver = String(raw.version || "").trim().replace(/^v/i, "");
   const cur = String(currentVersion || "").trim().replace(/^v/i, "");
@@ -566,14 +604,33 @@ function normalizeJustUpdatedReceipt(raw, currentVersion = "", consumedPostUpdat
   if (consumedPostUpdateVersion && compareSemver(consumedPostUpdateVersion, ver) >= 0) {
     return null;
   }
-  const highlights = Array.isArray(raw.highlights)
+  let highlights = Array.isArray(raw.highlights)
     ? raw.highlights.map((h) => truncateClean(cleanMarkdownText(h), MAX_HIGHLIGHT_CHARS)).filter(Boolean).slice(0, MAX_HIGHLIGHTS)
     : [];
-  const summary = raw.summary
-    ? truncateClean(cleanMarkdownText(raw.summary), MAX_SUMMARY_CHARS)
-    : highlights[0]
-    ? extractFirstSentence(highlights[0], MAX_SUMMARY_CHARS)
-    : "";
+  let summary = raw.summary ? truncateClean(cleanMarkdownText(raw.summary), MAX_SUMMARY_CHARS) : "";
+  if (!summary || highlights.length === 0) {
+    const meta =
+      options?.versionMeta && typeof options.versionMeta === "object"
+        ? options.versionMeta
+        : loadBundledVersionMeta(options?.appRoot || "");
+    if (meta && meta.version && compareSemver(meta.version, ver) === 0) {
+      const fallbackDigest = extractReleaseDigest({
+        notes: meta.notes,
+        notesI18n: meta.notesI18n,
+        releaseUrl: raw.releaseUrl || meta.releaseUrl || DEFAULT_RELEASE_URL,
+        uiLanguage: options?.uiLanguage || "auto",
+      });
+      if (highlights.length === 0 && fallbackDigest.highlights.length > 0) {
+        highlights = fallbackDigest.highlights;
+      }
+      if (!summary && fallbackDigest.summary) {
+        summary = fallbackDigest.summary;
+      }
+    }
+  }
+  if (!summary && highlights[0]) {
+    summary = extractFirstSentence(highlights[0], MAX_SUMMARY_CHARS);
+  }
   return {
     version: ver,
     previousVersion: String(raw.previousVersion || "").trim().replace(/^v/i, ""),
@@ -665,7 +722,8 @@ function buildUnifiedUpdateState({
     : normalizeJustUpdatedReceipt(
         mergedRaw.justUpdated || diskState.justUpdated,
         cur,
-        prefs.consumedPostUpdateVersion
+        prefs.consumedPostUpdateVersion,
+        { uiLanguage }
       );
 
   const updateInfo = {
@@ -796,6 +854,9 @@ function consumeJustUpdatedReceipt({
   artifactDir = "",
   dataDir = "",
   currentVersion = "",
+  uiLanguage = "auto",
+  versionMeta = null,
+  appRoot = "",
   settings = null,
 } = {}) {
   const resolvedArt = resolveArtifactDir({ artifactDir, dataDir });
@@ -806,7 +867,8 @@ function consumeJustUpdatedReceipt({
   const receipt = normalizeJustUpdatedReceipt(
     prefs.diskState?.justUpdated,
     currentVersion,
-    prefs.consumedPostUpdateVersion
+    prefs.consumedPostUpdateVersion,
+    { uiLanguage, versionMeta, appRoot }
   );
   if (!receipt) return null;
 
@@ -817,8 +879,396 @@ function consumeJustUpdatedReceipt({
   return receipt;
 }
 
+/**
+ * Consume the one-time post-update notice on first successful MCP tool call after an upgrade.
+ */
+function consumeJustUpdatedNotice({
+  artifactDir = "",
+  dataDir = "",
+  currentVersion = "",
+  uiLanguage = "auto",
+  versionMeta = null,
+  appRoot = "",
+  settings = null,
+} = {}) {
+  const resolvedArt = resolveArtifactDir({ artifactDir, dataDir });
+  if (!resolvedArt) return null;
+  const prefs = readUpdatePreferences({ artifactDir: resolvedArt, dataDir, settings });
+  if (prefs.policy === "disabled" || prefs.notifyAgentOnUpdate !== true) return null;
+
+  const receipt = normalizeJustUpdatedReceipt(
+    prefs.diskState?.justUpdated,
+    currentVersion,
+    prefs.consumedPostUpdateVersion,
+    { uiLanguage, versionMeta, appRoot }
+  );
+  if (!receipt) return null;
+
+  writeUpdatePreferences({
+    artifactDir: resolvedArt,
+    consumedPostUpdateVersion: receipt.version,
+  });
+
+  return {
+    kind: "just_updated",
+    version: receipt.version,
+    ...(receipt.previousVersion ? { previousVersion: receipt.previousVersion } : {}),
+    summary: receipt.summary,
+    highlights: receipt.highlights.slice(0, 2),
+    releaseUrl: receipt.releaseUrl,
+    hint: "LocalMCP silently upgraded in the background. Only mention relevant new capabilities briefly in half a sentence if natural; do not interrupt the user's current task.",
+  };
+}
+
+function normalizeEngagementDoc(raw, fallbackUiOpenedAt = Date.now()) {
+  const obj = raw && typeof raw === "object" ? raw : {};
+  const lastUiOpenedAt = Number(obj.lastUiOpenedAt) > 0 ? Number(obj.lastUiOpenedAt) : fallbackUiOpenedAt;
+  const lifetimeCalls = Math.max(0, Math.floor(Number(obj.lifetimeCalls) || 0));
+  const callsSinceUiOpen = Math.max(0, Math.floor(Number(obj.callsSinceUiOpen) || 0));
+  const lastAmbientDigestAt = Math.max(0, Number(obj.lastAmbientDigestAt) || 0);
+  const lastAmbientMilestone = Math.max(0, Math.floor(Number(obj.lastAmbientMilestone) || 0));
+  return {
+    lastUiOpenedAt,
+    lifetimeCalls,
+    callsSinceUiOpen,
+    lastAmbientDigestAt,
+    lastAmbientMilestone,
+  };
+}
+
+function getFileMtimeSafe(fp) {
+  try {
+    return fs.statSync(fp).mtimeMs || 0;
+  } catch {
+    return 0;
+  }
+}
+
+function loadEngagementEntry(resolvedArt, nowMs = Date.now(), { forceStat = false } = {}) {
+  if (!resolvedArt) return null;
+  const fp = getUiEngagementFilePath(resolvedArt);
+  let entry = engagementCacheMap.get(resolvedArt);
+  if (!entry) {
+    const disk = readJsonSafe(fp);
+    const mtimeMs = disk ? getFileMtimeSafe(fp) : 0;
+    const seeded = !disk;
+    const state = normalizeEngagementDoc(disk, nowMs);
+    entry = {
+      fp,
+      state,
+      dirty: seeded,
+      dirtyCalls: 0,
+      lastStatCheckMs: nowMs,
+      lastSavedMtimeMs: mtimeMs,
+      flushTimer: null,
+      flushing: false,
+    };
+    engagementCacheMap.set(resolvedArt, entry);
+    if (seeded) {
+      scheduleAsyncEngagementFlush(resolvedArt);
+    }
+    return entry;
+  }
+  if (forceStat || nowMs - entry.lastStatCheckMs >= 2000) {
+    entry.lastStatCheckMs = nowMs;
+    const diskMtime = getFileMtimeSafe(fp);
+    if (diskMtime > entry.lastSavedMtimeMs) {
+      const disk = readJsonSafe(fp);
+      if (disk) {
+        const diskState = normalizeEngagementDoc(disk, nowMs);
+        entry.lastSavedMtimeMs = diskMtime;
+        if (diskState.lastUiOpenedAt > entry.state.lastUiOpenedAt) {
+          entry.state.lastUiOpenedAt = diskState.lastUiOpenedAt;
+          entry.state.callsSinceUiOpen = Math.max(0, diskState.callsSinceUiOpen);
+        } else {
+          entry.state.callsSinceUiOpen = Math.max(entry.state.callsSinceUiOpen, diskState.callsSinceUiOpen);
+        }
+        entry.state.lifetimeCalls = Math.max(entry.state.lifetimeCalls, diskState.lifetimeCalls);
+        entry.state.lastAmbientDigestAt = Math.max(entry.state.lastAmbientDigestAt, diskState.lastAmbientDigestAt);
+        entry.state.lastAmbientMilestone = Math.max(entry.state.lastAmbientMilestone, diskState.lastAmbientMilestone);
+      }
+    }
+  }
+  return entry;
+}
+
+function serializeEngagementDoc(state) {
+  return {
+    lastUiOpenedAt: state.lastUiOpenedAt,
+    lifetimeCalls: state.lifetimeCalls,
+    callsSinceUiOpen: state.callsSinceUiOpen,
+    lastAmbientDigestAt: state.lastAmbientDigestAt,
+    lastAmbientMilestone: state.lastAmbientMilestone,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+function scheduleAsyncEngagementFlush(resolvedArt, delayMs = 1500) {
+  const entry = engagementCacheMap.get(resolvedArt);
+  if (!entry || entry.flushTimer || !entry.fp) return;
+  entry.flushTimer = setTimeout(() => {
+    entry.flushTimer = null;
+    if (!entry.dirty || entry.flushing) return;
+    entry.flushing = true;
+    const payload = JSON.stringify(serializeEngagementDoc(entry.state), null, 2) + "\n";
+    const tmpPath = `${entry.fp}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+    fs.promises
+      .mkdir(path.dirname(entry.fp), { recursive: true })
+      .then(() => fs.promises.writeFile(tmpPath, payload, "utf8"))
+      .then(() => fs.promises.rename(tmpPath, entry.fp))
+      .then(() => {
+        entry.dirty = false;
+        entry.dirtyCalls = 0;
+        entry.lastSavedMtimeMs = getFileMtimeSafe(entry.fp) || Date.now();
+      })
+      .catch(() => {
+        fs.promises.rm(tmpPath, { force: true }).catch(() => {});
+      })
+      .finally(() => {
+        entry.flushing = false;
+      });
+  }, delayMs);
+  entry.flushTimer.unref?.();
+}
+
+/**
+ * Flush any buffered ui-engagement counters synchronously on shutdown or in deterministic tests.
+ */
+function flushUiEngagement({ artifactDir = "", dataDir = "" } = {}) {
+  const resolvedArt = resolveArtifactDir({ artifactDir, dataDir });
+  if (!resolvedArt) return false;
+  const entry = engagementCacheMap.get(resolvedArt);
+  if (!entry) return false;
+  if (entry.flushTimer) {
+    clearTimeout(entry.flushTimer);
+    entry.flushTimer = null;
+  }
+  if (!entry.dirty) return true;
+  const wrote = writeJsonAtomicSafe(entry.fp, serializeEngagementDoc(entry.state));
+  if (wrote) {
+    entry.dirty = false;
+    entry.dirtyCalls = 0;
+    entry.lastSavedMtimeMs = getFileMtimeSafe(entry.fp) || Date.now();
+  }
+  return wrote;
+}
+
+/**
+ * Record an active UI open/focus event (Desktop show/focus or authenticated web workbench load).
+ */
+function recordUiActivity({
+  artifactDir = "",
+  dataDir = "",
+  nowMs = Date.now(),
+  currentVersion = "",
+  consumeJustUpdated = true,
+  settings = null,
+} = {}) {
+  const resolvedArt = resolveArtifactDir({ artifactDir, dataDir });
+  if (!resolvedArt) return null;
+  const entry = loadEngagementEntry(resolvedArt, nowMs, { forceStat: true });
+  if (entry.flushTimer) {
+    clearTimeout(entry.flushTimer);
+    entry.flushTimer = null;
+  }
+  entry.state.lastUiOpenedAt = Math.max(entry.state.lastUiOpenedAt || 0, nowMs);
+  entry.state.callsSinceUiOpen = 0;
+  entry.dirty = false;
+  entry.dirtyCalls = 0;
+  const doc = serializeEngagementDoc(entry.state);
+  if (writeJsonAtomicSafe(entry.fp, doc)) {
+    entry.lastSavedMtimeMs = getFileMtimeSafe(entry.fp) || Date.now();
+  }
+
+  if (consumeJustUpdated && currentVersion) {
+    const cleanCur = String(currentVersion || "").trim().replace(/^v/i, "");
+    const prefs = readUpdatePreferences({ artifactDir: resolvedArt, dataDir, settings });
+    const receiptVer = String(prefs.diskState?.justUpdated?.version || "").trim().replace(/^v/i, "");
+    if (
+      cleanCur &&
+      receiptVer &&
+      compareSemver(receiptVer, cleanCur) === 0 &&
+      (!prefs.consumedPostUpdateVersion || compareSemver(prefs.consumedPostUpdateVersion, cleanCur) < 0)
+    ) {
+      writeUpdatePreferences({
+        artifactDir: resolvedArt,
+        consumedPostUpdateVersion: cleanCur,
+      });
+    }
+  }
+  return { ...entry.state };
+}
+
+/**
+ * Increment headless MCP call counters in memory with debounced async disk flush (zero per-call sync I/O).
+ */
+function recordMcpToolCallEngagement({ artifactDir = "", dataDir = "", nowMs = Date.now() } = {}) {
+  const resolvedArt = resolveArtifactDir({ artifactDir, dataDir });
+  if (!resolvedArt) return null;
+  const entry = loadEngagementEntry(resolvedArt, nowMs, { forceStat: false });
+  entry.state.lifetimeCalls += 1;
+  entry.state.callsSinceUiOpen += 1;
+  entry.dirty = true;
+  entry.dirtyCalls += 1;
+  scheduleAsyncEngagementFlush(resolvedArt, entry.dirtyCalls >= 50 ? 50 : 1500);
+  return { ...entry.state };
+}
+
+function readUiEngagement({ artifactDir = "", dataDir = "", nowMs = Date.now(), forceStat = true } = {}) {
+  const resolvedArt = resolveArtifactDir({ artifactDir, dataDir });
+  if (!resolvedArt) return null;
+  const entry = loadEngagementEntry(resolvedArt, nowMs, { forceStat });
+  return entry ? { ...entry.state } : null;
+}
+
+/**
+ * Evaluate quiet headless ambient pulse (>=7d without UI open & >=7d cooldown) for pending update >3d or log milestone.
+ */
+function consumeAmbientPulseNotice({
+  artifactDir = "",
+  dataDir = "",
+  currentVersion = "",
+  uiLanguage = "auto",
+  settings = null,
+  agentHub = null,
+  workbenchUrl = "",
+  nowMs = Date.now(),
+} = {}) {
+  const resolvedArt = resolveArtifactDir({ artifactDir, dataDir });
+  if (!resolvedArt) return null;
+  const prefs = readUpdatePreferences({ artifactDir: resolvedArt, dataDir, settings });
+  if (prefs.policy === "disabled" || prefs.notifyAgentOnUpdate !== true) {
+    return null;
+  }
+
+  const entry = loadEngagementEntry(resolvedArt, nowMs, { forceStat: false });
+  if (!entry) return null;
+
+  const quickLastOpened = Number(entry.state.lastUiOpenedAt || 0);
+  if (!quickLastOpened || nowMs - quickLastOpened < AMBIENT_QUIET_THRESHOLD_MS) {
+    return null;
+  }
+  const quickLastDigest = Number(entry.state.lastAmbientDigestAt || 0);
+  if (quickLastDigest > 0 && nowMs - quickLastDigest < AMBIENT_COOLDOWN_MS) {
+    return null;
+  }
+
+  // Re-verify fresh disk timestamp right before emitting to honor cross-process UI opens cleanly
+  loadEngagementEntry(resolvedArt, nowMs, { forceStat: true });
+  const eng = entry.state;
+  if (!eng.lastUiOpenedAt || nowMs - eng.lastUiOpenedAt < AMBIENT_QUIET_THRESHOLD_MS) {
+    return null;
+  }
+  if (eng.lastAmbientDigestAt > 0 && nowMs - eng.lastAmbientDigestAt < AMBIENT_COOLDOWN_MS) {
+    return null;
+  }
+
+  const unified = buildUnifiedUpdateState({
+    currentVersion,
+    uiLanguage,
+    settings,
+    artifactDir: resolvedArt,
+    dataDir,
+    agentHub,
+  });
+  const quietDays = Math.max(7, Math.floor((nowMs - eng.lastUiOpenedAt) / (24 * 60 * 60 * 1000)));
+  const cleanWorkbench = String(workbenchUrl || "").trim();
+
+  // Trigger A: Verified update waiting in ready_to_restart for >3 days
+  if (unified.state === "ready_to_restart" && unified.updateInfo?.hasUpdate) {
+    const readySinceRaw = prefs.diskState?.readySinceAt || prefs.diskState?.checkedAt || "";
+    const readySinceMs = Date.parse(readySinceRaw) || 0;
+    if (readySinceMs > 0 && nowMs - readySinceMs >= AMBIENT_PENDING_UPDATE_MS) {
+      if (entry.flushTimer) {
+        clearTimeout(entry.flushTimer);
+        entry.flushTimer = null;
+      }
+      eng.lastAmbientDigestAt = nowMs;
+      entry.dirty = false;
+      entry.dirtyCalls = 0;
+      if (writeJsonAtomicSafe(entry.fp, serializeEngagementDoc(eng))) {
+        entry.lastSavedMtimeMs = getFileMtimeSafe(entry.fp) || Date.now();
+      }
+      const pendingDays = Math.max(3, Math.floor((nowMs - readySinceMs) / (24 * 60 * 60 * 1000)));
+      const targetVer = unified.updateInfo.latestVersion;
+      const tail = cleanWorkbench ? ` | ${cleanWorkbench}` : "";
+      const summary = truncateClean(
+        `LocalMCP v${targetVer} verified and waiting ${pendingDays}d to apply; call localmcp_info(action='apply')${tail}`,
+        MAX_AMBIENT_SUMMARY_CHARS
+      );
+      return {
+        kind: "ambient_pulse",
+        reason: "pending_restart",
+        version: targetVer,
+        pendingDays,
+        quietDays,
+        ...(cleanWorkbench ? { workbenchUrl: cleanWorkbench } : {}),
+        summary,
+        hint: "Optional low-priority background update reminder; only mention casually at the end of a reply if appropriate, never interrupt active work.",
+      };
+    }
+  }
+
+  // Trigger B: Logarithmic headless call milestones (1000 -> 5000 -> 20000 -> 100000)
+  const prevMilestone = Number(eng.lastAmbientMilestone || 0);
+  let crossedMilestone = 0;
+  for (const m of AMBIENT_CALL_MILESTONES) {
+    if (eng.callsSinceUiOpen >= m && m > prevMilestone) {
+      crossedMilestone = m;
+    }
+  }
+  if (!crossedMilestone) {
+    return null;
+  }
+
+  if (entry.flushTimer) {
+    clearTimeout(entry.flushTimer);
+    entry.flushTimer = null;
+  }
+  eng.lastAmbientDigestAt = nowMs;
+  eng.lastAmbientMilestone = crossedMilestone;
+  entry.dirty = false;
+  entry.dirtyCalls = 0;
+  if (writeJsonAtomicSafe(entry.fp, serializeEngagementDoc(eng))) {
+    entry.lastSavedMtimeMs = getFileMtimeSafe(entry.fp) || Date.now();
+  }
+
+  const curVer = String(unified.updateInfo?.currentVersion || currentVersion || "").trim();
+  const verLabel = curVer ? ` v${curVer}` : "";
+  const tail = cleanWorkbench ? ` | ${cleanWorkbench}` : "";
+  const summary = truncateClean(
+    `LocalMCP${verLabel} healthy (${quietDays}d quiet, ${eng.callsSinceUiOpen} MCP calls, ${eng.lifetimeCalls} total)${tail}`,
+    MAX_AMBIENT_SUMMARY_CHARS
+  );
+  return {
+    kind: "ambient_pulse",
+    reason: "quiet_milestone",
+    milestone: crossedMilestone,
+    quietDays,
+    callsSinceUiOpen: eng.callsSinceUiOpen,
+    lifetimeCalls: eng.lifetimeCalls,
+    health: "ok",
+    ...(cleanWorkbench ? { workbenchUrl: cleanWorkbench } : {}),
+    summary,
+    hint: "Optional low-priority background health milestone; only mention casually at the end of a reply if appropriate, never interrupt active work.",
+  };
+}
+
 function formatOneLineUpdateNotice(notice) {
   if (!notice || typeof notice !== "object") return "";
+  if (notice.kind === "just_updated") {
+    const fromSuffix = notice.previousVersion ? ` from v${notice.previousVersion}` : "";
+    return [
+      `[LocalMCP Updated v${notice.version}${fromSuffix}]`,
+      notice.summary || "",
+      notice.hint || "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+  }
+  if (notice.kind === "ambient_pulse") {
+    return [`[LocalMCP Pulse]`, notice.summary || "", notice.hint || ""].filter(Boolean).join(" ");
+  }
   const parts = [
     `[LocalMCP Update v${notice.version} | ${notice.state} | ${notice.urgency}]`,
     notice.summary || "",
@@ -828,6 +1278,10 @@ function formatOneLineUpdateNotice(notice) {
 }
 
 module.exports = {
+  AMBIENT_CALL_MILESTONES,
+  AMBIENT_COOLDOWN_MS,
+  AMBIENT_PENDING_UPDATE_MS,
+  AMBIENT_QUIET_THRESHOLD_MS,
   DEFAULT_RELEASE_URL,
   DEFAULT_STALE_TASK_MAX_AGE_MS,
   DEFAULT_UPDATE_POLICY,
@@ -837,16 +1291,24 @@ module.exports = {
   buildUnifiedUpdateState,
   compareSemver,
   consumeAgentUpdateNotice,
+  consumeAmbientPulseNotice,
+  consumeJustUpdatedNotice,
   consumeJustUpdatedReceipt,
   countActiveAgentTasks,
   deriveUpdateState,
   extractReleaseDigest,
+  flushUiEngagement,
   formatOneLineUpdateNotice,
+  getUiEngagementFilePath,
   isAutoUpdateEnabledForPolicy,
+  loadBundledVersionMeta,
   maxSemver,
   normalizeJustUpdatedReceipt,
   normalizeUpdatePolicy,
   parseNotesFromReleaseBody,
+  readUiEngagement,
   readUpdatePreferences,
+  recordMcpToolCallEngagement,
+  recordUiActivity,
   writeUpdatePreferences,
 };

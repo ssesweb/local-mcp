@@ -16,7 +16,7 @@ import { discoverLocalSkills } from "../core/context-discovery.js";
 import { isPathInside } from "../core/config.js";
 import { renderPortalPageHtml } from "../core/portal-page.js";
 import { corsHeaders } from "../core/protocol.js";
-import { getUnifiedUpdateStatus } from "../core/updater-client.js";
+import { getUnifiedUpdateStatus, recordUiActivityForMcp } from "../core/updater-client.js";
 import {
   createAttachmentStore,
   isSafeInlinePreviewMime,
@@ -609,6 +609,7 @@ export function createUiRouter({
           explicitLang,
           config.state.uiLanguage || "auto"
         );
+        recordUiActivityForMcp({ config, consumeJustUpdated: true });
         return sendSsrHtml(
           req,
           res,
@@ -642,6 +643,7 @@ export function createUiRouter({
         if (!isUiAuthenticated(req, url)) {
           return sendSsrHtml(req, res, renderUnauthPage(req, url));
         }
+        recordUiActivityForMcp({ config, consumeJustUpdated: true });
         staticAssets.serveAsset(req, res, url, "index.html", { securityHeaders: SECURITY_HEADERS });
         return true;
       }

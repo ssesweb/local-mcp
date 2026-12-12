@@ -6228,7 +6228,9 @@ test("YAML skill description parser, macOS AppleLanguages auto-locale, and macOS
   assert.equal(capturedSpawn.opts.env.__MCP_REL_RECONNECT, "1");
   assert.equal(capturedSpawn.opts.env.__MCP_REL_SILENT, "0");
   const relScript = await readFile(rel.scriptPath, "utf8");
-  assert.ok(relScript.includes('/usr/bin/open -n -a "$__MCP_REL_APP" --args --hot-relaunch --show-window --reconnect-once'));
+  assert.ok(relScript.includes('mac_open_app "$__MCP_REL_APP"'));
+  assert.ok(relScript.includes('/usr/bin/open -a "$APP_TGT" --args --hot-relaunch --show-window --reconnect-once'));
+  assert.ok(relScript.includes('/usr/bin/open -n -a "$APP_TGT" --args --hot-relaunch --show-window --reconnect-once'));
 });
 
 test("macOS safe probe: candidate paths avoid Contents/MacOS and probe() executes zero third-party binaries", async t => {
@@ -12320,6 +12322,8 @@ test("security hardening: path guards, Zip Slip blocking, fail-closed SHA-256, r
     for (const [name, src] of [
       ["winSilent", hotUpdater.buildWindowsSilentUpdateScript()],
       ["winPortable", hotUpdater.buildWindowsPortableUpdateScript()],
+      ["winFastSwap", hotUpdater.buildWindowsFastSwapScript()],
+      ["winOverlay", hotUpdater.buildWinCutoverOverlayPs()],
       ["winUninstall", hotUpdater.buildWindowsUninstallScript()],
     ]) {
       const f = path.join(dir, `ast-${name}.ps1`);
@@ -15633,6 +15637,409 @@ test("footer background update indicator renders trilingual states only outside 
     assert.ok(rdy.label.includes("0.2.9"));
     assert.equal(evalBadge({ downloading: true, downloadProgress: 50 }, { updatePolicy: "disabled" }, nav), null);
   }
+});
+
+test("10x Windows O(1) swap, App-Layer ABI delta, pre-staging, and foreground vs silent feedback", async (t) => {
+  const dir = await temporary(t);
+  const { getUiCopy } = await import("../src/ui/copy.js");
+
+  // 1. Trilingual fast swap copy & Goal 3 UI cutover overlay/progress assertions
+  for (const locale of ["zh", "en", "ja"]) {
+    const dCopy = getUiCopy(locale).desktop;
+    assert.ok(dCopy.updateSystemNotice.startingBody.includes("2"));
+    assert.doesNotMatch(dCopy.updateSystemNotice.startingBody, /30|60/);
+    assert.ok(dCopy.about.precheckStatus);
+    assert.ok(dCopy.about.applyingOverlayTitle.includes("{ver}"));
+    assert.ok(dCopy.about.applyingOverlayHotTitle.includes("{ver}"));
+    assert.ok(dCopy.about.cutoverMiniWindowTitle.includes("{ver}"));
+    assert.ok(dCopy.about.postUpdateArrivedToast.includes("{ver}"));
+  }
+  const appSrc = await readFile(path.join(root, "desktop", "renderer-src", "App.jsx"), "utf8");
+  assert.match(appSrc, /data-cutover-overlay="true"/);
+  assert.match(appSrc, /hg-progress-indeterminate/);
+  assert.match(appSrc, /postUpdateArrivedToast/);
+
+  // 2. MSI foreground (/qb-!) vs silent (/qn) + Windows fast updater overlay toggle
+  const winSilentScript = hotUpdater.buildWindowsSilentUpdateScript();
+  assert.ok(winSilentScript.includes("'/qb-!'") && winSilentScript.includes("'/qn'"));
+  assert.ok(winSilentScript.includes("REINSTALLMODE=amus"));
+
+  const spawnedCalls = [];
+  const fakeSpawn = (cmd, args, opts) => {
+    spawnedCalls.push({ cmd, args, opts });
+    return { unref() {} };
+  };
+  const fgMsiRes = hotUpdater.launchWindowsSilentInstaller({
+    installerPath: path.join(dir, "test.msi"),
+    targetVersion: "9.9.5",
+    forceSilent: false,
+    relaunchArgs: ["--show-window"],
+    env: { LOCALAPPDATA: path.join(dir, "LocalApp") },
+    spawnFn: fakeSpawn,
+    tmpDir: dir,
+  });
+  assert.equal(spawnedCalls[0].opts.env.__MCP_UPD_SILENT, "0");
+  assert.ok(existsSync(fgMsiRes.scriptPath));
+
+  const bgMsiRes = hotUpdater.launchWindowsSilentInstaller({
+    installerPath: path.join(dir, "test.msi"),
+    targetVersion: "9.9.5",
+    forceSilent: true,
+    relaunchArgs: ["--silent"],
+    env: { LOCALAPPDATA: path.join(dir, "LocalApp") },
+    spawnFn: fakeSpawn,
+    tmpDir: dir,
+  });
+  assert.equal(spawnedCalls[1].opts.env.__MCP_UPD_SILENT, "1");
+  assert.ok(existsSync(bgMsiRes.scriptPath));
+
+  const fastInstDir = path.join(dir, "LocalAppFast", "Programs", "LocalMCP");
+  await mkdir(path.join(fastInstDir, "resources", "app", "desktop"), { recursive: true });
+  await writeFile(path.join(fastInstDir, "LocalMCP.exe"), "old-exe");
+  await writeFile(path.join(fastInstDir, "resources", "app", "package.json"), JSON.stringify({ version: "0.2.8" }));
+  await writeFile(path.join(fastInstDir, "resources", "app", "desktop", "main.cjs"), "// old");
+
+  const fgFast = hotUpdater.launchWindowsFastUpdater({
+    swapMode: "installed_zip",
+    installDir: fastInstDir,
+    stagedRoot: path.join(dir, "LocalAppFast", "Programs", ".LocalMCP-stage-9.9.5"),
+    targetVersion: "9.9.5",
+    forceSilent: false,
+    overlayText: "LocalMCP · Launching v9.9.5...",
+    env: { LOCALAPPDATA: path.join(dir, "LocalAppFast") },
+    spawnFn: fakeSpawn,
+    tmpDir: dir,
+  });
+  assert.ok(fgFast.overlayScriptPath && existsSync(fgFast.overlayScriptPath), "Foreground update should stage WinForms overlay");
+  assert.equal(spawnedCalls[2].opts.env.__MCP_UPD_SILENT, "0");
+  assert.equal(spawnedCalls[2].opts.env.__MCP_UPD_UI_TEXT, "LocalMCP · Launching v9.9.5...");
+
+  const bgFast = hotUpdater.launchWindowsFastUpdater({
+    swapMode: "installed_zip",
+    installDir: fastInstDir,
+    stagedRoot: path.join(dir, "LocalAppFast", "Programs", ".LocalMCP-stage-9.9.5"),
+    targetVersion: "9.9.5",
+    forceSilent: true,
+    env: { LOCALAPPDATA: path.join(dir, "LocalAppFast") },
+    spawnFn: fakeSpawn,
+    tmpDir: dir,
+  });
+  assert.equal(bgFast.overlayScriptPath, "", "Silent background update must NOT create overlay window");
+  assert.equal(spawnedCalls[3].opts.env.__MCP_UPD_SILENT, "1");
+
+  // 3. macOS JXA HUD & single-instance open (avoid -n after old exit)
+  const macScript = hotUpdater.buildMacSilentUpdateScript();
+  const macRelaunchScript = hotUpdater.buildMacAppRelaunchScript();
+  const macDmgScript = hotUpdater.buildMacMoveFromDmgScript();
+  for (const s of [macScript, macRelaunchScript]) {
+    assert.ok(s.includes("NSApplicationActivationPolicyAccessory"));
+    assert.ok(s.includes("NSVisualEffectView"));
+    assert.ok(s.includes("NSProgressIndicator"));
+    assert.ok(s.includes("if [ \"$HUD_SILENT\" = \"1\" ]"));
+    assert.ok(s.includes("/usr/bin/open -g -j -a"));
+    assert.ok(s.includes("OLD_ALIVE"));
+  }
+  assert.ok(macScript.includes("app_delta"));
+  assert.ok(macDmgScript.includes("OLD_ALIVE"));
+
+  // 4. Real Windows same-volume O(1) swap & cleanupStaleLkgArtifacts execution
+  if (process.platform === "win32") {
+    const swapParent = path.join(dir, "RealLocalApp", "Programs");
+    const liveDir = path.join(swapParent, "LocalMCP");
+    const stagedDir = path.join(swapParent, ".LocalMCP-stage-9.9.6");
+    await mkdir(path.join(liveDir, "resources", "app", "desktop"), { recursive: true });
+    await writeFile(path.join(liveDir, "LocalMCP.exe"), "old-bin");
+    await writeFile(path.join(liveDir, "resources", "app", "package.json"), JSON.stringify({ version: "0.2.8" }));
+    await writeFile(path.join(liveDir, "resources", "app", "desktop", "main.cjs"), "// old");
+
+    await mkdir(path.join(stagedDir, "resources", "app", "desktop"), { recursive: true });
+    await writeFile(path.join(stagedDir, "LocalMCP.exe"), "new-bin-v996");
+    await writeFile(path.join(stagedDir, "resources", "app", "package.json"), JSON.stringify({ version: "9.9.6" }));
+    await writeFile(path.join(stagedDir, "resources", "app", "desktop", "main.cjs"), "// new");
+
+    const swapScriptPath = path.join(dir, "run-o1-swap.ps1");
+    await writeFile(swapScriptPath, "\uFEFF" + hotUpdater.buildWindowsFastSwapScript() + "\r\n", "utf8");
+    execFileSync(
+      "powershell.exe",
+      ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", swapScriptPath],
+      {
+        windowsHide: true,
+        env: {
+          ...process.env,
+          LOCALAPPDATA: path.join(dir, "RealLocalApp"),
+          __MCP_UPD_PID: "0",
+          __MCP_UPD_SWAP_MODE: "installed_zip",
+          __MCP_UPD_STAGED_DIR: stagedDir,
+          __MCP_UPD_INSTALL_DIR: liveDir,
+          __MCP_UPD_DATA_DIR: path.join(dir, "RealSwapData"),
+          __MCP_UPD_VERSION: "9.9.6",
+          __MCP_UPD_SILENT: "1",
+          __MCP_UPD_SKIP_RELAUNCH: "1",
+          __MCP_UPD_ARGS_JSON: "[]",
+        },
+      }
+    );
+    const flippedPkg = JSON.parse(await readFile(path.join(liveDir, "resources", "app", "package.json"), "utf8"));
+    assert.equal(flippedPkg.version, "9.9.6");
+    assert.equal(await readFile(path.join(liveDir, "LocalMCP.exe"), "utf8"), "new-bin-v996");
+    assert.ok(existsSync(path.join(swapParent, "LocalMCP.lkg", "LocalMCP.exe")));
+    hotUpdater.cleanupStaleLkgArtifacts({
+      execPath: path.join(liveDir, "LocalMCP.exe"),
+      mode: "installed",
+      env: { ...process.env, LOCALAPPDATA: path.join(dir, "RealLocalApp") },
+    });
+    assert.equal(existsSync(path.join(swapParent, "LocalMCP.lkg")), false);
+  }
+
+  // 5. ABI delta manifest match -> updateMode: "hot"; ABI mismatch -> fallback to full
+  const zipPayload = buildRawTestZipBuffer([
+    { name: "package.json", data: JSON.stringify({ name: "local-mcp", version: "9.9.7" }) },
+    { name: "desktop/main.cjs", data: "// main" },
+    { name: "desktop/hot-updater.cjs", data: "// hu" },
+    { name: "desktop/runtime-manager.cjs", data: "// rm" },
+    { name: "src/server.js", data: "// srv" },
+    { name: "src/core/update-state.cjs", data: "// us" },
+  ]);
+  const deltaSha = createHash("sha256").update(zipPayload).digest("hex");
+  const fullPayload = Buffer.from("MZ" + "x".repeat(1024));
+  const fullSha = createHash("sha256").update(fullPayload).digest("hex");
+
+  const tempMgr = new RuntimeManager(root, { dataDir: path.join(dir, "probe-data") });
+  const localAbi = tempMgr.getRuntimeAbi();
+  await tempMgr.dispose();
+  let servedAbi = localAbi;
+  let srvOrigin = "";
+  const srv = createHttpServer((req, res) => {
+    if (req.url === "/version.json") {
+      res.writeHead(200, { "content-type": "application/json" });
+      return res.end(
+        JSON.stringify({
+          version: "9.9.7",
+          notes: ["App-layer delta release"],
+          releasePage: `${srvOrigin}/release`,
+          downloads: {
+            winPortable: `${srvOrigin}/LocalMCP-9.9.7-win-x64-portable.zip`,
+            winSetup: `${srvOrigin}/LocalMCP-9.9.7-win-x64.msi`,
+            macZip: `${srvOrigin}/LocalMCP-9.9.7-mac-arm64.zip`,
+            appDeltaZip: `${srvOrigin}/LocalMCP-9.9.7-app.zip`,
+            appManifest: `${srvOrigin}/LocalMCP-app-manifest.json`,
+            checksums: `${srvOrigin}/SHA256SUMS.txt`,
+          },
+        })
+      );
+    }
+    if (req.url === "/LocalMCP-app-manifest.json") {
+      res.writeHead(200, { "content-type": "application/json" });
+      return res.end(
+        JSON.stringify({
+          version: "9.9.7",
+          runtimeAbi: servedAbi,
+          sha256: deltaSha,
+          size: zipPayload.length,
+        })
+      );
+    }
+    if (req.url === "/SHA256SUMS.txt") {
+      res.writeHead(200, { "content-type": "text/plain" });
+      return res.end(
+        `${deltaSha}  LocalMCP-9.9.7-app.zip\n${fullSha}  LocalMCP-9.9.7-win-x64-portable.zip\n${fullSha}  LocalMCP-9.9.7-mac-arm64.zip\n`
+      );
+    }
+    if (req.url === "/LocalMCP-9.9.7-app.zip") {
+      if (req.method === "HEAD") return res.writeHead(200, { "content-length": String(zipPayload.length) }).end();
+      return res.writeHead(200, { "content-type": "application/octet-stream", "content-length": String(zipPayload.length) }).end(zipPayload);
+    }
+    if (req.url === "/LocalMCP-9.9.7-win-x64-portable.zip" || req.url === "/LocalMCP-9.9.7-mac-arm64.zip") {
+      if (req.method === "HEAD") return res.writeHead(200, { "content-length": String(fullPayload.length) }).end();
+      return res.writeHead(200, { "content-type": "application/octet-stream", "content-length": String(fullPayload.length) }).end(fullPayload);
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  t.after(() => { srv.closeAllConnections?.(); srv.close(); });
+  srvOrigin = `http://127.0.0.1:${srv.address().port}`;
+
+  const deltaMgr = new RuntimeManager(root, {
+    dataDir: path.join(dir, "delta-rt"),
+    isBundled: true,
+    mode: "installed",
+    updateSources: [`${srvOrigin}/version.json`],
+    allowLoopbackPatchForTests: true,
+    enableAppDeltaPrestage: true,
+    prestageAppDeltaFn: async ({ stageDir }) => {
+      await mkdir(path.join(stageDir, "desktop"), { recursive: true });
+      await mkdir(path.join(stageDir, "src"), { recursive: true });
+      await writeFile(path.join(stageDir, "package.json"), JSON.stringify({ version: "9.9.7" }));
+      await writeFile(path.join(stageDir, "desktop", "main.cjs"), "// delta");
+      await writeFile(path.join(stageDir, "src", "server.js"), "// srv");
+      return { ok: true, stageDir, stagedAppDir: stageDir };
+    },
+  });
+  try {
+    const hotCheck = await deltaMgr.checkForUpdates({ silent: true });
+    assert.equal(hotCheck.updateMode, "hot");
+    assert.equal(hotCheck.expectedBytes, zipPayload.length);
+    const prepHot = await deltaMgr.downloadAndPrepareUpdate();
+    assert.equal(prepHot.ok, true);
+    assert.equal(prepHot.updateMode, "hot");
+    assert.ok(prepHot.stagedAppDirPath);
+
+    servedAbi = "abi-e99-b4-mismatched";
+    const fullCheck = await deltaMgr.checkForUpdates({ silent: true });
+    assert.equal(fullCheck.updateMode, "full");
+    assert.equal(fullCheck.expectedBytes, fullPayload.length);
+  } finally {
+    await deltaMgr.dispose();
+  }
+});
+
+test("one-shot post-update backfill digest and zero-nag 7-day ambient pulse", async (t) => {
+  const dir = await temporary(t);
+  const { createRequire } = await import("node:module");
+  const req = createRequire(import.meta.url);
+  const updateState = req("../src/core/update-state.cjs");
+  const { createRuntimeConfig } = await import("../src/core/config.js");
+  const { createAuthService } = await import("../src/core/auth.js");
+  const { createAuditLogger } = await import("../src/core/audit.js");
+  const { createToolRegistry } = await import("../src/tools/registry.js");
+  const pkgVer = JSON.parse(await readFile(path.join(root, "package.json"), "utf8")).version;
+
+  // 1. Backfill empty summary/highlights from local version.json and emit on first ANY MCP tool call
+  const case1Root = path.join(dir, "case1");
+  const workRoot = path.join(dir, "work");
+  await mkdir(case1Root, { recursive: true });
+  await mkdir(workRoot, { recursive: true });
+  const sampleFile = path.join(workRoot, "sample.txt");
+  await writeFile(sampleFile, "hello-world");
+
+  const config1 = createRuntimeConfig({
+    cwd: case1Root,
+    env: {
+      SECRET_KEY: "post-update-digest-secret",
+      CONNECTION_MODE: "local",
+      LOCAL_CONTROL_ROOTS: workRoot,
+      UI_LANGUAGE: "zh",
+    },
+  });
+  const art1 = config1.state.artifactDir;
+  const auth1 = createAuthService({ config: config1 });
+  const audit1 = createAuditLogger({ auditDir: config1.state.auditDir });
+  const hub1 = createAgentHub({ baseDir: art1, defaultCwd: workRoot, providers: new Map() });
+  t.after(() => hub1.close?.());
+  const reg1 = createToolRegistry({ config: config1, auth: auth1, audit: audit1, agentHub: hub1 });
+  const authCtx = { kind: "secret-key", caller: { id: "test-agent" } };
+
+  updateState.writeUpdatePreferences({
+    artifactDir: art1,
+    policy: "auto_hot_notify_restart",
+    notifyAgentOnUpdate: true,
+    consumedPostUpdateVersion: "0.0.1",
+    justUpdated: { version: pkgVer, previousVersion: "0.2.7", summary: "", highlights: [] },
+  });
+
+  const firstTool = await reg1.callTool({ params: { name: "read_file", arguments: { path: sampleFile } } }, authCtx);
+  const notice1 = firstTool.structuredContent?._updateNotice;
+  assert.ok(notice1, "First non-status MCP call should deliver one-shot just_updated notice");
+  assert.equal(notice1.kind, "just_updated");
+  assert.equal(notice1.version, pkgVer);
+  assert.equal(notice1.previousVersion, "0.2.7");
+  assert.ok(notice1.summary && notice1.summary.length > 0, "Summary should backfill from bundled version.json");
+  assert.ok(Array.isArray(notice1.highlights) && notice1.highlights.length >= 1 && notice1.highlights.length <= 2);
+
+  const secondTool = await reg1.callTool({ params: { name: "read_file", arguments: { path: sampleFile } } }, authCtx);
+  assert.equal(secondTool.structuredContent?._updateNotice, undefined, "Second call must NOT repeat just_updated");
+
+  // 2. Opening Desktop UI consumes post-update receipt AND resets callsSinceUiOpen
+  const art2 = path.join(dir, "case2", ".mcp-artifacts");
+  await mkdir(art2, { recursive: true });
+  updateState.writeUpdatePreferences({
+    artifactDir: art2,
+    policy: "auto_hot_notify_restart",
+    notifyAgentOnUpdate: true,
+    consumedPostUpdateVersion: "0.0.1",
+    justUpdated: { version: pkgVer, previousVersion: "0.2.7", summary: "", highlights: [] },
+  });
+  updateState.recordUiActivity({
+    artifactDir: art2,
+    currentVersion: pkgVer,
+    consumeJustUpdated: true,
+    nowMs: 1_000_000,
+  });
+  assert.equal(updateState.consumeJustUpdatedNotice({ artifactDir: art2, currentVersion: pkgVer }), null);
+
+  // 3. Zero-nag 7-day ambient pulse (milestone & pending update > 3d)
+  const art3 = path.join(dir, "case3", ".mcp-artifacts");
+  await mkdir(art3, { recursive: true });
+  const dayMs = 24 * 60 * 60 * 1000;
+  const t0 = 1_700_000_000_000;
+  updateState.writeUpdatePreferences({
+    artifactDir: art3,
+    policy: "notify_only",
+    notifyAgentOnUpdate: true,
+  });
+  await writeFile(
+    path.join(art3, "ui-engagement.json"),
+    JSON.stringify({
+      lastUiOpenedAt: t0,
+      lifetimeCalls: 1200,
+      callsSinceUiOpen: 1050,
+      lastAmbientDigestAt: 0,
+      lastAmbientMilestone: 0,
+    }),
+    "utf8"
+  );
+
+  // Day 6 -> still silent (< 7 days)
+  assert.equal(
+    updateState.consumeAmbientPulseNotice({ artifactDir: art3, currentVersion: pkgVer, nowMs: t0 + 6 * dayMs }),
+    null
+  );
+
+  // Day 8 -> crosses 1000 milestone and emits ambient_pulse once
+  const pulse1 = updateState.consumeAmbientPulseNotice({
+    artifactDir: art3,
+    currentVersion: pkgVer,
+    workbenchUrl: "https://example.invalid/remote/chat",
+    nowMs: t0 + 8 * dayMs,
+  });
+  assert.ok(pulse1);
+  assert.equal(pulse1.kind, "ambient_pulse");
+  assert.equal(pulse1.reason, "quiet_milestone");
+  assert.equal(pulse1.milestone, 1000);
+  assert.ok(pulse1.summary.length <= 180);
+
+  // Within 7-day cooldown even with 5500 calls -> suppressed
+  await writeFile(
+    path.join(art3, "ui-engagement.json"),
+    JSON.stringify({
+      lastUiOpenedAt: t0,
+      lifetimeCalls: 5600,
+      callsSinceUiOpen: 5500,
+      lastAmbientDigestAt: t0 + 8 * dayMs,
+      lastAmbientMilestone: 1000,
+    }),
+    "utf8"
+  );
+  assert.equal(
+    updateState.consumeAmbientPulseNotice({ artifactDir: art3, currentVersion: pkgVer, nowMs: t0 + 12 * dayMs }),
+    null
+  );
+
+  // After 7-day cooldown (Day 16) -> crosses 5000 milestone
+  const pulse2 = updateState.consumeAmbientPulseNotice({
+    artifactDir: art3,
+    currentVersion: pkgVer,
+    nowMs: t0 + 16 * dayMs,
+  });
+  assert.ok(pulse2);
+  assert.equal(pulse2.milestone, 5000);
+
+  // Mute toggle blocks ambient_pulse completely
+  updateState.writeUpdatePreferences({ artifactDir: art3, notifyAgentOnUpdate: false });
+  assert.equal(
+    updateState.consumeAmbientPulseNotice({ artifactDir: art3, currentVersion: pkgVer, nowMs: t0 + 30 * dayMs }),
+    null
+  );
 });
 
 

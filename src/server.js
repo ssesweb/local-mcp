@@ -13,7 +13,7 @@ import { FAVICON_ROUTE_PATHS, handleFaviconRequest } from "./core/favicon.js";
 import { renderNotFoundPageHtml } from "./core/not-found-page.js";
 import { createPortProxy } from "./core/port-proxy.js";
 import { corsHeaders, handleClassicStatelessRpc, handleModernRpc, readRpcBody, sendJson } from "./core/protocol.js";
-import { consumePendingReloadNotification } from "./core/updater-client.js";
+import { consumePendingReloadNotification, flushUiEngagementForMcp } from "./core/updater-client.js";
 import { createToolRegistry } from "./tools/registry.js";
 import { createUiRouter } from "./ui/api.js";
 
@@ -563,6 +563,7 @@ const shutdown = () => {
     try { client.res.end(); } catch {}
   }
   mcpSseClients.clear();
+  flushUiEngagementForMcp({ config });
   portProxy.dispose();
   uiRouter.close();
   void agentHub.close?.().catch(() => {});

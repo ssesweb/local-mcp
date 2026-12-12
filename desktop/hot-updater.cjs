@@ -27,14 +27,50 @@ function compareSemver(a, b) {
   return 0;
 }
 
-function computeRuntimeAbi(pkg, electronVersion) {
+function readPackagedBinVersions(pkg = null, appDir = "") {
+  const pkgBins = pkg && pkg.localmcpRuntime && pkg.localmcpRuntime.bins;
+  if (pkgBins && typeof pkgBins === "object" && !Array.isArray(pkgBins)) {
+    const out = {};
+    for (const k of Object.keys(pkgBins).sort()) {
+      if (pkgBins[k]) out[k] = String(pkgBins[k]);
+    }
+    if (Object.keys(out).length > 0) return out;
+  }
+  if (appDir) {
+    const binsHelper = path.join(String(appDir), "desktop", "build", "release-bins.cjs");
+    if (fs.existsSync(binsHelper)) {
+      try {
+        const rb = require(binsHelper);
+        return {
+          cloudflared: String(rb.CLOUDFLARED_VERSION || ""),
+          cuaDriver: String(rb.CUA_DRIVER_VERSION || ""),
+          everything: String(rb.EVERYTHING_VERSION || ""),
+        };
+      } catch {}
+    }
+  }
+  return null;
+}
+
+function computeRuntimeAbi(pkg, electronVersion, binVersions = null) {
   const electronMajor = String(electronVersion || "")
     .replace(/^[^\d]*/, "")
     .split(".")[0] || "0";
   const deps = Object.entries((pkg && pkg.dependencies) || {})
     .filter(([k]) => k !== "cloudflared")
     .sort(([a], [b]) => a.localeCompare(b));
-  const digest = crypto.createHash("sha256").update(JSON.stringify(deps)).digest("hex").slice(0, 16);
+  const resolvedBins =
+    binVersions && typeof binVersions === "object" && !Array.isArray(binVersions)
+      ? Object.keys(binVersions)
+          .sort()
+          .reduce((acc, k) => {
+            if (binVersions[k]) acc[k] = String(binVersions[k]);
+            return acc;
+          }, {})
+      : readPackagedBinVersions(pkg);
+  const hashPayload =
+    resolvedBins && Object.keys(resolvedBins).length > 0 ? { deps, bins: resolvedBins } : deps;
+  const digest = crypto.createHash("sha256").update(JSON.stringify(hashPayload)).digest("hex").slice(0, 16);
   return `abi-e${electronMajor}-b4-${digest}`;
 }
 
@@ -165,6 +201,60 @@ function cleanupLegacyHotUpdateArtifacts(dataDir) {
   }
   const ok = safeRemoveDirSync(baseDir);
   return { cleaned: Boolean(ok), removedPath: baseDir };
+}
+
+/**
+ * Clean up LKG backup and temporary staging directories after healthy boot confirmation.
+ */
+function cleanupStaleLkgArtifacts({ execPath = "", mode = "installed", platform = process.platform, env = process.env } = {}) {
+  if (platform !== "win32" || !execPath) return { cleaned: [] };
+  const cleaned = [];
+  const installDir = path.win32.dirname(path.win32.resolve(String(execPath)));
+  const candidates = [];
+  if (mode === "installed") {
+    const safeCheck = validateSafeInstallDir(installDir, { expectedMode: "installed", env });
+    if (safeCheck.ok) {
+      candidates.push(path.win32.join(path.win32.dirname(safeCheck.resolved), "LocalMCP.lkg"));
+      try {
+        for (const entry of fs.readdirSync(path.win32.dirname(safeCheck.resolved), { withFileTypes: true })) {
+          if (entry.isDirectory() && entry.name.startsWith(".LocalMCP-stage-")) {
+            candidates.push(path.win32.join(path.win32.dirname(safeCheck.resolved), entry.name));
+          }
+        }
+      } catch {}
+    }
+  } else if (mode === "portable") {
+    const safeCheck = validateSafeInstallDir(installDir, { expectedMode: "portable", env });
+    if (safeCheck.ok) {
+      candidates.push(path.win32.join(safeCheck.resolved, ".LocalMCP-lkg"));
+      try {
+        for (const entry of fs.readdirSync(safeCheck.resolved, { withFileTypes: true })) {
+          if (entry.isDirectory() && entry.name.startsWith(".LocalMCP-stage-")) {
+            candidates.push(path.win32.join(safeCheck.resolved, entry.name));
+          }
+        }
+      } catch {}
+    }
+  }
+  const resDir = path.win32.join(installDir, "resources");
+  candidates.push(path.win32.join(resDir, "app.lkg"));
+  try {
+    if (fs.existsSync(resDir)) {
+      for (const entry of fs.readdirSync(resDir, { withFileTypes: true })) {
+        if (entry.isDirectory() && entry.name.startsWith(".app-stage-")) {
+          candidates.push(path.win32.join(resDir, entry.name));
+        }
+      }
+    }
+  } catch {}
+
+  for (const target of candidates) {
+    if (!target || !fs.existsSync(target) || isProtectedSystemOrUserRoot(target, { platform, env })) continue;
+    try {
+      if (safeRemoveDirSync(target)) cleaned.push(target);
+    } catch {}
+  }
+  return { cleaned };
 }
 
 function normalizeCmpPath(p, platform = process.platform) {
@@ -711,10 +801,111 @@ function ejectMountedLocalMcpDmgs({
   return { skipped: false, ejected, skippedVolumes };
 }
 
+function buildMacRelaunchAndHudPosixHelpers() {
+  return [
+    "mac_open_app() {",
+    "  APP_TGT=\"$1\"",
+    "  SILENT_FLAG=\"$2\"",
+    "  RECONNECT_FLAG=\"$3\"",
+    "  OLD_STILL_ALIVE=\"$4\"",
+    "  if [ \"$OLD_STILL_ALIVE\" = \"1\" ]; then",
+    "    if [ \"$SILENT_FLAG\" = \"1\" ] && [ \"$RECONNECT_FLAG\" = \"1\" ]; then",
+    "      /usr/bin/open -n -g -j -a \"$APP_TGT\" --args --hot-relaunch --silent --reconnect-once",
+    "    elif [ \"$SILENT_FLAG\" = \"1\" ]; then",
+    "      /usr/bin/open -n -g -j -a \"$APP_TGT\" --args --hot-relaunch --silent",
+    "    elif [ \"$RECONNECT_FLAG\" = \"1\" ]; then",
+    "      /usr/bin/open -n -a \"$APP_TGT\" --args --hot-relaunch --show-window --reconnect-once",
+    "    else",
+    "      /usr/bin/open -n -a \"$APP_TGT\" --args --hot-relaunch --show-window",
+    "    fi",
+    "  else",
+    "    if [ \"$SILENT_FLAG\" = \"1\" ] && [ \"$RECONNECT_FLAG\" = \"1\" ]; then",
+    "      /usr/bin/open -g -j -a \"$APP_TGT\" --args --hot-relaunch --silent --reconnect-once",
+    "    elif [ \"$SILENT_FLAG\" = \"1\" ]; then",
+    "      /usr/bin/open -g -j -a \"$APP_TGT\" --args --hot-relaunch --silent",
+    "    elif [ \"$RECONNECT_FLAG\" = \"1\" ]; then",
+    "      /usr/bin/open -a \"$APP_TGT\" --args --hot-relaunch --show-window --reconnect-once",
+    "    else",
+    "      /usr/bin/open -a \"$APP_TGT\" --args --hot-relaunch --show-window",
+    "    fi",
+    "  fi",
+    "}",
+    "mac_start_hud() {",
+    "  HUD_SILENT=\"$1\"",
+    "  HUD_LOCK_PATH=\"$2\"",
+    "  HUD_LABEL_TEXT=\"$3\"",
+    "  HUD_THEME_NAME=\"$4\"",
+    "  if [ \"$HUD_SILENT\" = \"1\" ] || [ \"${__MCP_UPD_SKIP_RELAUNCH:-0}\" = \"1\" ] || [ ! -x /usr/bin/osascript ]; then",
+    "    return 0",
+    "  fi",
+    "  : > \"$HUD_LOCK_PATH\" 2>/dev/null || return 0",
+    "  __MCP_HUD_LOCK=\"$HUD_LOCK_PATH\" __MCP_HUD_TEXT=\"$HUD_LABEL_TEXT\" __MCP_HUD_THEME=\"$HUD_THEME_NAME\" /usr/bin/osascript -l JavaScript >/dev/null 2>&1 <<'__LOCALMCP_HUD_EOF__' &",
+    "try {",
+    "  ObjC.import('Cocoa');",
+    "  ObjC.import('Foundation');",
+    "  var env = $.NSProcessInfo.processInfo.environment;",
+    "  var lockPath = ObjC.unwrap(env.objectForKey('__MCP_HUD_LOCK') || '');",
+    "  var labelStr = ObjC.unwrap(env.objectForKey('__MCP_HUD_TEXT') || '') || 'LocalMCP · Launching...';",
+    "  var themeStr = ObjC.unwrap(env.objectForKey('__MCP_HUD_THEME') || '') || 'dark';",
+    "  var app = $.NSApplication.sharedApplication;",
+    "  app.setActivationPolicy($.NSApplicationActivationPolicyAccessory);",
+    "  var w = 340, h = 84;",
+    "  var screenFrame = $.NSScreen.mainScreen ? $.NSScreen.mainScreen.visibleFrame : $.NSMakeRect(0, 0, 1440, 900);",
+    "  var x = screenFrame.origin.x + (screenFrame.size.width - w) / 2;",
+    "  var y = screenFrame.origin.y + (screenFrame.size.height - h) / 2;",
+    "  var panel = $.NSPanel.alloc.initWithContentRectStyleMaskBackingDefer(",
+    "    $.NSMakeRect(x, y, w, h),",
+    "    $.NSWindowStyleMaskBorderless | $.NSWindowStyleMaskNonactivatingPanel,",
+    "    $.NSBackingStoreBuffered,",
+    "    false",
+    "  );",
+    "  panel.setLevel($.NSFloatingWindowLevel);",
+    "  panel.setHidesOnDeactivate(false);",
+    "  panel.setOpaque(false);",
+    "  panel.setBackgroundColor($.NSColor.clearColor);",
+    "  var vfx = $.NSVisualEffectView.alloc.initWithFrame($.NSMakeRect(0, 0, w, h));",
+    "  vfx.setBlendingMode($.NSVisualEffectBlendingModeBehindWindow);",
+    "  vfx.setState($.NSVisualEffectStateActive);",
+    "  vfx.setMaterial(themeStr === 'light' ? $.NSVisualEffectMaterialHUDWindow : $.NSVisualEffectMaterialDark);",
+    "  vfx.setWantsLayer(true);",
+    "  vfx.layer.setCornerRadius(3);",
+    "  vfx.layer.setBorderWidth(1);",
+    "  panel.setContentView(vfx);",
+    "  var tf = $.NSTextField.labelWithString(labelStr);",
+    "  tf.setFrame($.NSMakeRect(18, 44, w - 36, 22));",
+    "  tf.setFont($.NSFont.systemFontOfSizeWeight(13.5, $.NSFontWeightMedium));",
+    "  vfx.addSubview(tf);",
+    "  var bar = $.NSProgressIndicator.alloc.initWithFrame($.NSMakeRect(18, 18, w - 36, 12));",
+    "  bar.setStyle($.NSProgressIndicatorStyleBar);",
+    "  bar.setIndeterminate(true);",
+    "  bar.startAnimation(null);",
+    "  vfx.addSubview(bar);",
+    "  panel.orderFrontRegardless;",
+    "  var fm = $.NSFileManager.defaultManager;",
+    "  var startAt = Date.now();",
+    "  $.NSTimer.scheduledTimerWithTimeIntervalRepeatsBlock(0.15, true, function() {",
+    "    if ((Date.now() - startAt) > 6500 || (lockPath && !fm.fileExistsAtPath(lockPath))) {",
+    "      app.terminate(null);",
+    "    }",
+    "  });",
+    "  app.run;",
+    "} catch (e) {}",
+    "__LOCALMCP_HUD_EOF__",
+    "}",
+    "mac_stop_hud() {",
+    "  HUD_LOCK_PATH=\"$1\"",
+    "  if [ -n \"$HUD_LOCK_PATH\" ]; then",
+    "    rm -f \"$HUD_LOCK_PATH\" 2>/dev/null || true",
+    "  fi",
+    "}",
+  ];
+}
+
 function buildMacMoveFromDmgScript() {
   return [
     "#!/bin/sh",
     "i=0",
+    "OLD_ALIVE=0",
     "while [ \"$i\" -lt 120 ]; do",
     "  if ! kill -0 \"$__MCP_DMG_PID\" 2>/dev/null; then",
     "    break",
@@ -722,6 +913,9 @@ function buildMacMoveFromDmgScript() {
     "  sleep 0.25",
     "  i=$((i + 1))",
     "done",
+    "if [ -n \"$__MCP_DMG_PID\" ] && kill -0 \"$__MCP_DMG_PID\" 2>/dev/null; then",
+    "  OLD_ALIVE=1",
+    "fi",
     "if [ -n \"$__MCP_DMG_SRC_APP\" ] && [ -d \"$__MCP_DMG_SRC_APP\" ] && [ -n \"$__MCP_DMG_TARGET_APP\" ]; then",
     "  case \"$__MCP_DMG_TARGET_APP\" in",
     "    /|/Applications|/System*|/Library*|\"$HOME\"|\"$HOME/Applications\"|\"\") exit 1 ;;",
@@ -761,7 +955,11 @@ function buildMacMoveFromDmgScript() {
     "  /usr/bin/hdiutil detach \"$__MCP_DMG_VOL\" -quiet 2>/dev/null || true",
     "fi",
     "if [ -d \"$__MCP_DMG_TARGET_APP\" ]; then",
-    "  /usr/bin/open -n \"$__MCP_DMG_TARGET_APP\"",
+    "  if [ \"$OLD_ALIVE\" = \"1\" ]; then",
+    "    /usr/bin/open -n \"$__MCP_DMG_TARGET_APP\"",
+    "  else",
+    "    /usr/bin/open \"$__MCP_DMG_TARGET_APP\"",
+    "  fi",
     "fi",
     "rm -f \"$0\"",
   ].join("\n");
@@ -1032,6 +1230,216 @@ function buildPsUpdaterSafetyHelpers() {
   ];
 }
 
+function buildPsInstalledPostHelpers() {
+  return [
+    "function Update-HkcuDisplayVersion([string]$targetInstallDir, [string]$ver) {",
+    "  if (-not $targetInstallDir -or -not $ver) { return }",
+    "  $normDir = $targetInstallDir.TrimEnd('\\').ToLowerInvariant()",
+    "  Get-ChildItem -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall' -ErrorAction SilentlyContinue | ForEach-Object {",
+    "    $props = Get-ItemProperty -LiteralPath $_.PSPath -ErrorAction SilentlyContinue",
+    "    if (-not $props) { return }",
+    "    $loc = ([string]$props.InstallLocation).Trim().Trim('\"').TrimEnd('\\').ToLowerInvariant()",
+    "    $uninst = ([string]$props.UninstallString).Trim().ToLowerInvariant()",
+    "    if ($loc -eq $normDir -or ($uninst -and $uninst.Contains($normDir)) -or ([string]$props.DisplayName -like '*LocalMCP*')) {",
+    "      Set-ItemProperty -LiteralPath $_.PSPath -Name 'DisplayVersion' -Value $ver -ErrorAction SilentlyContinue",
+    "    }",
+    "  }",
+    "}",
+    "function Clear-StaleNsisArtifacts([string]$canonDir, [string]$lowerDir) {",
+    "  foreach ($candDir in @($canonDir, $lowerDir)) {",
+    "    if ($candDir -and (Test-Path -LiteralPath $candDir)) {",
+    "      Get-ChildItem -LiteralPath $candDir -Filter 'Uninstall *.exe' -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue",
+    "      $normDir = $candDir.TrimEnd('\\').ToLowerInvariant()",
+    "      Get-ChildItem -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall' -ErrorAction SilentlyContinue | ForEach-Object {",
+    "        $props = Get-ItemProperty -LiteralPath $_.PSPath -ErrorAction SilentlyContinue",
+    "        if ($props -and $props.WindowsInstaller -ne 1) {",
+    "          $loc = ([string]$props.InstallLocation).Trim().Trim('\"').TrimEnd('\\').ToLowerInvariant()",
+    "          $uninst = ([string]$props.UninstallString).Trim()",
+    "          $isMsi = $uninst -match '(?i)msiexec'",
+    "          if (-not $isMsi -and ($loc -eq $normDir -or ($uninst -and $uninst.ToLowerInvariant().Contains($normDir)))) {",
+    "            Remove-Item -LiteralPath $_.PSPath -Recurse -Force -ErrorAction SilentlyContinue",
+    "          }",
+    "        }",
+    "      }",
+    "    }",
+    "  }",
+    "}",
+    "function Heal-WindowsShortcuts([string]$targetExe, [string]$installDir) {",
+    "  if (-not $targetExe -or -not (Test-Path -LiteralPath $targetExe)) { return }",
+    "  try {",
+    "    $wsh = New-Object -ComObject WScript.Shell",
+    "    $hadDeadPubDesk = $false",
+    "    foreach ($pubLnk in @('C:\\Users\\Public\\Desktop\\本地智控.lnk', 'C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\本地智控.lnk')) {",
+    "      if (Test-Path -LiteralPath $pubLnk) {",
+    "        $psc = $wsh.CreateShortcut($pubLnk)",
+    "        $ptp = [string]$psc.TargetPath",
+    "        if (-not $ptp -or -not (Test-Path -LiteralPath $ptp) -or ($ptp -ne $targetExe)) {",
+    "          if ($pubLnk -like '*Desktop*') { $hadDeadPubDesk = $true }",
+    "          Remove-Item -LiteralPath $pubLnk -Force -ErrorAction SilentlyContinue",
+    "        }",
+    "      }",
+    "    }",
+    "    $smLnk = Join-Path ([Environment]::GetFolderPath('Programs')) '本地智控.lnk'",
+    "    $smSc = if (Test-Path -LiteralPath $smLnk) { $wsh.CreateShortcut($smLnk) } else { $null }",
+    "    if (-not $smSc -or -not $smSc.TargetPath -or -not (Test-Path -LiteralPath $smSc.TargetPath) -or ($smSc.TargetPath -ne $targetExe)) {",
+    "      if (Test-Path -LiteralPath $smLnk) { Remove-Item -LiteralPath $smLnk -Force -ErrorAction SilentlyContinue }",
+    "      $nsc = $wsh.CreateShortcut($smLnk)",
+    "      $nsc.TargetPath = $targetExe",
+    "      $nsc.WorkingDirectory = $installDir",
+    "      $nsc.IconLocation = \"$targetExe,0\"",
+    "      $nsc.Save()",
+    "    }",
+    "    $dkLnk = Join-Path ([Environment]::GetFolderPath('Desktop')) '本地智控.lnk'",
+    "    $dkExists = Test-Path -LiteralPath $dkLnk",
+    "    $dkTp = if ($dkExists) { [string]($wsh.CreateShortcut($dkLnk).TargetPath) } else { '' }",
+    "    if (($dkExists -and (-not $dkTp -or -not (Test-Path -LiteralPath $dkTp) -or ($dkTp -ne $targetExe))) -or (-not $dkExists -and $hadDeadPubDesk)) {",
+    "      if ($dkExists) { Remove-Item -LiteralPath $dkLnk -Force -ErrorAction SilentlyContinue }",
+    "      $dsc = $wsh.CreateShortcut($dkLnk)",
+    "      $dsc.TargetPath = $targetExe",
+    "      $dsc.WorkingDirectory = $installDir",
+    "      $dsc.IconLocation = \"$targetExe,0\"",
+    "      $dsc.Save()",
+    "    }",
+    "  } catch {}",
+    "}",
+    "function Expand-ZipSafeFast([string]$zipFile, [string]$destStage) {",
+    "  Add-Type -AssemblyName System.IO.Compression.FileSystem",
+    "  New-Item -ItemType Directory -Force -Path $destStage | Out-Null",
+    "  $stagePrefix = [System.IO.Path]::GetFullPath($destStage).TrimEnd('\\') + '\\'",
+    "  $zip = [System.IO.Compression.ZipFile]::OpenRead($zipFile)",
+    "  try {",
+    "    foreach ($entry in $zip.Entries) {",
+    "      $rawName = [string]$entry.FullName",
+    "      if (-not $rawName) { continue }",
+    "      if ($rawName.Contains('..') -or $rawName.StartsWith('/') -or $rawName.StartsWith('\\') -or ($rawName -match '^[A-Za-z]:')) {",
+    "        throw \"Zip Slip entry rejected: $rawName\"",
+    "      }",
+    "      $unixMode = ([int64]$entry.ExternalAttributes -shr 16) -band 0xF000",
+    "      if ($unixMode -eq 0xA000) {",
+    "        throw \"Symlink entry rejected in portable zip: $rawName\"",
+    "      }",
+    "      $rel = $rawName.Replace('/', '\\').TrimStart('\\')",
+    "      if (-not $rel) { continue }",
+    "      $destFile = [System.IO.Path]::GetFullPath((Join-Path $destStage $rel))",
+    "      if (-not $destFile.StartsWith($stagePrefix, [StringComparison]::OrdinalIgnoreCase)) {",
+    "        throw \"Zip Slip resolved path escaped stageDir: $rawName\"",
+    "      }",
+    "    }",
+    "    $tarCmd = Get-Command 'tar.exe' -ErrorAction SilentlyContinue",
+    "    if ($tarCmd) {",
+    "      & $tarCmd.Source -xf $zipFile -C $destStage 2>$null",
+    "      if ($LASTEXITCODE -eq 0) { return }",
+    "    }",
+    "    foreach ($entry in $zip.Entries) {",
+    "      $rawName = [string]$entry.FullName",
+    "      if (-not $rawName) { continue }",
+    "      $rel = $rawName.Replace('/', '\\').TrimStart('\\')",
+    "      if (-not $rel) { continue }",
+    "      $destFile = [System.IO.Path]::GetFullPath((Join-Path $destStage $rel))",
+    "      if ($rawName.EndsWith('/') -or $rawName.EndsWith('\\')) {",
+    "        New-Item -ItemType Directory -Force -Path $destFile | Out-Null",
+    "      } else {",
+    "        $parentDir = [System.IO.Path]::GetDirectoryName($destFile)",
+    "        if ($parentDir) { New-Item -ItemType Directory -Force -Path $parentDir | Out-Null }",
+    "        [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destFile, $true)",
+    "      }",
+    "    }",
+    "  } finally {",
+    "    $zip.Dispose()",
+    "  }",
+    "}",
+    "function Move-DirectoryAtomicWithRetry([string]$srcPath, [string]$dstPath) {",
+    "  for ($r = 0; $r -lt 20; $r++) {",
+    "    try {",
+    "      [System.IO.Directory]::Move($srcPath, $dstPath)",
+    "      return $true",
+    "    } catch {",
+    "      Start-Sleep -Milliseconds 150",
+    "    }",
+    "  }",
+    "  return $false",
+    "}",
+  ];
+}
+
+function buildWinCutoverOverlayPs() {
+  return [
+    "$ErrorActionPreference = 'SilentlyContinue'",
+    "$lockFile = $env:__MCP_UPD_OVERLAY_LOCK",
+    "$uiText = if ($env:__MCP_UPD_UI_TEXT) { $env:__MCP_UPD_UI_TEXT } else { 'LocalMCP · Updating...' }",
+    "$theme = if ($env:__MCP_UPD_THEME -eq 'light') { 'light' } else { 'dark' }",
+    "Add-Type -AssemblyName System.Windows.Forms",
+    "Add-Type -AssemblyName System.Drawing",
+    "Add-Type -ReferencedAssemblies @('System.Windows.Forms','System.Drawing') -TypeDefinition @'",
+    "using System;",
+    "using System.Drawing;",
+    "using System.Windows.Forms;",
+    "public class LocalMcpCutoverOverlay : Form {",
+    "  protected override bool ShowWithoutActivation { get { return true; } }",
+    "  protected override CreateParams CreateParams {",
+    "    get {",
+    "      CreateParams cp = base.CreateParams;",
+    "      cp.ExStyle |= 0x08000000 | 0x00000080 | 0x00000008;",
+    "      return cp;",
+    "    }",
+    "  }",
+    "}",
+    "'@",
+    "$bg = if ($theme -eq 'light') { [System.Drawing.Color]::FromArgb(244, 241, 234) } else { [System.Drawing.Color]::FromArgb(22, 21, 19) }",
+    "$fg = if ($theme -eq 'light') { [System.Drawing.Color]::FromArgb(22, 21, 19) } else { [System.Drawing.Color]::FromArgb(242, 239, 233) }",
+    "$bd = if ($theme -eq 'light') { [System.Drawing.Color]::FromArgb(204, 197, 184) } else { [System.Drawing.Color]::FromArgb(52, 48, 40) }",
+    "$acc = if ($theme -eq 'light') { [System.Drawing.Color]::FromArgb(184, 130, 30) } else { [System.Drawing.Color]::FromArgb(223, 176, 83) }",
+    "$trk = if ($theme -eq 'light') { [System.Drawing.Color]::FromArgb(224, 219, 208) } else { [System.Drawing.Color]::FromArgb(40, 37, 31) }",
+    "$form = New-Object LocalMcpCutoverOverlay",
+    "$form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None",
+    "$form.ShowInTaskbar = $false",
+    "$form.TopMost = $true",
+    "$form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen",
+    "$form.ClientSize = New-Object System.Drawing.Size(344, 86)",
+    "$form.BackColor = $bg",
+    "$script:scanX = 0",
+    "$form.Add_Paint({",
+    "  param($s, $e)",
+    "  $g = $e.Graphics",
+    "  $pen = New-Object System.Drawing.Pen($bd, 1)",
+    "  $g.DrawRectangle($pen, 0, 0, $s.ClientSize.Width - 1, $s.ClientSize.Height - 1)",
+    "  $pen.Dispose()",
+    "  $topBrush = New-Object System.Drawing.SolidBrush($acc)",
+    "  $g.FillRectangle($topBrush, 0, 0, $s.ClientSize.Width, 2)",
+    "  $trkBrush = New-Object System.Drawing.SolidBrush($trk)",
+    "  $g.FillRectangle($trkBrush, 20, 56, 304, 5)",
+    "  $g.FillRectangle($topBrush, 20 + $script:scanX, 56, 92, 5)",
+    "  $trkBrush.Dispose()",
+    "  $topBrush.Dispose()",
+    "})",
+    "$lbl = New-Object System.Windows.Forms.Label",
+    "$lbl.Text = $uiText",
+    "$lbl.ForeColor = $fg",
+    "$lbl.BackColor = $bg",
+    "$lbl.Font = New-Object System.Drawing.Font('Segoe UI', 10.5, [System.Drawing.FontStyle]::SemiBold)",
+    "$lbl.Location = New-Object System.Drawing.Point(20, 20)",
+    "$lbl.Size = New-Object System.Drawing.Size(304, 24)",
+    "$lbl.AutoEllipsis = $true",
+    "$form.Controls.Add($lbl)",
+    "$startUtc = [DateTime]::UtcNow",
+    "$timer = New-Object System.Windows.Forms.Timer",
+    "$timer.Interval = 32",
+    "$timer.Add_Tick({",
+    "  $elapsed = ([DateTime]::UtcNow - $startUtc).TotalSeconds",
+    "  if ($elapsed -ge 15 -or ($lockFile -and -not (Test-Path -LiteralPath $lockFile))) {",
+    "    $timer.Stop()",
+    "    $form.Close()",
+    "    return",
+    "  }",
+    "  $script:scanX = ($script:scanX + 8) % 212",
+    "  $form.Invalidate((New-Object System.Drawing.Rectangle(20, 56, 304, 6)))",
+    "})",
+    "$timer.Start()",
+    "[System.Windows.Forms.Application]::Run($form)",
+    "Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue",
+  ].join("\r\n");
+}
+
 function buildWindowsSilentUpdateScript() {
   return [
     "$ErrorActionPreference = 'SilentlyContinue'",
@@ -1041,6 +1449,7 @@ function buildWindowsSilentUpdateScript() {
     "$argsJson = $env:__MCP_UPD_ARGS_JSON",
     "$targetVer = ([string]$env:__MCP_UPD_VERSION).Trim()",
     ...buildPsUpdaterSafetyHelpers(),
+    ...buildPsInstalledPostHelpers(),
     "$appData = Get-SafeEnvOrFolder $env:APPDATA 'ApplicationData'",
     "$localAppData = Get-SafeEnvOrFolder $env:LOCALAPPDATA 'LocalApplicationData'",
     "$tempRoot = if ($env:TEMP -and $env:TEMP.Trim()) { $env:TEMP.Trim() } else { [System.IO.Path]::GetTempPath() }",
@@ -1093,9 +1502,10 @@ function buildWindowsSilentUpdateScript() {
     "    }",
     "    Stop-LocalMcpProcessesInPrefix $canonicalDir",
     "    Stop-LocalMcpProcessesInPrefix $legacyLowerDir",
-    "    $msiProc = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $installer, 'REINSTALLMODE=amus', '/qn', '/norestart') -Wait -PassThru -WindowStyle Hidden",
+    "    $msiUiFlag = if ($env:__MCP_UPD_SILENT -eq '1') { '/qn' } else { '/qb-!' }",
+    "    $msiProc = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $installer, 'REINSTALLMODE=amus', $msiUiFlag, '/norestart') -Wait -PassThru -WindowStyle Hidden",
     "    $msiCode = if ($msiProc) { [int]$msiProc.ExitCode } else { -1 }",
-    "    Write-UpdLog \"[msiexec] finished exitCode=$msiCode\"",
+    "    Write-UpdLog \"[msiexec] finished ui=$msiUiFlag exitCode=$msiCode\"",
     "    $canonExe = Join-Path $canonicalDir 'LocalMCP.exe'",
     "    $lowerExe = Join-Path $legacyLowerDir 'LocalMCP.exe'",
     "    $canonVer = Get-AppPkgVer $canonicalDir",
@@ -1134,60 +1544,8 @@ function buildWindowsSilentUpdateScript() {
     "    }",
     "    if ($hasLkg) { Remove-SafeReparseOrTree $lkgDir }",
     "    if ($installOk) {",
-    "      foreach ($candDir in @($canonicalDir, $legacyLowerDir)) {",
-    "        if ($candDir -and (Test-Path -LiteralPath $candDir)) {",
-    "          Get-ChildItem -LiteralPath $candDir -Filter 'Uninstall *.exe' -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue",
-    "          $normDir = $candDir.TrimEnd('\\').ToLowerInvariant()",
-    "          Get-ChildItem -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall' -ErrorAction SilentlyContinue | ForEach-Object {",
-    "            $props = Get-ItemProperty -LiteralPath $_.PSPath -ErrorAction SilentlyContinue",
-    "            if ($props -and $props.WindowsInstaller -ne 1) {",
-    "              $loc = ([string]$props.InstallLocation).Trim().Trim('\"').TrimEnd('\\').ToLowerInvariant()",
-    "              $uninst = ([string]$props.UninstallString).Trim()",
-    "              $isMsi = $uninst -match '(?i)msiexec'",
-    "              if (-not $isMsi -and ($loc -eq $normDir -or ($uninst -and $uninst.ToLowerInvariant().Contains($normDir)))) {",
-    "                Remove-Item -LiteralPath $_.PSPath -Recurse -Force -ErrorAction SilentlyContinue",
-    "              }",
-    "            }",
-    "          }",
-    "        }",
-    "      }",
-    "      if ($targetExe -and (Test-Path -LiteralPath $targetExe)) {",
-    "        try {",
-    "          $wsh = New-Object -ComObject WScript.Shell",
-    "          $hadDeadPubDesk = $false",
-    "          foreach ($pubLnk in @('C:\\Users\\Public\\Desktop\\本地智控.lnk', 'C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\本地智控.lnk')) {",
-    "            if (Test-Path -LiteralPath $pubLnk) {",
-    "              $psc = $wsh.CreateShortcut($pubLnk)",
-    "              $ptp = [string]$psc.TargetPath",
-    "              if (-not $ptp -or -not (Test-Path -LiteralPath $ptp) -or ($ptp -ne $targetExe)) {",
-    "                if ($pubLnk -like '*Desktop*') { $hadDeadPubDesk = $true }",
-    "                Remove-Item -LiteralPath $pubLnk -Force -ErrorAction SilentlyContinue",
-    "              }",
-    "            }",
-    "          }",
-    "          $smLnk = Join-Path ([Environment]::GetFolderPath('Programs')) '本地智控.lnk'",
-    "          $smSc = if (Test-Path -LiteralPath $smLnk) { $wsh.CreateShortcut($smLnk) } else { $null }",
-    "          if (-not $smSc -or -not $smSc.TargetPath -or -not (Test-Path -LiteralPath $smSc.TargetPath) -or ($smSc.TargetPath -ne $targetExe)) {",
-    "            if (Test-Path -LiteralPath $smLnk) { Remove-Item -LiteralPath $smLnk -Force -ErrorAction SilentlyContinue }",
-    "            $nsc = $wsh.CreateShortcut($smLnk)",
-    "            $nsc.TargetPath = $targetExe",
-    "            $nsc.WorkingDirectory = $installDir",
-    "            $nsc.IconLocation = \"$targetExe,0\"",
-    "            $nsc.Save()",
-    "          }",
-    "          $dkLnk = Join-Path ([Environment]::GetFolderPath('Desktop')) '本地智控.lnk'",
-    "          $dkExists = Test-Path -LiteralPath $dkLnk",
-    "          $dkTp = if ($dkExists) { [string]($wsh.CreateShortcut($dkLnk).TargetPath) } else { '' }",
-    "          if (($dkExists -and (-not $dkTp -or -not (Test-Path -LiteralPath $dkTp) -or ($dkTp -ne $targetExe))) -or (-not $dkExists -and $hadDeadPubDesk)) {",
-    "            if ($dkExists) { Remove-Item -LiteralPath $dkLnk -Force -ErrorAction SilentlyContinue }",
-    "            $dsc = $wsh.CreateShortcut($dkLnk)",
-    "            $dsc.TargetPath = $targetExe",
-    "            $dsc.WorkingDirectory = $installDir",
-    "            $dsc.IconLocation = \"$targetExe,0\"",
-    "            $dsc.Save()",
-    "          }",
-    "        } catch {}",
-    "      }",
+    "      Clear-StaleNsisArtifacts $canonicalDir $legacyLowerDir",
+    "      Heal-WindowsShortcuts $targetExe $installDir",
     "      if (($installDir -eq $canonicalDir) -and (Test-Path -LiteralPath $legacyLowerDir) -and (Test-Path -LiteralPath $lowerExe) -and ($canonVer -ge $lowerVer) -and -not (Test-UnsafeRootPath $legacyLowerDir)) {",
     "        try {",
     "          Add-Type -AssemblyName Microsoft.VisualBasic -ErrorAction Stop",
@@ -1230,6 +1588,228 @@ function buildWindowsSilentUpdateScript() {
   ].join("\r\n");
 }
 
+function buildWindowsFastSwapScript() {
+  return [
+    "$ErrorActionPreference = 'SilentlyContinue'",
+    "$targetPid = [int]$env:__MCP_UPD_PID",
+    "$mode = ([string]$env:__MCP_UPD_SWAP_MODE).Trim()",
+    "$zipPath = ([string]$env:__MCP_UPD_ZIP).Trim()",
+    "$stagedRoot = ([string]$env:__MCP_UPD_STAGED_DIR).Trim().TrimEnd('\\')",
+    "$installDir = ([string]$env:__MCP_UPD_INSTALL_DIR).Trim().TrimEnd('\\')",
+    "$dataDir = ([string]$env:__MCP_UPD_DATA_DIR).Trim()",
+    "$targetVer = ([string]$env:__MCP_UPD_VERSION).Trim()",
+    "$argsJson = $env:__MCP_UPD_ARGS_JSON",
+    "$overlayScript = ([string]$env:__MCP_UPD_OVERLAY_SCRIPT).Trim()",
+    "$overlayLock = ([string]$env:__MCP_UPD_OVERLAY_LOCK).Trim()",
+    ...buildPsUpdaterSafetyHelpers(),
+    ...buildPsInstalledPostHelpers(),
+    "$appData = Get-SafeEnvOrFolder $env:APPDATA 'ApplicationData'",
+    "$localAppData = Get-SafeEnvOrFolder $env:LOCALAPPDATA 'LocalApplicationData'",
+    "$tempRoot = if ($env:TEMP -and $env:TEMP.Trim()) { $env:TEMP.Trim() } else { [System.IO.Path]::GetTempPath() }",
+    "if (-not $dataDir) {",
+    "  if ($mode -eq 'portable_zip' -and $installDir) { $dataDir = Join-Path $installDir 'data' }",
+    "  elseif ($appData) { $dataDir = Join-Path $appData 'local-mcp' }",
+    "}",
+    "$logDir = if ($dataDir) { Join-Path $dataDir '.mcp-logs' } else { $tempRoot }",
+    "New-Item -ItemType Directory -Force -Path $logDir | Out-Null",
+    "$logFile = Join-Path $logDir 'win-updater.log'",
+    "function Write-UpdLog([string]$msg) {",
+    "  Add-Content -LiteralPath $logFile -Value (\"$([DateTime]::UtcNow.ToString('o')) $msg\") -Encoding UTF8 -ErrorAction SilentlyContinue",
+    "}",
+    "$overlayProc = $null",
+    "function Stop-CutoverOverlay {",
+    "  if ($overlayLock) { Remove-Item -LiteralPath $overlayLock -Force -ErrorAction SilentlyContinue }",
+    "  if ($overlayScript) { Remove-Item -LiteralPath $overlayScript -Force -ErrorAction SilentlyContinue }",
+    "}",
+    "if (($env:__MCP_UPD_SILENT -ne '1') -and ($env:__MCP_UPD_SKIP_RELAUNCH -ne '1') -and $overlayScript -and (Test-Path -LiteralPath $overlayScript)) {",
+    "  if ($overlayLock) { Set-Content -LiteralPath $overlayLock -Value '1' -Encoding ASCII -ErrorAction SilentlyContinue }",
+    "  $overlayProc = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoLogo','-NoProfile','-NonInteractive','-WindowStyle','Hidden','-STA','-File',$overlayScript) -PassThru -WindowStyle Hidden",
+    "}",
+    "Write-UpdLog \"[fast-swap] start mode=$mode pid=$targetPid ver=$targetVer staged=$stagedRoot installDir=$installDir\"",
+    "for ($i = 0; $i -lt 120; $i++) {",
+    "  if ($targetPid -le 0 -or -not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }",
+    "  Start-Sleep -Milliseconds 250",
+    "}",
+    "Stop-LocalMcpProcessesInPrefix $installDir",
+    "$guardOk = $installDir -and -not (Test-UnsafeRootPath $installDir)",
+    "if ($guardOk) {",
+    "  $instItem = Get-Item -LiteralPath $installDir -Force -ErrorAction SilentlyContinue",
+    "  if (-not $instItem -or -not $instItem.PSIsContainer -or ($instItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $guardOk = $false }",
+    "}",
+    "$targetExe = Join-Path $installDir 'LocalMCP.exe'",
+    "$swapSucceeded = $false",
+    "$stageWrapToRemove = ''",
+    "if (-not $guardOk) {",
+    "  Write-UpdLog \"[fast-swap][error] unsafe installDir: $installDir\"",
+    "  Write-CircuitFailure $dataDir $targetVer 'win_install_dir_unsafe'",
+    "} else {",
+    "  try {",
+    "    if ($mode -eq 'app_delta') {",
+    "      $resDir = Join-Path $installDir 'resources'",
+    "      $appDir = Join-Path $resDir 'app'",
+    "      $lkgAppDir = Join-Path $resDir 'app.lkg'",
+    "      if (-not $stagedRoot -or -not (Test-Path -LiteralPath (Join-Path $stagedRoot 'desktop\\main.cjs'))) {",
+    "        if (-not $zipPath -or -not (Test-Path -LiteralPath $zipPath)) { throw 'Missing staged app delta dir and archive' }",
+    "        $stageWrapToRemove = Join-Path $resDir ('.app-stage-' + [DateTime]::UtcNow.Ticks)",
+    "        Expand-ZipSafeFast $zipPath $stageWrapToRemove",
+    "        if (Test-Path -LiteralPath (Join-Path $stageWrapToRemove 'desktop\\main.cjs')) { $stagedRoot = $stageWrapToRemove }",
+    "        else {",
+    "          $candMain = Get-ChildItem -LiteralPath $stageWrapToRemove -Filter 'main.cjs' -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -like '*\\desktop\\main.cjs' } | Select-Object -First 1",
+    "          if ($candMain) { $stagedRoot = Split-Path -Parent $candMain.DirectoryName }",
+    "        }",
+    "      }",
+    "      if (-not $stagedRoot -or -not (Test-Path -LiteralPath (Join-Path $stagedRoot 'desktop\\main.cjs'))) { throw 'Invalid staged app delta payload' }",
+    "      Remove-SafeReparseOrTree $lkgAppDir",
+    "      $hasAppLkg = $false",
+    "      if (Test-Path -LiteralPath $appDir) {",
+    "        $hasAppLkg = Move-DirectoryAtomicWithRetry $appDir $lkgAppDir",
+    "        if (-not $hasAppLkg) { throw \"Failed to move current app to LKG: $lkgAppDir\" }",
+    "      }",
+    "      if (-not (Move-DirectoryAtomicWithRetry $stagedRoot $appDir)) {",
+    "        if ($hasAppLkg) { [void](Move-DirectoryAtomicWithRetry $lkgAppDir $appDir) }",
+    "        throw 'Failed to flip staged app directory into place'",
+    "      }",
+    "      if ($stageWrapToRemove -and ($stageWrapToRemove -ne $stagedRoot)) { Remove-SafeReparseOrTree $stageWrapToRemove }",
+    "      if (-not (Invoke-SmokeTestExe $targetExe $tempRoot)) {",
+    "        Remove-SafeReparseOrTree $appDir",
+    "        if ($hasAppLkg) { [void](Move-DirectoryAtomicWithRetry $lkgAppDir $appDir) }",
+    "        throw 'Post-swap app-delta smoke test failed; rolled back'",
+    "      }",
+    "      Update-HkcuDisplayVersion $installDir $targetVer",
+    "      $swapSucceeded = $true",
+    "      Write-UpdLog \"[fast-swap][app_delta] swapped app directory cleanly to v$targetVer\"",
+    "    } elseif ($mode -eq 'installed_zip') {",
+    "      $parentDir = Split-Path -Parent $installDir",
+    "      $lkgDir = Join-Path $parentDir 'LocalMCP.lkg'",
+    "      if (-not $stagedRoot -or -not (Test-Path -LiteralPath (Join-Path $stagedRoot 'LocalMCP.exe'))) {",
+    "        if (-not $zipPath -or -not (Test-Path -LiteralPath $zipPath)) { throw 'Missing staged install dir and archive' }",
+    "        $stageWrapToRemove = Join-Path $parentDir ('.LocalMCP-stage-' + [DateTime]::UtcNow.Ticks)",
+    "        Expand-ZipSafeFast $zipPath $stageWrapToRemove",
+    "        if (Test-Path -LiteralPath (Join-Path $stageWrapToRemove 'LocalMCP.exe')) { $stagedRoot = $stageWrapToRemove }",
+    "        else {",
+    "          $subExe = Get-ChildItem -LiteralPath $stageWrapToRemove -Filter 'LocalMCP.exe' -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1",
+    "          if ($subExe) { $stagedRoot = $subExe.DirectoryName }",
+    "        }",
+    "        $stagedExe = Join-Path $stagedRoot 'LocalMCP.exe'",
+    "        if (-not (Invoke-SmokeTestExe $stagedExe $tempRoot)) { throw 'Pre-swap smoke test failed on staged executable' }",
+    "      }",
+    "      if (-not $stagedRoot -or -not (Test-Path -LiteralPath (Join-Path $stagedRoot 'LocalMCP.exe')) -or -not (Test-Path -LiteralPath (Join-Path $stagedRoot 'resources\\app\\desktop\\main.cjs'))) {",
+    "        throw 'Incomplete staged Windows executable directory'",
+    "      }",
+    "      Remove-SafeReparseOrTree (Join-Path $stagedRoot 'portable.flag')",
+    "      Remove-SafeReparseOrTree (Join-Path $stagedRoot 'data')",
+    "      Remove-SafeReparseOrTree $lkgDir",
+    "      $hasLkg = Move-DirectoryAtomicWithRetry $installDir $lkgDir",
+    "      if (-not $hasLkg) { throw \"Failed to move $installDir to $lkgDir\" }",
+    "      if (-not (Move-DirectoryAtomicWithRetry $stagedRoot $installDir)) {",
+    "        [void](Move-DirectoryAtomicWithRetry $lkgDir $installDir)",
+    "        throw \"Failed to rename $stagedRoot to $installDir\"",
+    "      }",
+    "      if ($stageWrapToRemove -and ($stageWrapToRemove -ne $stagedRoot)) { Remove-SafeReparseOrTree $stageWrapToRemove }",
+    "      $stagedParentWrap = Split-Path -Parent $stagedRoot",
+    "      if ($stagedParentWrap -and ($stagedParentWrap.TrimEnd('\\').ToLowerInvariant() -ne $parentDir.TrimEnd('\\').ToLowerInvariant()) -and ((Split-Path -Leaf $stagedParentWrap) -like '.LocalMCP-stage-*')) {",
+    "        Remove-SafeReparseOrTree $stagedParentWrap",
+    "      }",
+    "      Clear-StaleNsisArtifacts $installDir (Join-Path $localAppData 'Programs\\local-mcp')",
+    "      Update-HkcuDisplayVersion $installDir $targetVer",
+    "      Heal-WindowsShortcuts $targetExe $installDir",
+    "      $swapSucceeded = $true",
+    "      Write-UpdLog \"[fast-swap][installed_zip] O(1) directory flip succeeded to v$targetVer\"",
+    "    } elseif ($mode -eq 'portable_zip') {",
+    "      $lkgDir = Join-Path $installDir '.LocalMCP-lkg'",
+    "      if (-not (Test-Path -LiteralPath (Join-Path $installDir 'portable.flag'))) { throw 'Missing portable.flag marker' }",
+    "      if (-not $stagedRoot -or -not (Test-Path -LiteralPath (Join-Path $stagedRoot 'LocalMCP.exe'))) {",
+    "        if (-not $zipPath -or -not (Test-Path -LiteralPath $zipPath)) { throw 'Missing staged portable dir and archive' }",
+    "        $stageWrapToRemove = Join-Path $installDir ('.LocalMCP-stage-' + [DateTime]::UtcNow.Ticks)",
+    "        Expand-ZipSafeFast $zipPath $stageWrapToRemove",
+    "        if (Test-Path -LiteralPath (Join-Path $stageWrapToRemove 'LocalMCP.exe')) { $stagedRoot = $stageWrapToRemove }",
+    "        else {",
+    "          $subExe = Get-ChildItem -LiteralPath $stageWrapToRemove -Filter 'LocalMCP.exe' -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1",
+    "          if ($subExe) { $stagedRoot = $subExe.DirectoryName }",
+    "        }",
+    "        $stagedExe = Join-Path $stagedRoot 'LocalMCP.exe'",
+    "        if (-not (Invoke-SmokeTestExe $stagedExe $tempRoot)) { throw 'Pre-swap smoke test failed on staged portable executable' }",
+    "      }",
+    "      if (-not $stagedRoot -or -not (Test-Path -LiteralPath (Join-Path $stagedRoot 'LocalMCP.exe')) -or -not (Test-Path -LiteralPath (Join-Path $stagedRoot 'resources\\app\\desktop\\main.cjs'))) {",
+    "        throw 'Incomplete staged portable directory'",
+    "      }",
+    "      Remove-SafeReparseOrTree $lkgDir",
+    "      New-Item -ItemType Directory -Force -Path $lkgDir | Out-Null",
+    "      $movedOld = $false",
+    "      Get-ChildItem -LiteralPath $installDir -Force -ErrorAction Stop | ForEach-Object {",
+    "        $n = $_.Name",
+    "        if ($n -ne 'data' -and $n -ne 'portable.flag' -and $n -ne '.LocalMCP-lkg' -and ($n -notlike '.LocalMCP-stage-*')) {",
+    "          if ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) { Remove-SafeReparseOrTree $_.FullName }",
+    "          else {",
+    "            [System.IO.Directory]::Move($_.FullName, (Join-Path $lkgDir $n))",
+    "            $movedOld = $true",
+    "          }",
+    "        }",
+    "      }",
+    "      try {",
+    "        Get-ChildItem -LiteralPath $stagedRoot -Force -ErrorAction Stop | ForEach-Object {",
+    "          $n = $_.Name",
+    "          if ($n -ne 'data' -and $n -ne 'portable.flag') {",
+    "            $dstEntry = Join-Path $installDir $n",
+    "            if (Test-Path -LiteralPath $dstEntry) { Remove-SafeReparseOrTree $dstEntry }",
+    "            [System.IO.Directory]::Move($_.FullName, $dstEntry)",
+    "          }",
+    "        }",
+    "      } catch {",
+    "        if ($movedOld) {",
+    "          Get-ChildItem -LiteralPath $installDir -Force -ErrorAction SilentlyContinue | ForEach-Object {",
+    "            $n = $_.Name",
+    "            if ($n -ne 'data' -and $n -ne 'portable.flag' -and $n -ne '.LocalMCP-lkg' -and ($n -notlike '.LocalMCP-stage-*')) { Remove-SafeReparseOrTree $_.FullName }",
+    "          }",
+    "          Get-ChildItem -LiteralPath $lkgDir -Force -ErrorAction SilentlyContinue | ForEach-Object {",
+    "            try { [System.IO.Directory]::Move($_.FullName, (Join-Path $installDir $_.Name)) } catch {}",
+    "          }",
+    "        }",
+    "        throw",
+    "      }",
+    "      $flagPath = Join-Path $installDir 'portable.flag'",
+    "      if (-not (Test-Path -LiteralPath $flagPath)) { Set-Content -LiteralPath $flagPath -Value \"portable=1`n\" -Encoding UTF8 }",
+    "      if ($stageWrapToRemove) { Remove-SafeReparseOrTree $stageWrapToRemove }",
+    "      Get-ChildItem -LiteralPath $installDir -Filter '.LocalMCP-stage-*' -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object { Remove-SafeReparseOrTree $_.FullName }",
+    "      $swapSucceeded = $true",
+    "      Write-UpdLog \"[fast-swap][portable_zip] O(1) swap succeeded preserving data/ to v$targetVer\"",
+    "    } else {",
+    "      throw \"Unknown fast-swap mode: $mode\"",
+    "    }",
+    "  } catch {",
+    "    Write-UpdLog \"[fast-swap][error] $($_.Exception.Message)\"",
+    "    if ($stageWrapToRemove) { Remove-SafeReparseOrTree $stageWrapToRemove }",
+    "    Write-CircuitFailure $dataDir $targetVer $_.Exception.Message",
+    "  }",
+    "}",
+    "if ($zipPath -and (Test-Path -LiteralPath $zipPath)) { Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue }",
+    "if ($swapSucceeded -and $zipPath) { Remove-Item -LiteralPath \"$zipPath.verified.json\" -Force -ErrorAction SilentlyContinue }",
+    "$launchedProc = $null",
+    "if ((Test-Path -LiteralPath $targetExe) -and ($env:__MCP_UPD_SKIP_RELAUNCH -ne '1')) {",
+    "  $relaunchArgs = @()",
+    "  if ($argsJson) { $relaunchArgs = @($argsJson | ConvertFrom-Json) }",
+    "  if ($relaunchArgs.Count -gt 0) {",
+    "    $launchedProc = Start-Process -FilePath $targetExe -ArgumentList $relaunchArgs -PassThru -WindowStyle Normal",
+    "  } else {",
+    "    $launchedProc = Start-Process -FilePath $targetExe -PassThru -WindowStyle Normal",
+    "  }",
+    "  Write-UpdLog \"[fast-swap] relaunched $targetExe args=$($relaunchArgs -join ' ')\"",
+    "  if ($overlayLock -and $launchedProc) {",
+    "    for ($w = 0; $w -lt 25; $w++) {",
+    "      try {",
+    "        $launchedProc.Refresh()",
+    "        if ($launchedProc.MainWindowHandle -ne [IntPtr]::Zero) { break }",
+    "      } catch {}",
+    "      Start-Sleep -Milliseconds 150",
+    "    }",
+    "  }",
+    "}",
+    "Stop-CutoverOverlay",
+    "if ($env:__MCP_UPD_VBS) { Remove-Item -LiteralPath $env:__MCP_UPD_VBS -Force -ErrorAction SilentlyContinue }",
+    "Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue",
+  ].join("\r\n");
+}
+
 function spawnDetachedWindowsPsScript({ scriptPath, env = process.env, spawnFn = spawn }) {
   const vbsPath = `${scriptPath}.vbs`;
   const vbsBody = [
@@ -1256,6 +1836,7 @@ function launchWindowsSilentInstaller({
   relaunchArgs = [],
   targetVersion = "",
   dataDir = "",
+  forceSilent = true,
   env = process.env,
   spawnFn = spawn,
   tmpDir = os.tmpdir(),
@@ -1264,6 +1845,8 @@ function launchWindowsSilentInstaller({
   const targetExe = path.join(localAppData, "Programs", "LocalMCP", "LocalMCP.exe");
   const scriptPath = path.join(tmpDir, `localmcp-win-update-${Date.now()}.ps1`);
   fs.writeFileSync(scriptPath, "\uFEFF" + buildWindowsSilentUpdateScript() + "\r\n", "utf8");
+  const args = Array.isArray(relaunchArgs) ? relaunchArgs : [];
+  const isSilent = Boolean(forceSilent) || args.includes("--silent");
   const { vbsPath } = spawnDetachedWindowsPsScript({
     scriptPath,
     spawnFn,
@@ -1274,10 +1857,86 @@ function launchWindowsSilentInstaller({
       __MCP_UPD_TARGET_EXE: targetExe,
       __MCP_UPD_VERSION: String(targetVersion || ""),
       __MCP_UPD_DATA_DIR: String(dataDir || ""),
-      __MCP_UPD_ARGS_JSON: JSON.stringify(Array.isArray(relaunchArgs) ? relaunchArgs : []),
+      __MCP_UPD_SILENT: isSilent ? "1" : "0",
+      __MCP_UPD_ARGS_JSON: JSON.stringify(args),
     },
   });
   return { scriptPath, vbsPath, targetExe };
+}
+
+function launchWindowsFastUpdater({
+  swapMode = "installed_zip",
+  zipPath = "",
+  stagedRoot = "",
+  installDir = "",
+  currentPid = process.pid,
+  relaunchArgs = [],
+  targetVersion = "",
+  dataDir = "",
+  forceSilent = false,
+  overlayText = "",
+  theme = "dark",
+  env = process.env,
+  spawnFn = spawn,
+  tmpDir = os.tmpdir(),
+}) {
+  const modeClean = String(swapMode || "installed_zip").trim();
+  const resolvedInstall = installDir || (env.LOCALAPPDATA ? path.join(env.LOCALAPPDATA, "Programs", "LocalMCP") : "");
+  if (!resolvedInstall) {
+    throw new Error("Missing installDir for Windows fast swap updater.");
+  }
+  const expectedDirMode = modeClean === "portable_zip" ? "portable" : "installed";
+  if (modeClean === "portable_zip") {
+    const safeCheck = validateSafeInstallDir(resolvedInstall, { expectedMode: "portable", env });
+    if (!safeCheck.ok) {
+      throw new Error(`Refusing unsafe portable installDir (${safeCheck.reason}): ${resolvedInstall}`);
+    }
+  } else {
+    const safeCheck = validateSafeInstallDir(resolvedInstall, { expectedMode: expectedDirMode, env });
+    if (!safeCheck.ok) {
+      throw new Error(`Refusing unsafe Windows installDir (${safeCheck.reason}): ${resolvedInstall}`);
+    }
+  }
+  const stamp = Date.now();
+  const scriptPath = path.join(tmpDir, `localmcp-win-fast-update-${stamp}.ps1`);
+  fs.writeFileSync(scriptPath, "\uFEFF" + buildWindowsFastSwapScript() + "\r\n", "utf8");
+  const args = Array.isArray(relaunchArgs) ? relaunchArgs : [];
+  const isSilent = Boolean(forceSilent) || args.includes("--silent");
+  let overlayScriptPath = "";
+  let overlayLockPath = "";
+  if (!isSilent) {
+    overlayScriptPath = path.join(tmpDir, `localmcp-win-overlay-${stamp}.ps1`);
+    overlayLockPath = path.join(tmpDir, `localmcp-win-overlay-${stamp}.lock`);
+    fs.writeFileSync(overlayScriptPath, "\uFEFF" + buildWinCutoverOverlayPs() + "\r\n", "utf8");
+  }
+  const { vbsPath } = spawnDetachedWindowsPsScript({
+    scriptPath,
+    spawnFn,
+    env: {
+      ...env,
+      __MCP_UPD_PID: String(currentPid),
+      __MCP_UPD_SWAP_MODE: modeClean,
+      __MCP_UPD_ZIP: String(zipPath || ""),
+      __MCP_UPD_STAGED_DIR: String(stagedRoot || ""),
+      __MCP_UPD_INSTALL_DIR: path.resolve(resolvedInstall),
+      __MCP_UPD_DATA_DIR: String(dataDir || ""),
+      __MCP_UPD_VERSION: String(targetVersion || ""),
+      __MCP_UPD_SILENT: isSilent ? "1" : "0",
+      __MCP_UPD_OVERLAY_SCRIPT: overlayScriptPath,
+      __MCP_UPD_OVERLAY_LOCK: overlayLockPath,
+      __MCP_UPD_UI_TEXT: String(overlayText || `LocalMCP · Launching v${targetVersion}...`),
+      __MCP_UPD_THEME: theme === "light" ? "light" : "dark",
+      __MCP_UPD_ARGS_JSON: JSON.stringify(args),
+    },
+  });
+  return {
+    scriptPath,
+    vbsPath,
+    overlayScriptPath,
+    overlayLockPath,
+    installDir: path.resolve(resolvedInstall),
+    targetExe: path.join(path.resolve(resolvedInstall), "LocalMCP.exe"),
+  };
 }
 
 function buildWindowsPortableUpdateScript() {
@@ -1289,9 +1948,8 @@ function buildWindowsPortableUpdateScript() {
     "$argsJson = $env:__MCP_UPD_ARGS_JSON",
     "$targetVer = ([string]$env:__MCP_UPD_VERSION).Trim()",
     ...buildPsUpdaterSafetyHelpers(),
+    ...buildPsInstalledPostHelpers(),
     "$tempRoot = if ($env:TEMP -and $env:TEMP.Trim()) { $env:TEMP.Trim() } else { [System.IO.Path]::GetTempPath() }",
-    "$stageDir = Join-Path $tempRoot (\"localmcp-portable-stage-\" + [DateTime]::UtcNow.Ticks)",
-    "$backupDir = Join-Path $tempRoot (\"localmcp-portable-bak-\" + [DateTime]::UtcNow.Ticks)",
     "$dataDir = if ($installDir) { Join-Path $installDir 'data' } else { '' }",
     "$logDir = if ($dataDir) { Join-Path $dataDir '.mcp-logs' } else { $tempRoot }",
     "New-Item -ItemType Directory -Force -Path $logDir | Out-Null",
@@ -1313,44 +1971,15 @@ function buildWindowsPortableUpdateScript() {
     "    }",
     "  }",
     "}",
+    "$stageDir = if ($installDir) { Join-Path $installDir ('.LocalMCP-stage-' + [DateTime]::UtcNow.Ticks) } else { Join-Path $tempRoot ('localmcp-portable-stage-' + [DateTime]::UtcNow.Ticks) }",
+    "$lkgDir = if ($installDir) { Join-Path $installDir '.LocalMCP-lkg' } else { Join-Path $tempRoot ('localmcp-portable-bak-' + [DateTime]::UtcNow.Ticks) }",
     "if (-not $guardOk) {",
     "  Write-UpdLog \"[portable][error] installDir failed safety/marker validation: $installDir\"",
     "  Write-CircuitFailure $dataDir $targetVer 'portable_install_dir_unsafe'",
     "} elseif ($zipPath -and (Test-Path -LiteralPath $zipPath)) {",
     "  $hadBackup = $false",
     "  try {",
-    "    Add-Type -AssemblyName System.IO.Compression.FileSystem",
-    "    New-Item -ItemType Directory -Force -Path $stageDir | Out-Null",
-    "    $stagePrefix = [System.IO.Path]::GetFullPath($stageDir).TrimEnd('\\') + '\\'",
-    "    $zip = [System.IO.Compression.ZipFile]::OpenRead($zipPath)",
-    "    try {",
-    "      foreach ($entry in $zip.Entries) {",
-    "        $rawName = [string]$entry.FullName",
-    "        if (-not $rawName) { continue }",
-    "        if ($rawName.Contains('..') -or $rawName.StartsWith('/') -or $rawName.StartsWith('\\') -or ($rawName -match '^[A-Za-z]:')) {",
-    "          throw \"Zip Slip entry rejected: $rawName\"",
-    "        }",
-    "        $unixMode = ([int64]$entry.ExternalAttributes -shr 16) -band 0xF000",
-    "        if ($unixMode -eq 0xA000) {",
-    "          throw \"Symlink entry rejected in portable zip: $rawName\"",
-    "        }",
-    "        $rel = $rawName.Replace('/', '\\').TrimStart('\\')",
-    "        if (-not $rel) { continue }",
-    "        $destFile = [System.IO.Path]::GetFullPath((Join-Path $stageDir $rel))",
-    "        if (-not $destFile.StartsWith($stagePrefix, [StringComparison]::OrdinalIgnoreCase)) {",
-    "          throw \"Zip Slip resolved path escaped stageDir: $rawName\"",
-    "        }",
-    "        if ($rawName.EndsWith('/') -or $rawName.EndsWith('\\')) {",
-    "          New-Item -ItemType Directory -Force -Path $destFile | Out-Null",
-    "        } else {",
-    "          $parentDir = [System.IO.Path]::GetDirectoryName($destFile)",
-    "          if ($parentDir) { New-Item -ItemType Directory -Force -Path $parentDir | Out-Null }",
-    "          [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destFile, $true)",
-    "        }",
-    "      }",
-    "    } finally {",
-    "      $zip.Dispose()",
-    "    }",
+    "    Expand-ZipSafeFast $zipPath $stageDir",
     "    $srcRoot = $stageDir",
     "    if (-not (Test-Path -LiteralPath (Join-Path $srcRoot 'LocalMCP.exe'))) {",
     "      $subExe = Get-ChildItem -LiteralPath $stageDir -Filter 'LocalMCP.exe' -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1",
@@ -1365,47 +1994,51 @@ function buildWindowsPortableUpdateScript() {
     "      throw 'Pre-swap smoke test failed on staged portable executable'",
     "    }",
     "    Stop-LocalMcpProcessesInPrefix $installDir",
-    "    Start-Sleep -Milliseconds 300",
-    "    New-Item -ItemType Directory -Force -Path $backupDir | Out-Null",
+    "    Start-Sleep -Milliseconds 150",
+    "    Remove-SafeReparseOrTree $lkgDir",
+    "    New-Item -ItemType Directory -Force -Path $lkgDir | Out-Null",
     "    Get-ChildItem -LiteralPath $installDir -Force -ErrorAction Stop | ForEach-Object {",
-    "      if ($_.Name -ne 'data' -and $_.Name -ne 'portable.flag') {",
+    "      $n = $_.Name",
+    "      if ($n -ne 'data' -and $n -ne 'portable.flag' -and $n -ne '.LocalMCP-lkg' -and ($n -notlike '.LocalMCP-stage-*')) {",
     "        if ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) {",
     "          Remove-SafeReparseOrTree $_.FullName",
     "        } else {",
-    "          Move-Item -LiteralPath $_.FullName -Destination (Join-Path $backupDir $_.Name) -Force -ErrorAction Stop",
+    "          [System.IO.Directory]::Move($_.FullName, (Join-Path $lkgDir $n))",
+    "          $hadBackup = $true",
     "        }",
     "      }",
     "    }",
-    "    $hadBackup = $true",
     "    Get-ChildItem -LiteralPath $srcRoot -Force -ErrorAction Stop | ForEach-Object {",
-    "      if ($_.Name -ne 'data') {",
-    "        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $installDir $_.Name) -Recurse -Force -ErrorAction Stop",
+    "      $n = $_.Name",
+    "      if ($n -ne 'data' -and $n -ne 'portable.flag') {",
+    "        [System.IO.Directory]::Move($_.FullName, (Join-Path $installDir $n))",
     "      }",
     "    }",
     "    $flagPath = Join-Path $installDir 'portable.flag'",
     "    if (-not (Test-Path -LiteralPath $flagPath)) { Set-Content -LiteralPath $flagPath -Value \"portable=1`n\" -Encoding UTF8 }",
     "    $installedExe = Join-Path $installDir 'LocalMCP.exe'",
     "    if (-not (Invoke-SmokeTestExe $installedExe $tempRoot)) {",
-    "      throw 'Post-copy smoke test failed on portable executable'",
+    "      throw 'Post-swap smoke test failed on portable executable'",
     "    }",
-    "    Write-UpdLog \"[portable] replaced app files preserving data/ and verified smoke test in $installDir\"",
+    "    Write-UpdLog \"[portable] O(1) swap preserved data/ and verified smoke test in $installDir\"",
     "  } catch {",
     "    Write-UpdLog \"[portable] update failed: $($_.Exception.Message)\"",
-    "    if ($hadBackup -and (Test-Path -LiteralPath $backupDir)) {",
+    "    if ($hadBackup -and (Test-Path -LiteralPath $lkgDir)) {",
     "      Stop-LocalMcpProcessesInPrefix $installDir",
     "      Get-ChildItem -LiteralPath $installDir -Force -ErrorAction SilentlyContinue | ForEach-Object {",
-    "        if ($_.Name -ne 'data' -and $_.Name -ne 'portable.flag') {",
+    "        $n = $_.Name",
+    "        if ($n -ne 'data' -and $n -ne 'portable.flag' -and $n -ne '.LocalMCP-lkg' -and ($n -notlike '.LocalMCP-stage-*')) {",
     "          Remove-SafeReparseOrTree $_.FullName",
     "        }",
     "      }",
-    "      Get-ChildItem -LiteralPath $backupDir -Force -ErrorAction SilentlyContinue | ForEach-Object {",
-    "        Move-Item -LiteralPath $_.FullName -Destination (Join-Path $installDir $_.Name) -Force -ErrorAction SilentlyContinue",
+    "      Get-ChildItem -LiteralPath $lkgDir -Force -ErrorAction SilentlyContinue | ForEach-Object {",
+    "        try { [System.IO.Directory]::Move($_.FullName, (Join-Path $installDir $_.Name)) } catch {}",
     "      }",
     "      Write-UpdLog \"[portable][rollback] restored LKG backup into $installDir\"",
     "    }",
     "    Write-CircuitFailure $dataDir $targetVer $_.Exception.Message",
     "  }",
-    "  Remove-SafeReparseOrTree $backupDir",
+    "  Remove-SafeReparseOrTree $lkgDir",
     "  Remove-SafeReparseOrTree $stageDir",
     "  Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue",
     "}",
@@ -1854,26 +2487,75 @@ async function findStagedMacAppBundle(stageDir) {
   return "";
 }
 
-async function runMacStagedBundleSmokeTest(appBundlePath, { signal = null, spawnFn = spawn, timeoutMs = 25000 } = {}) {
-  const macOsDir = path.join(appBundlePath, "Contents", "MacOS");
-  if (!fs.existsSync(macOsDir) || !fs.existsSync(path.join(appBundlePath, "Contents", "Resources", "app", "desktop", "main.cjs"))) {
-    throw new Error("mac_invalid_bundle_or_symlink: missing Contents/MacOS or Contents/Resources/app/desktop/main.cjs");
-  }
-  const bins = (await fs.promises.readdir(macOsDir)).filter((name) => {
-    try {
-      const p = path.join(macOsDir, name);
-      const st = fs.lstatSync(p);
-      if (!st.isFile() || st.isSymbolicLink()) return false;
-      return process.platform === "win32" || Boolean(st.mode & 0o111);
-    } catch {
-      return false;
+/**
+ * Parse ZIP central directory records in pure Node to guard against Zip Slip and unix symlink entries before extract.
+ */
+async function inspectZipEntriesSafe(zipPath, stageDir) {
+  const fh = await fs.promises.open(zipPath, "r");
+  try {
+    const stat = await fh.stat();
+    const size = stat.size;
+    if (size < 22) throw new Error("zip_slip_or_extract_failed: archive too small");
+    const tailLen = Math.min(size, 65536 + 22);
+    const tail = Buffer.alloc(tailLen);
+    await fh.read(tail, 0, tailLen, size - tailLen);
+    let eocdOff = -1;
+    for (let i = tailLen - 22; i >= 0; i -= 1) {
+      if (tail.readUInt32LE(i) === 0x06054b50) {
+        const cmtLen = tail.readUInt16LE(i + 20);
+        if (i + 22 + cmtLen === tailLen) {
+          eocdOff = i;
+          break;
+        }
+      }
     }
-  });
-  if (bins.length === 0) {
-    throw new Error("mac_invalid_bundle_or_symlink: no executable binary inside Contents/MacOS");
+    if (eocdOff < 0) return { parsed: false };
+    const totalEntries = tail.readUInt16LE(eocdOff + 10);
+    const cdSize = tail.readUInt32LE(eocdOff + 12);
+    const cdOffset = tail.readUInt32LE(eocdOff + 16);
+    if (totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+      return { parsed: false };
+    }
+    if (cdOffset + cdSize > size) throw new Error("zip_slip_or_extract_failed: truncated central directory");
+    const cdBuf = Buffer.alloc(cdSize);
+    await fh.read(cdBuf, 0, cdSize, cdOffset);
+    let pos = 0;
+    const entries = [];
+    while (pos + 46 <= cdBuf.length) {
+      if (cdBuf.readUInt32LE(pos) !== 0x02014b50) break;
+      const flags = cdBuf.readUInt16LE(pos + 8);
+      const nameLen = cdBuf.readUInt16LE(pos + 28);
+      const extraLen = cdBuf.readUInt16LE(pos + 30);
+      const commentLen = cdBuf.readUInt16LE(pos + 32);
+      const extAttrs = cdBuf.readUInt32LE(pos + 38);
+      const nameEnd = pos + 46 + nameLen;
+      if (nameEnd > cdBuf.length) break;
+      const rawName = cdBuf.subarray(pos + 46, nameEnd).toString(flags & 0x800 ? "utf8" : "latin1");
+      const check = validateArchiveEntryPath(rawName, stageDir);
+      if (!check.ok) {
+        throw new Error(`zip_slip_or_extract_failed: unsafe archive entry (${rawName}: ${check.reason})`);
+      }
+      const unixMode = (extAttrs >>> 16) & 0xf000;
+      if (unixMode === 0xa000) {
+        throw new Error(`invalid_bundle_or_symlink: symlink entry rejected in archive (${rawName})`);
+      }
+      entries.push(rawName);
+      pos += 46 + nameLen + extraLen + commentLen;
+    }
+    return { parsed: true, entries };
+  } finally {
+    await fh.close();
   }
-  const smokeExe = path.join(macOsDir, bins[0]);
-  const smokeTmp = await fs.promises.mkdtemp(path.join(os.tmpdir(), "localmcp-mac-smoke-"));
+}
+
+/**
+ * Shared staged executable --smoke-test runner used across macOS and Windows pre-staging (also warms Defender cache).
+ */
+async function runStagedExecutableSmokeTest(
+  smokeExe,
+  { cwd = path.dirname(smokeExe), smokeFailedPrefix = "pre_swap_smoke_failed", signal = null, spawnFn = spawn, timeoutMs = 25000 } = {}
+) {
+  const smokeTmp = await fs.promises.mkdtemp(path.join(os.tmpdir(), "localmcp-staged-smoke-"));
   const smokeDataDir = path.join(smokeTmp, "data");
   const smokeHomeDir = path.join(smokeTmp, "home");
   await fs.promises.mkdir(smokeDataDir, { recursive: true });
@@ -1883,6 +2565,7 @@ async function runMacStagedBundleSmokeTest(appBundlePath, { signal = null, spawn
     ...process.env,
     LOCAL_MCP_SMOKE_DATA_DIR: smokeDataDir,
     HOME: smokeHomeDir,
+    USERPROFILE: smokeHomeDir,
   };
   delete childEnv.ELECTRON_RUN_AS_NODE;
   delete childEnv.LOCAL_MCP_HOT_OVERRIDE_ACTIVE;
@@ -1897,9 +2580,10 @@ async function runMacStagedBundleSmokeTest(appBundlePath, { signal = null, spawn
         return;
       }
       const child = spawnFn(smokeExe, ["--smoke-test"], {
-        cwd: macOsDir,
+        cwd,
         env: childEnv,
         stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
       });
       let timer = null;
       const onAbort = () => {
@@ -1915,7 +2599,7 @@ async function runMacStagedBundleSmokeTest(appBundlePath, { signal = null, spawn
         try {
           child.kill("SIGKILL");
         } catch {}
-        reject(new Error("mac_pre_swap_smoke_failed: staged --smoke-test timed out"));
+        reject(new Error(`${smokeFailedPrefix}: staged --smoke-test timed out`));
       }, timeoutMs);
       timer.unref?.();
       child.stdout?.on("data", (c) => {
@@ -1937,10 +2621,234 @@ async function runMacStagedBundleSmokeTest(appBundlePath, { signal = null, spawn
     });
     if (exitCode !== 0 || !stdoutBuf.includes("MCP_DESKTOP_SMOKE_OK:")) {
       const detail = (stderrBuf || stdoutBuf || "").trim().split(/\r?\n/).pop() || `exit=${exitCode}`;
-      throw new Error(`mac_pre_swap_smoke_failed: ${detail}`);
+      throw new Error(`${smokeFailedPrefix}: ${detail}`);
     }
   } finally {
     safeRemoveDirSync(smokeTmp);
+  }
+}
+
+async function runMacStagedBundleSmokeTest(appBundlePath, { signal = null, spawnFn = spawn, timeoutMs = 25000 } = {}) {
+  const macOsDir = path.join(appBundlePath, "Contents", "MacOS");
+  if (!fs.existsSync(macOsDir) || !fs.existsSync(path.join(appBundlePath, "Contents", "Resources", "app", "desktop", "main.cjs"))) {
+    throw new Error("mac_invalid_bundle_or_symlink: missing Contents/MacOS or Contents/Resources/app/desktop/main.cjs");
+  }
+  const bins = (await fs.promises.readdir(macOsDir)).filter((name) => {
+    try {
+      const p = path.join(macOsDir, name);
+      const st = fs.lstatSync(p);
+      if (!st.isFile() || st.isSymbolicLink()) return false;
+      return process.platform === "win32" || Boolean(st.mode & 0o111);
+    } catch {
+      return false;
+    }
+  });
+  if (bins.length === 0) {
+    throw new Error("mac_invalid_bundle_or_symlink: no executable binary inside Contents/MacOS");
+  }
+  return await runStagedExecutableSmokeTest(path.join(macOsDir, bins[0]), {
+    cwd: macOsDir,
+    smokeFailedPrefix: "mac_pre_swap_smoke_failed",
+    signal,
+    spawnFn,
+    timeoutMs,
+  });
+}
+
+async function findFileUnderStage(stageDir, targetRelSegments, maxDepth = 3) {
+  const queue = [{ dir: stageDir, depth: 0 }];
+  while (queue.length > 0) {
+    const { dir, depth } = queue.shift();
+    const candidate = path.join(dir, ...targetRelSegments);
+    if (fs.existsSync(candidate)) {
+      return { root: dir, target: candidate };
+    }
+    if (depth >= maxDepth) continue;
+    let entries = [];
+    try {
+      entries = await fs.promises.readdir(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const e of entries) {
+      if (e.isDirectory() && !e.isSymbolicLink()) {
+        queue.push({ dir: path.join(dir, e.name), depth: depth + 1 });
+      }
+    }
+  }
+  return null;
+}
+
+async function extractWinZipWithTarOrPs(zipPath, stageDir, { signal = null, execFileFn = execFileAsync } = {}) {
+  await inspectZipEntriesSafe(zipPath, stageDir);
+  safeRemoveDirSync(stageDir);
+  await fs.promises.mkdir(stageDir, { recursive: true });
+  let tarOk = false;
+  try {
+    await execFileFn("tar.exe", ["-xf", zipPath, "-C", stageDir], {
+      signal,
+      windowsHide: true,
+      maxBuffer: 8 * 1024 * 1024,
+    });
+    tarOk = true;
+  } catch (err) {
+    if (signal?.aborted) throw err;
+  }
+  if (!tarOk) {
+    safeRemoveDirSync(stageDir);
+    await fs.promises.mkdir(stageDir, { recursive: true });
+    const psCmd =
+      "Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory($env:__MCP_ZIP, $env:__MCP_STAGE)";
+    await execFileFn(
+      "powershell.exe",
+      ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", psCmd],
+      {
+        signal,
+        windowsHide: true,
+        env: { ...process.env, __MCP_ZIP: zipPath, __MCP_STAGE: stageDir },
+        maxBuffer: 8 * 1024 * 1024,
+      }
+    );
+  }
+  await assertNoEscapingSymlinks(stageDir);
+}
+
+/**
+ * In-process Windows Stage-1 pre-staging: extract portable ZIP onto same-volume stage dir, validate symlinks,
+ * run --smoke-test to warm Defender AV cache and keep live app running cleanly if staging fails.
+ */
+async function prestageWinZipUpdate({
+  zipPath,
+  stageDir,
+  mode = "installed",
+  runSmokeCheck = true,
+  signal = null,
+  execFileFn = execFileAsync,
+  spawnFn = spawn,
+  smokeCheckFn = null,
+} = {}) {
+  if (!zipPath || !fs.existsSync(zipPath)) {
+    throw new Error("win_zip_missing: update archive not found for pre-staging");
+  }
+  if (!stageDir) {
+    throw new Error("win_stage_dir_missing: stageDir is required");
+  }
+  try {
+    await extractWinZipWithTarOrPs(zipPath, stageDir, { signal, execFileFn });
+    const found = await findFileUnderStage(stageDir, ["LocalMCP.exe"], 2);
+    const stagedRoot = found?.root || "";
+    const stagedExePath = found?.target || "";
+    if (!stagedRoot || !stagedExePath || !fs.existsSync(path.join(stagedRoot, "resources", "app", "desktop", "main.cjs"))) {
+      throw new Error("win_invalid_bundle_or_symlink: incomplete LocalMCP bundle in archive");
+    }
+    if (mode === "installed") {
+      safeRemoveDirSync(path.join(stagedRoot, "data"));
+      try { fs.rmSync(path.join(stagedRoot, "portable.flag"), { force: true }); } catch {}
+    }
+    if (runSmokeCheck) {
+      if (typeof smokeCheckFn === "function") {
+        await smokeCheckFn(stagedExePath, { signal, stagedRoot });
+      } else {
+        await runStagedExecutableSmokeTest(stagedExePath, {
+          cwd: stagedRoot,
+          smokeFailedPrefix: "win_pre_swap_smoke_failed",
+          signal,
+          spawnFn,
+        });
+      }
+    }
+    return { ok: true, stageDir, stagedRoot, stagedExePath };
+  } catch (err) {
+    safeRemoveDirSync(stageDir);
+    throw err;
+  }
+}
+
+/**
+ * Verify staged App-Layer delta directory syntax & core module loadability before swap cutover.
+ */
+async function verifyStagedAppDirSmoke(appDir, { nodeBinary = process.execPath, signal = null, execFileFn = execFileAsync } = {}) {
+  for (const rel of [
+    "package.json",
+    "desktop/main.cjs",
+    "desktop/hot-updater.cjs",
+    "desktop/runtime-manager.cjs",
+    "src/server.js",
+    "src/core/update-state.cjs",
+  ]) {
+    if (!fs.existsSync(path.join(appDir, rel))) {
+      throw new Error(`app_delta_invalid: missing required file ${rel}`);
+    }
+  }
+  const env = { ...process.env, ELECTRON_RUN_AS_NODE: "1" };
+  delete env.LOCAL_MCP_HOT_OVERRIDE_ACTIVE;
+  delete env.LOCAL_MCP_BUNDLED_APP_DIR;
+  await execFileFn(
+    nodeBinary || process.execPath,
+    [
+      "--check",
+      path.join(appDir, "desktop", "main.cjs"),
+    ],
+    { cwd: appDir, env, signal, windowsHide: true, maxBuffer: 4 * 1024 * 1024 }
+  );
+  await execFileFn(
+    nodeBinary || process.execPath,
+    [
+      "-e",
+      "require('./src/core/update-state.cjs');require('./desktop/hot-updater.cjs');import('./src/server.js').catch(()=>{});",
+    ],
+    { cwd: appDir, env, signal, windowsHide: true, maxBuffer: 4 * 1024 * 1024 }
+  );
+}
+
+/**
+ * In-process Stage-1 App-Layer delta pre-staging (macOS + Windows) before same-volume resources/app swap.
+ */
+async function prestageAppDeltaZip({
+  zipPath,
+  stageDir,
+  platform = process.platform,
+  nodeBinary = process.execPath,
+  runSmokeCheck = true,
+  signal = null,
+  execFileFn = execFileAsync,
+  smokeCheckFn = null,
+} = {}) {
+  if (!zipPath || !fs.existsSync(zipPath)) {
+    throw new Error("app_delta_zip_missing: delta archive not found");
+  }
+  if (!stageDir) {
+    throw new Error("app_delta_stage_dir_missing: stageDir is required");
+  }
+  try {
+    if (platform === "win32") {
+      await extractWinZipWithTarOrPs(zipPath, stageDir, { signal, execFileFn });
+    } else {
+      await inspectZipEntriesSafe(zipPath, stageDir);
+      safeRemoveDirSync(stageDir);
+      await fs.promises.mkdir(stageDir, { recursive: true });
+      await execFileFn("/usr/bin/ditto", ["-x", "-k", zipPath, stageDir], {
+        signal,
+        maxBuffer: 8 * 1024 * 1024,
+      });
+      await assertNoEscapingSymlinks(stageDir);
+    }
+    const found = await findFileUnderStage(stageDir, ["desktop", "main.cjs"], 2);
+    const stagedAppDir = found?.root || "";
+    if (!stagedAppDir) {
+      throw new Error("app_delta_invalid: missing desktop/main.cjs in staged delta archive");
+    }
+    if (runSmokeCheck) {
+      if (typeof smokeCheckFn === "function") {
+        await smokeCheckFn(stagedAppDir, { signal });
+      } else {
+        await verifyStagedAppDirSmoke(stagedAppDir, { nodeBinary, signal, execFileFn });
+      }
+    }
+    return { ok: true, stageDir, stagedAppDir };
+  } catch (err) {
+    safeRemoveDirSync(stageDir);
+    throw err;
   }
 }
 
@@ -2046,6 +2954,7 @@ async function applyPreparedFullUpdateLocked(lockTarget, runApply) {
 function buildMacSilentUpdateScript() {
   return [
     "#!/bin/sh",
+    ...buildMacRelaunchAndHudPosixHelpers(),
     "mac_log() {",
     "  if [ -n \"$__MCP_UPD_DATA_DIR\" ]; then",
     "    mkdir -p \"$__MCP_UPD_DATA_DIR/.mcp-logs\" 2>/dev/null || true",
@@ -2053,7 +2962,10 @@ function buildMacSilentUpdateScript() {
     "    printf '%s %s\\n' \"$TS\" \"$1\" >> \"$__MCP_UPD_DATA_DIR/.mcp-logs/mac-updater.log\" 2>/dev/null || true",
     "  fi",
     "}",
-    "mac_log \"updater_started pid=${__MCP_UPD_PID:-0} app=${__MCP_UPD_APP:-none} staged=${__MCP_UPD_STAGED_APP:-none} ver=${__MCP_UPD_VERSION:-unknown}\"",
+    "HUD_LOCK=\"${__MCP_UPD_STAGE:-/tmp/localmcp-mac-stage}.hud.lock\"",
+    "mac_log \"updater_started mode=${__MCP_UPD_MODE:-full} pid=${__MCP_UPD_PID:-0} app=${__MCP_UPD_APP:-none} staged=${__MCP_UPD_STAGED_APP:-none} ver=${__MCP_UPD_VERSION:-unknown}\"",
+    "mac_start_hud \"${__MCP_UPD_SILENT:-0}\" \"$HUD_LOCK\" \"${__MCP_UPD_UI_TEXT:-LocalMCP · Updating...}\" \"${__MCP_UPD_THEME:-dark}\"",
+    "OLD_ALIVE=0",
     "i=0",
     "while [ \"$i\" -lt 120 ]; do",
     "  if [ -z \"$__MCP_UPD_PID\" ] || ! kill -0 \"$__MCP_UPD_PID\" 2>/dev/null; then",
@@ -2062,7 +2974,10 @@ function buildMacSilentUpdateScript() {
     "  sleep 0.25",
     "  i=$((i + 1))",
     "done",
-    "mac_log \"parent_exited pid=${__MCP_UPD_PID:-0}\"",
+    "if [ -n \"$__MCP_UPD_PID\" ] && kill -0 \"$__MCP_UPD_PID\" 2>/dev/null; then",
+    "  OLD_ALIVE=1",
+    "fi",
+    "mac_log \"parent_exited pid=${__MCP_UPD_PID:-0} old_alive=$OLD_ALIVE\"",
     "mac_record_failure() {",
     "  REASON=\"$1\"",
     "  mac_log \"failure reason=$REASON target=$__MCP_UPD_APP staged=${__MCP_UPD_STAGED_APP:-none}\"",
@@ -2133,112 +3048,152 @@ function buildMacSilentUpdateScript() {
     "LAUNCH_APP=\"$__MCP_UPD_APP\"",
     "APP_PARENT=$(dirname \"$__MCP_UPD_APP\")",
     "case \"$__MCP_UPD_APP\" in",
-    "  /|/Applications|/System*|/Library*|\"$HOME\"|\"$HOME/Applications\"|\"\") mac_record_failure \"unsafe_app_path\"; rm -rf \"$__MCP_UPD_STAGE\" \"$__MCP_UPD_ZIP\"; rm -f \"$0\"; exit 1 ;;",
+    "  /|/Applications|/System*|/Library*|\"$HOME\"|\"$HOME/Applications\"|\"\") mac_record_failure \"unsafe_app_path\"; mac_stop_hud \"$HUD_LOCK\"; rm -rf \"$__MCP_UPD_STAGE\" \"$__MCP_UPD_ZIP\"; rm -f \"$0\"; exit 1 ;;",
     "  *.app) ;;",
-    "  *) mac_record_failure \"invalid_app_suffix\"; rm -rf \"$__MCP_UPD_STAGE\" \"$__MCP_UPD_ZIP\"; rm -f \"$0\"; exit 1 ;;",
+    "  *) mac_record_failure \"invalid_app_suffix\"; mac_stop_hud \"$HUD_LOCK\"; rm -rf \"$__MCP_UPD_STAGE\" \"$__MCP_UPD_ZIP\"; rm -f \"$0\"; exit 1 ;;",
     "esac",
     "if [ ! -w \"$APP_PARENT\" ] || { [ -e \"$__MCP_UPD_APP\" ] && [ ! -w \"$__MCP_UPD_APP\" ]; }; then",
     "  mac_record_failure \"macos_app_not_writable\"",
     "  rm -rf \"$__MCP_UPD_STAGE\" \"$__MCP_UPD_ZIP\"",
-    "  if [ -d \"$LAUNCH_APP\" ] && [ \"${__MCP_UPD_SKIP_RELAUNCH:-0}\" != \"1\" ]; then /usr/bin/open -n -a \"$LAUNCH_APP\" --args --hot-relaunch; fi",
+    "  if [ -d \"$LAUNCH_APP\" ] && [ \"${__MCP_UPD_SKIP_RELAUNCH:-0}\" != \"1\" ]; then",
+    "    mac_open_app \"$LAUNCH_APP\" \"${__MCP_UPD_SILENT:-0}\" \"${__MCP_UPD_RECONNECT:-0}\" \"$OLD_ALIVE\"",
+    "  fi",
+    "  mac_stop_hud \"$HUD_LOCK\"",
     "  rm -f \"$0\"",
     "  exit 0",
     "fi",
-    "PRESTAGED_OK=0",
-    "READY_TO_SWAP=0",
-    "NEW_APP=\"\"",
-    "if [ -n \"${__MCP_UPD_STAGED_APP:-}\" ] && [ -d \"$__MCP_UPD_STAGED_APP\" ] && [ ! -L \"$__MCP_UPD_STAGED_APP\" ] && [ -d \"$__MCP_UPD_STAGED_APP/Contents/MacOS\" ] && [ -f \"$__MCP_UPD_STAGED_APP/Contents/Resources/app/desktop/main.cjs\" ]; then",
-    "  if mac_check_symlinks \"$__MCP_UPD_STAGED_APP\"; then",
-    "    PRESTAGED_OK=1",
-    "    READY_TO_SWAP=1",
-    "    NEW_APP=\"$__MCP_UPD_STAGED_APP\"",
-    "    mac_log \"using_prestaged_app path=$NEW_APP\"",
-    "  else",
-    "    mac_log \"prestaged_symlink_check_failed path=$__MCP_UPD_STAGED_APP\"",
-    "    rm -rf \"$__MCP_UPD_STAGED_APP\"",
-    "  fi",
-    "fi",
-    "if [ \"$READY_TO_SWAP\" != \"1\" ]; then",
-    "  mkdir -p \"$__MCP_UPD_STAGE\"",
-    "  ZIP_SAFE=1",
-    "  if [ -z \"$__MCP_UPD_ZIP\" ] || [ ! -f \"$__MCP_UPD_ZIP\" ]; then",
-    "    ZIP_SAFE=0",
-    "  elif command -v zipinfo >/dev/null 2>&1; then",
-    "    if zipinfo -1 \"$__MCP_UPD_ZIP\" 2>/dev/null | grep -Eq '(^|[\\/])\\.\\.([\\/]|$)|^/|\\\\|^[A-Za-z]:'; then",
-    "      ZIP_SAFE=0",
+    "if [ \"${__MCP_UPD_MODE:-full}\" = \"app_delta\" ]; then",
+    "  STAGED_DIR=\"${__MCP_UPD_STAGED_APP_DIR:-}\"",
+    "  if [ -z \"$STAGED_DIR\" ] || [ ! -f \"$STAGED_DIR/desktop/main.cjs\" ]; then",
+    "    mkdir -p \"$__MCP_UPD_STAGE\"",
+    "    if [ -n \"$__MCP_UPD_ZIP\" ] && [ -f \"$__MCP_UPD_ZIP\" ] && /usr/bin/ditto -x -k \"$__MCP_UPD_ZIP\" \"$__MCP_UPD_STAGE\"; then",
+    "      if mac_check_symlinks \"$__MCP_UPD_STAGE\"; then",
+    "        FOUND_MAIN=$(find \"$__MCP_UPD_STAGE\" -maxdepth 3 -path '*/desktop/main.cjs' -type f | head -n 1)",
+    "        if [ -n \"$FOUND_MAIN\" ]; then",
+    "          STAGED_DIR=$(dirname \"$(dirname \"$FOUND_MAIN\")\")",
+    "        fi",
+    "      fi",
     "    fi",
     "  fi",
-    "  if [ \"$ZIP_SAFE\" = \"1\" ] && /usr/bin/ditto -x -k \"$__MCP_UPD_ZIP\" \"$__MCP_UPD_STAGE\"; then",
-    "    mac_log \"fallback_extract_zip_ok stage=$__MCP_UPD_STAGE\"",
-    "    SYMLINK_SAFE=1",
-    "    if ! mac_check_symlinks \"$__MCP_UPD_STAGE\"; then",
-    "      SYMLINK_SAFE=0",
-    "    fi",
-    "    NEW_APP=$(find \"$__MCP_UPD_STAGE\" -maxdepth 2 -name '*.app' -type d | head -n 1)",
-    "    if [ \"$SYMLINK_SAFE\" = \"1\" ] && [ -n \"$NEW_APP\" ] && [ -d \"$NEW_APP/Contents/MacOS\" ] && [ -f \"$NEW_APP/Contents/Resources/app/desktop/main.cjs\" ]; then",
-    "      /usr/bin/xattr -cr \"$NEW_APP\" 2>/dev/null || true",
-    "      if ! mac_smoke_check \"$NEW_APP\"; then",
-    "        mac_record_failure \"mac_pre_swap_smoke_failed\"",
+    "  CUR_RES_APP=\"$__MCP_UPD_APP/Contents/Resources/app\"",
+    "  BAK_RES_APP=\"$__MCP_UPD_APP/Contents/Resources/app.bak.$$\"",
+    "  if [ -n \"$STAGED_DIR\" ] && [ -f \"$STAGED_DIR/desktop/main.cjs\" ] && mac_check_symlinks \"$STAGED_DIR\"; then",
+    "    rm -rf \"$BAK_RES_APP\"",
+    "    BAK_OK=0",
+    "    if [ ! -e \"$CUR_RES_APP\" ] || mv \"$CUR_RES_APP\" \"$BAK_RES_APP\"; then",
+    "      [ -d \"$BAK_RES_APP\" ] && BAK_OK=1",
+    "      if { mv \"$STAGED_DIR\" \"$CUR_RES_APP\" 2>/dev/null || /usr/bin/ditto \"$STAGED_DIR\" \"$CUR_RES_APP\"; } && [ -f \"$CUR_RES_APP/desktop/main.cjs\" ]; then",
+    "        /usr/bin/xattr -cr \"$CUR_RES_APP\" 2>/dev/null || true",
+    "        rm -rf \"$BAK_RES_APP\"",
+    "        mac_log \"app_delta_swap_ok target=$CUR_RES_APP\"",
     "      else",
-    "        READY_TO_SWAP=1",
+    "        rm -rf \"$CUR_RES_APP\"",
+    "        [ \"$BAK_OK\" = \"1\" ] && mv \"$BAK_RES_APP\" \"$CUR_RES_APP\"",
+    "        mac_record_failure \"mac_app_delta_swap_failed\"",
     "      fi",
     "    else",
-    "      mac_record_failure \"mac_invalid_bundle_or_symlink\"",
+    "      mac_record_failure \"mac_app_delta_backup_failed\"",
     "    fi",
     "  else",
-    "    mac_record_failure \"mac_zip_slip_or_extract_failed\"",
+    "    mac_record_failure \"mac_app_delta_invalid\"",
     "  fi",
-    "fi",
-    "if [ \"$READY_TO_SWAP\" = \"1\" ]; then",
-    "  TARGET_APP=\"$__MCP_UPD_APP\"",
-    "  NEW_BASE=$(basename \"$NEW_APP\")",
-    "  OLD_BASE=$(basename \"$__MCP_UPD_APP\")",
-    "  if [ \"$OLD_BASE\" = \"本地智控.app\" ] && [ \"$NEW_BASE\" = \"LocalMCP.app\" ]; then",
-    "    TARGET_APP=\"${APP_PARENT}/LocalMCP.app\"",
-    "  fi",
-    "  BACKUP_OLD=\"${__MCP_UPD_APP}.bak.$$\"",
-    "  BACKUP_TGT=\"\"",
-    "  OLD_MOVED=0",
-    "  TGT_MOVED=0",
-    "  rm -rf \"$BACKUP_OLD\"",
-    "  mac_log \"swap_begin new=$NEW_APP target=$TARGET_APP prestaged=$PRESTAGED_OK\"",
-    "  if [ ! -e \"$__MCP_UPD_APP\" ] || mv \"$__MCP_UPD_APP\" \"$BACKUP_OLD\"; then",
-    "    [ -d \"$BACKUP_OLD\" ] && OLD_MOVED=1",
-    "    if [ \"$TARGET_APP\" != \"$__MCP_UPD_APP\" ] && [ -e \"$TARGET_APP\" ]; then",
-    "      BACKUP_TGT=\"${TARGET_APP}.bak.$$\"",
-    "      rm -rf \"$BACKUP_TGT\"",
-    "      if mv \"$TARGET_APP\" \"$BACKUP_TGT\"; then",
-    "        TGT_MOVED=1",
-    "      fi",
-    "    fi",
-    "    SWAP_OK=0",
-    "    if { mv \"$NEW_APP\" \"$TARGET_APP\" 2>/dev/null || /usr/bin/ditto \"$NEW_APP\" \"$TARGET_APP\"; } && [ -d \"$TARGET_APP/Contents/MacOS\" ] && [ -f \"$TARGET_APP/Contents/Resources/app/desktop/main.cjs\" ]; then",
-    "      if [ \"$PRESTAGED_OK\" = \"1\" ] && [ \"${__MCP_UPD_POST_SWAP_SMOKE:-0}\" != \"1\" ]; then",
-    "        SWAP_OK=1",
-    "      elif mac_smoke_check \"$TARGET_APP\"; then",
-    "        SWAP_OK=1",
-    "      fi",
-    "    fi",
-    "    if [ \"$SWAP_OK\" = \"1\" ]; then",
-    "      /usr/bin/xattr -cr \"$TARGET_APP\" 2>/dev/null || true",
-    "      rm -rf \"$BACKUP_OLD\"",
-    "      [ -n \"$BACKUP_TGT\" ] && rm -rf \"$BACKUP_TGT\"",
-    "      LAUNCH_APP=\"$TARGET_APP\"",
-    "      mac_log \"swap_ok target=$LAUNCH_APP\"",
+    "else",
+    "  PRESTAGED_OK=0",
+    "  READY_TO_SWAP=0",
+    "  NEW_APP=\"\"",
+    "  if [ -n \"${__MCP_UPD_STAGED_APP:-}\" ] && [ -d \"$__MCP_UPD_STAGED_APP\" ] && [ ! -L \"$__MCP_UPD_STAGED_APP\" ] && [ -d \"$__MCP_UPD_STAGED_APP/Contents/MacOS\" ] && [ -f \"$__MCP_UPD_STAGED_APP/Contents/Resources/app/desktop/main.cjs\" ]; then",
+    "    if mac_check_symlinks \"$__MCP_UPD_STAGED_APP\"; then",
+    "      PRESTAGED_OK=1",
+    "      READY_TO_SWAP=1",
+    "      NEW_APP=\"$__MCP_UPD_STAGED_APP\"",
+    "      mac_log \"using_prestaged_app path=$NEW_APP\"",
     "    else",
-    "      mac_log \"swap_failed_rollback target=$TARGET_APP old=$__MCP_UPD_APP\"",
-    "      rm -rf \"$TARGET_APP\"",
-    "      if [ \"$TGT_MOVED\" = \"1\" ] && [ -d \"$BACKUP_TGT\" ]; then",
-    "        mv \"$BACKUP_TGT\" \"$TARGET_APP\"",
-    "      fi",
-    "      if [ \"$OLD_MOVED\" = \"1\" ] && [ -d \"$BACKUP_OLD\" ]; then",
-    "        mv \"$BACKUP_OLD\" \"$__MCP_UPD_APP\"",
-    "      fi",
-    "      LAUNCH_APP=\"$__MCP_UPD_APP\"",
-    "      mac_record_failure \"mac_swap_or_post_smoke_failed\"",
+    "      mac_log \"prestaged_symlink_check_failed path=$__MCP_UPD_STAGED_APP\"",
+    "      rm -rf \"$__MCP_UPD_STAGED_APP\"",
     "    fi",
-    "  else",
-    "    mac_record_failure \"mac_backup_move_failed\"",
+    "  fi",
+    "  if [ \"$READY_TO_SWAP\" != \"1\" ]; then",
+    "    mkdir -p \"$__MCP_UPD_STAGE\"",
+    "    ZIP_SAFE=1",
+    "    if [ -z \"$__MCP_UPD_ZIP\" ] || [ ! -f \"$__MCP_UPD_ZIP\" ]; then",
+    "      ZIP_SAFE=0",
+    "    elif command -v zipinfo >/dev/null 2>&1; then",
+    "      if zipinfo -1 \"$__MCP_UPD_ZIP\" 2>/dev/null | grep -Eq '(^|[\\/])\\.\\.([\\/]|$)|^/|\\\\|^[A-Za-z]:'; then",
+    "        ZIP_SAFE=0",
+    "      fi",
+    "    fi",
+    "    if [ \"$ZIP_SAFE\" = \"1\" ] && /usr/bin/ditto -x -k \"$__MCP_UPD_ZIP\" \"$__MCP_UPD_STAGE\"; then",
+    "      mac_log \"fallback_extract_zip_ok stage=$__MCP_UPD_STAGE\"",
+    "      SYMLINK_SAFE=1",
+    "      if ! mac_check_symlinks \"$__MCP_UPD_STAGE\"; then",
+    "        SYMLINK_SAFE=0",
+    "      fi",
+    "      NEW_APP=$(find \"$__MCP_UPD_STAGE\" -maxdepth 2 -name '*.app' -type d | head -n 1)",
+    "      if [ \"$SYMLINK_SAFE\" = \"1\" ] && [ -n \"$NEW_APP\" ] && [ -d \"$NEW_APP/Contents/MacOS\" ] && [ -f \"$NEW_APP/Contents/Resources/app/desktop/main.cjs\" ]; then",
+    "        /usr/bin/xattr -cr \"$NEW_APP\" 2>/dev/null || true",
+    "        if ! mac_smoke_check \"$NEW_APP\"; then",
+    "          mac_record_failure \"mac_pre_swap_smoke_failed\"",
+    "        else",
+    "          READY_TO_SWAP=1",
+    "        fi",
+    "      else",
+    "        mac_record_failure \"mac_invalid_bundle_or_symlink\"",
+    "      fi",
+    "    else",
+    "      mac_record_failure \"mac_zip_slip_or_extract_failed\"",
+    "    fi",
+    "  fi",
+    "  if [ \"$READY_TO_SWAP\" = \"1\" ]; then",
+    "    TARGET_APP=\"$__MCP_UPD_APP\"",
+    "    NEW_BASE=$(basename \"$NEW_APP\")",
+    "    OLD_BASE=$(basename \"$__MCP_UPD_APP\")",
+    "    if [ \"$OLD_BASE\" = \"本地智控.app\" ] && [ \"$NEW_BASE\" = \"LocalMCP.app\" ]; then",
+    "      TARGET_APP=\"${APP_PARENT}/LocalMCP.app\"",
+    "    fi",
+    "    BACKUP_OLD=\"${__MCP_UPD_APP}.bak.$$\"",
+    "    BACKUP_TGT=\"\"",
+    "    OLD_MOVED=0",
+    "    TGT_MOVED=0",
+    "    rm -rf \"$BACKUP_OLD\"",
+    "    mac_log \"swap_begin new=$NEW_APP target=$TARGET_APP prestaged=$PRESTAGED_OK\"",
+    "    if [ ! -e \"$__MCP_UPD_APP\" ] || mv \"$__MCP_UPD_APP\" \"$BACKUP_OLD\"; then",
+    "      [ -d \"$BACKUP_OLD\" ] && OLD_MOVED=1",
+    "      if [ \"$TARGET_APP\" != \"$__MCP_UPD_APP\" ] && [ -e \"$TARGET_APP\" ]; then",
+    "        BACKUP_TGT=\"${TARGET_APP}.bak.$$\"",
+    "        rm -rf \"$BACKUP_TGT\"",
+    "        if mv \"$TARGET_APP\" \"$BACKUP_TGT\"; then",
+    "          TGT_MOVED=1",
+    "        fi",
+    "      fi",
+    "      SWAP_OK=0",
+    "      if { mv \"$NEW_APP\" \"$TARGET_APP\" 2>/dev/null || /usr/bin/ditto \"$NEW_APP\" \"$TARGET_APP\"; } && [ -d \"$TARGET_APP/Contents/MacOS\" ] && [ -f \"$TARGET_APP/Contents/Resources/app/desktop/main.cjs\" ]; then",
+    "        if [ \"$PRESTAGED_OK\" = \"1\" ] && [ \"${__MCP_UPD_POST_SWAP_SMOKE:-0}\" != \"1\" ]; then",
+    "          SWAP_OK=1",
+    "        elif mac_smoke_check \"$TARGET_APP\"; then",
+    "          SWAP_OK=1",
+    "        fi",
+    "      fi",
+    "      if [ \"$SWAP_OK\" = \"1\" ]; then",
+    "        /usr/bin/xattr -cr \"$TARGET_APP\" 2>/dev/null || true",
+    "        rm -rf \"$BACKUP_OLD\"",
+    "        [ -n \"$BACKUP_TGT\" ] && rm -rf \"$BACKUP_TGT\"",
+    "        LAUNCH_APP=\"$TARGET_APP\"",
+    "        mac_log \"swap_ok target=$LAUNCH_APP\"",
+    "      else",
+    "        mac_log \"swap_failed_rollback target=$TARGET_APP old=$__MCP_UPD_APP\"",
+    "        rm -rf \"$TARGET_APP\"",
+    "        if [ \"$TGT_MOVED\" = \"1\" ] && [ -d \"$BACKUP_TGT\" ]; then",
+    "          mv \"$BACKUP_TGT\" \"$TARGET_APP\"",
+    "        fi",
+    "        if [ \"$OLD_MOVED\" = \"1\" ] && [ -d \"$BACKUP_OLD\" ]; then",
+    "          mv \"$BACKUP_OLD\" \"$__MCP_UPD_APP\"",
+    "        fi",
+    "        LAUNCH_APP=\"$__MCP_UPD_APP\"",
+    "        mac_record_failure \"mac_swap_or_post_smoke_failed\"",
+    "      fi",
+    "    else",
+    "      mac_record_failure \"mac_backup_move_failed\"",
+    "    fi",
     "  fi",
     "fi",
     "rm -rf \"$__MCP_UPD_STAGE\" \"$__MCP_UPD_ZIP\"",
@@ -2246,17 +3201,11 @@ function buildMacSilentUpdateScript() {
     "  rm -rf \"$__MCP_UPD_DATA_DIR/.mcp-artifacts/staged-mac-update\"",
     "fi",
     "if [ -d \"$LAUNCH_APP\" ] && [ \"${__MCP_UPD_SKIP_RELAUNCH:-0}\" != \"1\" ]; then",
-    "  mac_log \"relaunch target=$LAUNCH_APP silent=${__MCP_UPD_SILENT:-0} reconnect=${__MCP_UPD_RECONNECT:-0}\"",
-    "  if [ \"$__MCP_UPD_SILENT\" = \"1\" ] && [ \"$__MCP_UPD_RECONNECT\" = \"1\" ]; then",
-    "    /usr/bin/open -n -g -j -a \"$LAUNCH_APP\" --args --hot-relaunch --silent --reconnect-once",
-    "  elif [ \"$__MCP_UPD_SILENT\" = \"1\" ]; then",
-    "    /usr/bin/open -n -g -j -a \"$LAUNCH_APP\" --args --hot-relaunch --silent",
-    "  elif [ \"$__MCP_UPD_RECONNECT\" = \"1\" ]; then",
-    "    /usr/bin/open -n -a \"$LAUNCH_APP\" --args --hot-relaunch --show-window --reconnect-once",
-    "  else",
-    "    /usr/bin/open -n -a \"$LAUNCH_APP\" --args --hot-relaunch --show-window",
-    "  fi",
+    "  mac_log \"relaunch target=$LAUNCH_APP silent=${__MCP_UPD_SILENT:-0} reconnect=${__MCP_UPD_RECONNECT:-0} old_alive=$OLD_ALIVE\"",
+    "  mac_open_app \"$LAUNCH_APP\" \"${__MCP_UPD_SILENT:-0}\" \"${__MCP_UPD_RECONNECT:-0}\" \"$OLD_ALIVE\"",
+    "  if [ \"${__MCP_UPD_SILENT:-0}\" != \"1\" ]; then sleep 1.6; fi",
     "fi",
+    "mac_stop_hud \"$HUD_LOCK\"",
     "for v in /Volumes/本地智控* /Volumes/LocalMCP*; do",
     "  if [ -d \"$v\" ]; then",
     "    case \"$LAUNCH_APP\" in",
@@ -2272,11 +3221,15 @@ function buildMacSilentUpdateScript() {
 function launchMacSilentInstaller({
   zipPath,
   stagedAppPath = "",
+  stagedAppDir = "",
+  updateMode = "full",
   currentPid = process.pid,
   appBundlePath,
   relaunchArgs = [],
   targetVersion = "",
   dataDir = "",
+  overlayText = "",
+  theme = "dark",
   env = process.env,
   spawnFn = spawn,
   tmpDir = os.tmpdir(),
@@ -2295,6 +3248,10 @@ function launchMacSilentInstaller({
       safeStagedApp = process.platform === "darwin" ? checkStaged.resolved : path.resolve(stagedAppPath);
     }
   }
+  let safeStagedAppDir = "";
+  if (stagedAppDir && fs.existsSync(path.join(stagedAppDir, "desktop", "main.cjs"))) {
+    safeStagedAppDir = process.platform === "darwin" ? fs.realpathSync(stagedAppDir) : path.resolve(stagedAppDir);
+  }
   const scriptPath = path.join(tmpDir, `localmcp-mac-update-${Date.now()}.sh`);
   const stageDir = path.join(tmpDir, `localmcp-mac-stage-${Date.now()}`);
   fs.writeFileSync(scriptPath, buildMacSilentUpdateScript() + "\n", { encoding: "utf8", mode: 0o700 });
@@ -2303,12 +3260,16 @@ function launchMacSilentInstaller({
   const childEnv = {
     ...env,
     __MCP_UPD_PID: String(currentPid),
+    __MCP_UPD_MODE: updateMode === "app_delta" ? "app_delta" : "full",
     __MCP_UPD_ZIP: String(zipPath || ""),
     __MCP_UPD_STAGED_APP: safeStagedApp,
+    __MCP_UPD_STAGED_APP_DIR: safeStagedAppDir,
     __MCP_UPD_APP: safeBundle.resolved,
     __MCP_UPD_STAGE: stageDir,
     __MCP_UPD_VERSION: String(targetVersion || ""),
     __MCP_UPD_DATA_DIR: String(dataDir || ""),
+    __MCP_UPD_UI_TEXT: String(overlayText || `LocalMCP · Launching v${targetVersion || "latest"}...`),
+    __MCP_UPD_THEME: theme === "light" ? "light" : "dark",
     __MCP_UPD_SILENT: args.includes("--silent") ? "1" : "0",
     __MCP_UPD_RECONNECT: args.includes("--reconnect-once") ? "1" : "0",
   };
@@ -2320,12 +3281,22 @@ function launchMacSilentInstaller({
     env: childEnv,
   });
   child?.unref?.();
-  return { scriptPath, stageDir, stagedAppPath: safeStagedApp, appBundlePath: safeBundle.resolved };
+  return {
+    scriptPath,
+    stageDir,
+    stagedAppPath: safeStagedApp,
+    stagedAppDir: safeStagedAppDir,
+    appBundlePath: safeBundle.resolved,
+  };
 }
 
 function buildMacAppRelaunchScript() {
   return [
     "#!/bin/sh",
+    ...buildMacRelaunchAndHudPosixHelpers(),
+    "HUD_LOCK=\"${__MCP_REL_HUD_LOCK:-/tmp/localmcp-rel.hud.lock}\"",
+    "mac_start_hud \"${__MCP_REL_SILENT:-0}\" \"$HUD_LOCK\" \"${__MCP_REL_UI_TEXT:-LocalMCP · Restarting...}\" \"${__MCP_REL_THEME:-dark}\"",
+    "OLD_ALIVE=0",
     "i=0",
     "while [ \"$i\" -lt 80 ]; do",
     "  if ! kill -0 \"$__MCP_REL_PID\" 2>/dev/null; then",
@@ -2334,18 +3305,15 @@ function buildMacAppRelaunchScript() {
     "  sleep 0.15",
     "  i=$((i + 1))",
     "done",
+    "if [ -n \"$__MCP_REL_PID\" ] && kill -0 \"$__MCP_REL_PID\" 2>/dev/null; then",
+    "  OLD_ALIVE=1",
+    "fi",
     "sleep 0.2",
     "if [ -d \"$__MCP_REL_APP\" ]; then",
-    "  if [ \"$__MCP_REL_SILENT\" = \"1\" ] && [ \"$__MCP_REL_RECONNECT\" = \"1\" ]; then",
-    "    /usr/bin/open -n -g -j -a \"$__MCP_REL_APP\" --args --hot-relaunch --silent --reconnect-once",
-    "  elif [ \"$__MCP_REL_SILENT\" = \"1\" ]; then",
-    "    /usr/bin/open -n -g -j -a \"$__MCP_REL_APP\" --args --hot-relaunch --silent",
-    "  elif [ \"$__MCP_REL_RECONNECT\" = \"1\" ]; then",
-    "    /usr/bin/open -n -a \"$__MCP_REL_APP\" --args --hot-relaunch --show-window --reconnect-once",
-    "  else",
-    "    /usr/bin/open -n -a \"$__MCP_REL_APP\" --args --hot-relaunch --show-window",
-    "  fi",
+    "  mac_open_app \"$__MCP_REL_APP\" \"${__MCP_REL_SILENT:-0}\" \"${__MCP_REL_RECONNECT:-0}\" \"$OLD_ALIVE\"",
+    "  if [ \"${__MCP_REL_SILENT:-0}\" != \"1\" ]; then sleep 1.4; fi",
     "fi",
+    "mac_stop_hud \"$HUD_LOCK\"",
     "rm -f \"$0\"",
   ].join("\n");
 }
@@ -2354,6 +3322,8 @@ function launchMacAppRelaunch({
   currentPid = process.pid,
   appBundlePath,
   relaunchArgs = [],
+  overlayText = "",
+  theme = "dark",
   env = process.env,
   spawnFn = spawn,
   tmpDir = os.tmpdir(),
@@ -2361,7 +3331,9 @@ function launchMacAppRelaunch({
   if (!appBundlePath) {
     throw new Error("Unable to resolve current macOS .app bundle path.");
   }
-  const scriptPath = path.join(tmpDir, `localmcp-mac-relaunch-${Date.now()}.sh`);
+  const stamp = Date.now();
+  const scriptPath = path.join(tmpDir, `localmcp-mac-relaunch-${stamp}.sh`);
+  const hudLockPath = path.join(tmpDir, `localmcp-mac-relaunch-${stamp}.hud.lock`);
   fs.writeFileSync(scriptPath, buildMacAppRelaunchScript() + "\n", { encoding: "utf8", mode: 0o700 });
   fs.chmodSync(scriptPath, 0o700);
   const args = Array.isArray(relaunchArgs) ? relaunchArgs : [];
@@ -2369,6 +3341,9 @@ function launchMacAppRelaunch({
     ...env,
     __MCP_REL_PID: String(currentPid),
     __MCP_REL_APP: appBundlePath,
+    __MCP_REL_HUD_LOCK: hudLockPath,
+    __MCP_REL_UI_TEXT: String(overlayText || "LocalMCP · Restarting..."),
+    __MCP_REL_THEME: theme === "light" ? "light" : "dark",
     __MCP_REL_SILENT: args.includes("--silent") ? "1" : "0",
     __MCP_REL_RECONNECT: args.includes("--reconnect-once") ? "1" : "0",
   };
@@ -2604,6 +3579,7 @@ function launchMacUninstallScript({
 
 module.exports = {
   compareSemver,
+  readPackagedBinVersions,
   computeRuntimeAbi,
   computeMainProcessHash,
   getHotUpdatePaths,
@@ -2613,6 +3589,7 @@ module.exports = {
   unlinkJunctionOrSymlink,
   detachNestedSymlinks,
   cleanupLegacyHotUpdateArtifacts,
+  cleanupStaleLkgArtifacts,
   isProtectedSystemOrUserRoot,
   validateSafeInstallDir,
   validateSafeDataDir,
@@ -2641,6 +3618,9 @@ module.exports = {
   writePostUpdateMarker,
   consumePostUpdateMarker,
   spawnDetachedWindowsPsScript,
+  buildWinCutoverOverlayPs,
+  buildWindowsFastSwapScript,
+  launchWindowsFastUpdater,
   buildWindowsSilentUpdateScript,
   launchWindowsSilentInstaller,
   buildWindowsPortableUpdateScript,
@@ -2657,6 +3637,11 @@ module.exports = {
   buildMacUninstallScript,
   launchMacUninstallScript,
   assertNoEscapingSymlinks,
+  inspectZipEntriesSafe,
+  runStagedExecutableSmokeTest,
   prestageMacZipUpdate,
+  prestageWinZipUpdate,
+  prestageAppDeltaZip,
+  verifyStagedAppDirSmoke,
   applyPreparedFullUpdateLocked,
 };

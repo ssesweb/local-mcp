@@ -205,6 +205,7 @@ jobs:
           Copy-Item $zipPath -Destination "release-out/"
           Copy-Item $setupPath -Destination "release-out/LocalMCP-win-x64.msi"
           Copy-Item $zipPath -Destination "release-out/LocalMCP-win-x64-portable.zip"
+          node scripts/pack-app-delta.mjs --app-dir (Join-Path $unpackedDir "resources\app") --out-dir "release-out"
           $hashes = Get-FileHash "release-out/*" -Algorithm SHA256
           $hashes | ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } | Set-Content "release-out/SHA256SUMS-win.txt" -Encoding UTF8
           Get-Content "release-out/SHA256SUMS-win.txt"

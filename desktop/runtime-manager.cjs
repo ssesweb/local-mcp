@@ -28,8 +28,12 @@ const {
   evaluateRolloutGate,
   isLegacyProgramFilesInstall,
   isUpdateBlockedByCircuit,
+  prestageAppDeltaZip,
   prestageMacZipUpdate,
+  prestageWinZipUpdate,
+  readPackagedBinVersions,
   recordUpdateApplyFailure,
+  resolveMacAppBundlePath,
   safeRemoveDirSync,
   validateSafeDataDir,
 } = require("./hot-updater.cjs");
@@ -53,10 +57,13 @@ const {
   buildUnifiedUpdateState,
   countActiveAgentTasks,
   extractReleaseDigest,
+  flushUiEngagement,
   isAutoUpdateEnabledForPolicy,
+  loadBundledVersionMeta,
   maxSemver,
   normalizeUpdatePolicy,
   readUpdatePreferences,
+  recordUiActivity,
   writeUpdatePreferences,
 } = require("../src/core/update-state.cjs");
 
@@ -521,6 +528,25 @@ class RuntimeManager extends EventEmitter {
     this.prestageMacZipFn =
       typeof options.prestageMacZipFn === "function" ? options.prestageMacZipFn : prestageMacZipUpdate;
     this.enableMacPrestage = options.enableMacPrestage !== undefined ? Boolean(options.enableMacPrestage) : process.platform === "darwin";
+    this.prestageWinZipFn =
+      typeof options.prestageWinZipFn === "function" ? options.prestageWinZipFn : prestageWinZipUpdate;
+    this.winInstallDirOverride = String(options.winInstallDir || "").trim();
+    this.enableWinPrestage =
+      options.enableWinPrestage !== undefined
+        ? Boolean(options.enableWinPrestage)
+        : process.platform === "win32" &&
+          (typeof options.prestageWinZipFn === "function" ||
+            path.basename(this.execPath || "").toLowerCase() === "localmcp.exe" ||
+            Boolean(this.winInstallDirOverride));
+    this.prestageAppDeltaFn =
+      typeof options.prestageAppDeltaFn === "function" ? options.prestageAppDeltaFn : prestageAppDeltaZip;
+    this.enableAppDeltaPrestage =
+      options.enableAppDeltaPrestage !== undefined
+        ? Boolean(options.enableAppDeltaPrestage)
+        : this.enableMacPrestage || this.enableWinPrestage || typeof options.prestageAppDeltaFn === "function";
+    this.probeAppManifestFn =
+      typeof options.probeAppManifestFn === "function" ? options.probeAppManifestFn : null;
+    this.sessionJustUpdatedReceipt = null;
     this.appVersion = this.readCurrentVersion();
     this.updateInfo = {
       state: "idle",
@@ -544,11 +570,20 @@ class RuntimeManager extends EventEmitter {
       releaseTitle: "",
       releasePage: DEFAULT_RELEASE_URL,
       downloadUrl: "",
+      appDeltaUrl: "",
+      appDeltaSha256: "",
+      appManifestUrl: "",
       checksumsUrl: "",
       expectedSha256: "",
       sha256Map: {},
       stagedInstallerPath: "",
       stagedAppBundlePath: "",
+      stagedWinDirPath: "",
+      stagedExePath: "",
+      stagedAppDirPath: "",
+      readySinceAt: "",
+      applying: false,
+      applyingVersion: "",
       verifiedSha256: "",
       killSwitch: false,
       rolloutAllowed: true,
@@ -893,6 +928,7 @@ class RuntimeManager extends EventEmitter {
         latestVersion: this.updateInfo.latestVersion || this.appVersion,
         hasUpdate: Boolean(this.updateInfo.hasUpdate),
         readyToApply: Boolean(this.updateInfo.readyToApply),
+        readySinceAt: this.updateInfo.readyToApply ? String(this.updateInfo.readySinceAt || "") : "",
         updateMode: String(this.updateInfo.updateMode || ""),
         updateType: unified.updateInfo.updateType,
         requiresRestart: unified.updateInfo.requiresRestart,
@@ -906,6 +942,8 @@ class RuntimeManager extends EventEmitter {
         notesI18n: this.updateInfo.notesI18n || {},
         releasePage: this.updateInfo.releasePage || DEFAULT_RELEASE_URL,
         downloadUrl: this.updateInfo.downloadUrl || "",
+        appDeltaUrl: this.updateInfo.appDeltaUrl || "",
+        appManifestUrl: this.updateInfo.appManifestUrl || "",
         checksumsUrl: this.updateInfo.checksumsUrl || "",
         sha256Map: this.updateInfo.sha256Map || {},
         killSwitch: Boolean(this.updateInfo.killSwitch),
@@ -923,7 +961,10 @@ class RuntimeManager extends EventEmitter {
     this.syncSettingsFromDiskIfChanged({ emit: false });
     const pref = langPref || this.settings.language || "auto";
     return buildUnifiedUpdateState({
-      raw: this.updateInfo,
+      raw: {
+        ...this.updateInfo,
+        justUpdated: this.sessionJustUpdatedReceipt || this.updateInfo.justUpdated,
+      },
       currentVersion: this.appVersion,
       uiLanguage: pref,
       settings: this.settings,
@@ -936,26 +977,56 @@ class RuntimeManager extends EventEmitter {
     const unified = this.getUnifiedUpdateSnapshot(langPref);
     return {
       ...unified.updateInfo,
+      applying: Boolean(this.updateInfo.applying),
+      applyingVersion: String(this.updateInfo.applyingVersion || ""),
+      readySinceAt: String(this.updateInfo.readySinceAt || ""),
+      justUpdated: this.sessionJustUpdatedReceipt || unified.justUpdated,
       state: unified.state,
       policy: unified.policy,
       notifyAgentOnUpdate: unified.notifyAgentOnUpdate,
       lastNotifiedVersion: unified.lastNotifiedVersion,
       activeTaskCount: unified.activeTaskCount,
-      justUpdated: unified.justUpdated,
     };
+  }
+
+  recordUiOpened() {
+    try {
+      recordUiActivity({
+        artifactDir: this.artifactDir,
+        dataDir: this.dataDir,
+        currentVersion: this.appVersion,
+        consumeJustUpdated: true,
+        settings: this.settings,
+      });
+    } catch {}
   }
 
   recordPostUpdateSuccess(postUpdate = {}) {
     const ver = String(this.appVersion || postUpdate?.targetVersion || "").trim().replace(/^v/i, "");
     if (!ver) return null;
     const prevVer = String(postUpdate?.previousVersion || "").trim().replace(/^v/i, "");
-    const highlights = Array.isArray(postUpdate?.highlights) && postUpdate.highlights.length > 0
-      ? postUpdate.highlights.slice(0, 3)
-      : Array.isArray(this.updateInfo.highlights)
-      ? this.updateInfo.highlights.slice(0, 3)
-      : [];
-    const summary = String(postUpdate?.summary || this.updateInfo.summary || highlights[0] || "").trim();
+    let highlights =
+      Array.isArray(postUpdate?.highlights) && postUpdate.highlights.length > 0
+        ? postUpdate.highlights.slice(0, 3)
+        : Array.isArray(this.updateInfo.highlights)
+        ? this.updateInfo.highlights.slice(0, 3)
+        : [];
+    let summary = String(postUpdate?.summary || this.updateInfo.summary || "").trim();
     const releaseUrl = String(postUpdate?.releaseUrl || this.updateInfo.releaseUrl || DEFAULT_RELEASE_URL).trim();
+    if (!summary || highlights.length === 0) {
+      const meta = loadBundledVersionMeta(this.getBundledAppDir());
+      if (meta && meta.version && compareSemverStrict(meta.version, ver) === 0) {
+        const digest = extractReleaseDigest({
+          notes: meta.notes,
+          notesI18n: meta.notesI18n,
+          releaseUrl: releaseUrl || meta.releaseUrl || DEFAULT_RELEASE_URL,
+          uiLanguage: this.settings?.language || "auto",
+        });
+        if (!highlights.length && digest.highlights.length > 0) highlights = digest.highlights;
+        if (!summary && digest.summary) summary = digest.summary;
+      }
+    }
+    if (!summary && highlights[0]) summary = highlights[0];
     const receipt = {
       version: ver,
       previousVersion: prevVer,
@@ -964,12 +1035,16 @@ class RuntimeManager extends EventEmitter {
       highlights,
       releaseUrl,
     };
+    this.sessionJustUpdatedReceipt = receipt;
     this.updateInfo = {
       ...this.updateInfo,
       currentVersion: this.appVersion,
       latestVersion: this.appVersion,
       hasUpdate: false,
       readyToApply: false,
+      readySinceAt: "",
+      applying: false,
+      applyingVersion: "",
       updateMode: "",
       verifying: false,
       downloading: false,
@@ -1000,10 +1075,184 @@ class RuntimeManager extends EventEmitter {
       if (!electronVer && pkg?.devDependencies?.electron) {
         electronVer = String(pkg.devDependencies.electron).replace(/^[^\d]*/, "");
       }
-      return computeRuntimeAbi(pkg, electronVer);
+      if (!electronVer && pkg?.localmcpRuntime?.electronMajor) {
+        electronVer = `${pkg.localmcpRuntime.electronMajor}.0.0`;
+      }
+      const binVersions = readPackagedBinVersions(pkg, this.rootDir);
+      return computeRuntimeAbi(pkg, electronVer, binVersions);
     } catch {
       return computeRuntimeAbi({}, electronVer);
     }
+  }
+
+  resolveWinInstallDir() {
+    if (this.winInstallDirOverride) return path.resolve(this.winInstallDirOverride);
+    if (this.mode === "portable") {
+      return path.dirname(this.execPath || process.execPath);
+    }
+    const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
+    return path.join(localAppData, "Programs", "LocalMCP");
+  }
+
+  resolveWinFullStageDir(targetVersion = "") {
+    const cleanVer = String(targetVersion || "").replace(/[^\w.-]/g, "") || String(Date.now());
+    const instDir = this.resolveWinInstallDir();
+    const base = this.mode === "portable" ? instDir : path.dirname(instDir);
+    return path.join(base, `.LocalMCP-stage-${cleanVer}`);
+  }
+
+  resolveAppDeltaStageDir(targetVersion = "") {
+    const cleanVer = String(targetVersion || "").replace(/[^\w.-]/g, "") || String(Date.now());
+    if (process.platform === "win32") {
+      return path.join(this.resolveWinInstallDir(), "resources", `.app-stage-${cleanVer}`);
+    }
+    const macApp = resolveMacAppBundlePath(this.execPath || "");
+    if (macApp) {
+      const resDir = path.join(macApp, "Contents", "Resources");
+      try {
+        fs.accessSync(resDir, fs.constants.W_OK);
+        return path.join(resDir, `.app-stage-${cleanVer}`);
+      } catch {}
+    }
+    return path.join(this.artifactDir, `staged-app-delta-${cleanVer}`);
+  }
+
+  isValidWinStagedDir(dirPath) {
+    try {
+      const p = String(dirPath || "").trim();
+      if (!p || !fs.existsSync(p)) return false;
+      const st = fs.lstatSync(p);
+      if (st.isSymbolicLink() || !st.isDirectory()) return false;
+      return (
+        fs.existsSync(path.join(p, "LocalMCP.exe")) &&
+        fs.existsSync(path.join(p, "resources", "app", "desktop", "main.cjs"))
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  isValidStagedAppDir(dirPath) {
+    try {
+      const p = String(dirPath || "").trim();
+      if (!p || !fs.existsSync(p)) return false;
+      const st = fs.lstatSync(p);
+      if (st.isSymbolicLink() || !st.isDirectory()) return false;
+      return (
+        fs.existsSync(path.join(p, "package.json")) &&
+        fs.existsSync(path.join(p, "desktop", "main.cjs")) &&
+        fs.existsSync(path.join(p, "src", "server.js"))
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  async ensureWinPrestagedDir({
+    zipPath,
+    verifiedPath = `${zipPath}.verified.json`,
+    version = this.updateInfo.latestVersion || "",
+    url = "",
+    bytes = 0,
+    sha256 = "",
+    signal = null,
+  } = {}) {
+    if (!this.enableWinPrestage || path.extname(String(zipPath || "")).toLowerCase() !== ".zip") {
+      return { stagedRoot: "", stagedExePath: "" };
+    }
+    if (verifiedPath && fs.existsSync(verifiedPath)) {
+      try {
+        const prevMeta = JSON.parse(fs.readFileSync(verifiedPath, "utf8"));
+        const existing = String(prevMeta?.stagedWinDirPath || "").trim();
+        if (existing && (!sha256 || prevMeta?.sha256 === sha256) && this.isValidWinStagedDir(existing)) {
+          return { stagedRoot: existing, stagedExePath: path.join(existing, "LocalMCP.exe") };
+        }
+      } catch {}
+    }
+    const stageDir = this.resolveWinFullStageDir(version);
+    const res = await this.prestageWinZipFn({
+      zipPath,
+      stageDir,
+      mode: this.mode === "portable" ? "portable" : "installed",
+      runSmokeCheck: true,
+      signal,
+    });
+    const stagedRoot = String(res?.stagedRoot || "").trim();
+    const stagedExePath = String(res?.stagedExePath || (stagedRoot ? path.join(stagedRoot, "LocalMCP.exe") : "")).trim();
+    if (verifiedPath) {
+      try {
+        const existingMeta = fs.existsSync(verifiedPath) ? JSON.parse(fs.readFileSync(verifiedPath, "utf8")) : {};
+        fs.writeFileSync(
+          verifiedPath,
+          JSON.stringify({
+            ...existingMeta,
+            version: version || existingMeta.version || "",
+            url: url || existingMeta.url || "",
+            bytes: bytes || existingMeta.bytes || 0,
+            sha256: sha256 || existingMeta.sha256 || "",
+            expectedShaVerified: true,
+            stagedWinDirPath: stagedRoot,
+            stagedExePath,
+            verifiedAt: existingMeta.verifiedAt || new Date().toISOString(),
+          }),
+          "utf8"
+        );
+      } catch {}
+    }
+    return { stagedRoot, stagedExePath };
+  }
+
+  async ensureAppDeltaPrestaged({
+    zipPath,
+    verifiedPath = `${zipPath}.verified.json`,
+    version = this.updateInfo.latestVersion || "",
+    url = "",
+    bytes = 0,
+    sha256 = "",
+    signal = null,
+  } = {}) {
+    if (!this.enableAppDeltaPrestage || path.extname(String(zipPath || "")).toLowerCase() !== ".zip") {
+      return "";
+    }
+    if (verifiedPath && fs.existsSync(verifiedPath)) {
+      try {
+        const prevMeta = JSON.parse(fs.readFileSync(verifiedPath, "utf8"));
+        const existing = String(prevMeta?.stagedAppDirPath || "").trim();
+        if (existing && (!sha256 || prevMeta?.sha256 === sha256) && this.isValidStagedAppDir(existing)) {
+          return existing;
+        }
+      } catch {}
+    }
+    const stageDir = this.resolveAppDeltaStageDir(version);
+    const res = await this.prestageAppDeltaFn({
+      zipPath,
+      stageDir,
+      platform: process.platform,
+      nodeBinary: this.nodeBinary || process.execPath,
+      runSmokeCheck: true,
+      signal,
+    });
+    const stagedAppDirPath = String(res?.stagedAppDir || "").trim();
+    if (verifiedPath) {
+      try {
+        const existingMeta = fs.existsSync(verifiedPath) ? JSON.parse(fs.readFileSync(verifiedPath, "utf8")) : {};
+        fs.writeFileSync(
+          verifiedPath,
+          JSON.stringify({
+            ...existingMeta,
+            version: version || existingMeta.version || "",
+            url: url || existingMeta.url || "",
+            bytes: bytes || existingMeta.bytes || 0,
+            sha256: sha256 || existingMeta.sha256 || "",
+            expectedShaVerified: true,
+            stagedAppDirPath,
+            verifiedAt: existingMeta.verifiedAt || new Date().toISOString(),
+          }),
+          "utf8"
+        );
+      } catch {}
+    }
+    return stagedAppDirPath;
   }
 
   hasVerifiedFullInstaller(targetVer, downloadUrl, sha256Map = this.updateInfo?.sha256Map) {
@@ -1121,7 +1370,7 @@ class RuntimeManager extends EventEmitter {
       return downloads.macZip || downloads.macDmg || fallbackPage;
     }
     if (this.mode === "portable") return downloads.winPortable || fallbackPage;
-    return downloads.winSetup || fallbackPage;
+    return downloads.winPortable || downloads.winSetup || fallbackPage;
   }
 
   async fetchSingleUpdateSource(url, signal = null) {
@@ -1188,6 +1437,8 @@ class RuntimeManager extends EventEmitter {
         notes = Array.isArray(data.notes) ? data.notes.map(String) : notesI18n.zh || [];
         releasePage = data.releasePage || data.releaseUrl || releasePage;
         downloadUrl = this.pickPlatformDownloadUrl(data.downloads, releasePage);
+        var appDeltaZip = String(data.downloads?.appDeltaZip || "").trim();
+        var appManifestUrl = String(data.downloads?.appManifest || "").trim();
         if (data.downloads?.sha256 && typeof data.downloads.sha256 === "object") {
           sha256Map = { ...data.downloads.sha256 };
         }
@@ -1229,12 +1480,16 @@ class RuntimeManager extends EventEmitter {
             else if (name.endsWith("-win-x64-portable.zip")) assetDownloads.winPortable = dl;
             else if (name.endsWith("-mac-arm64.zip")) assetDownloads.macZip = dl;
             else if (name.endsWith("-mac-arm64.dmg")) assetDownloads.macDmg = dl;
+            else if (name.endsWith("-app.zip")) assetDownloads.appDeltaZip = dl;
+            else if (name === "LocalMCP-app-manifest.json") assetDownloads.appManifestUrl = dl;
             else if (name === "SHA256SUMS.txt") sumsMain = dl;
             else if (name === "SHA256SUMS-win.txt") sumsWin = dl;
             else if (name === "SHA256SUMS-mac.txt") sumsMac = dl;
           }
         }
         downloadUrl = this.pickPlatformDownloadUrl(assetDownloads, releasePage);
+        var appDeltaZip = String(assetDownloads.appDeltaZip || "").trim();
+        var appManifestUrl = String(assetDownloads.appManifestUrl || "").trim();
         expectedBytes = Number(assetSizes[downloadUrl] || 0);
         checksumsUrl = sumsMain || (process.platform === "darwin" ? sumsMac : sumsWin) || "";
       }
@@ -1254,6 +1509,8 @@ class RuntimeManager extends EventEmitter {
         highlights: explicitHighlights,
         urgency: explicitUrgency,
         downloadUrl,
+        appDeltaZip: appDeltaZip || "",
+        appManifestUrl: appManifestUrl || "",
         checksumsUrl,
         sha256Map,
         expectedBytes,
@@ -1322,7 +1579,11 @@ class RuntimeManager extends EventEmitter {
     this.updateInfo = {
       ...this.updateInfo,
       readyToApply: false,
+      readySinceAt: "",
       stagedAppBundlePath: "",
+      stagedWinDirPath: "",
+      stagedExePath: "",
+      stagedAppDirPath: "",
       downloading: false,
       retrying: false,
       verifying: false,
@@ -1425,6 +1686,8 @@ class RuntimeManager extends EventEmitter {
           ...(cand.hasManifestDownloads ? cand : {}),
           sha256Map: mergedShaMap,
           checksumsUrl: cand.checksumsUrl || prev.checksumsUrl || "",
+          appDeltaZip: cand.appDeltaZip || prev.appDeltaZip || "",
+          appManifestUrl: cand.appManifestUrl || prev.appManifestUrl || "",
           expectedBytes: Number(cand.expectedBytes) || Number(prev.expectedBytes) || 0,
           notes: cand.notes?.length ? cand.notes : prev.notes,
           notesI18n: Object.keys(cand.notesI18n || {}).length ? cand.notesI18n : prev.notesI18n,
@@ -1511,17 +1774,33 @@ class RuntimeManager extends EventEmitter {
           isManual: false,
         });
         const circuit = hasUpdate ? isUpdateBlockedByCircuit(this.dataDir, best.latestVersion) : { blocked: false, reason: "" };
-        const readyToApply =
+        const activePreparedUrl =
+          best.updateMode === "hot" || (this.updateInfo.updateMode === "hot" && this.updateInfo.appDeltaUrl)
+            ? this.updateInfo.appDeltaUrl || best.appDeltaZip || best.downloadUrl
+            : best.downloadUrl;
+        let readyToApply =
           hasUpdate &&
           rolloutGate.allowed &&
           !circuit.blocked &&
-          this.hasVerifiedFullInstaller(best.latestVersion, best.downloadUrl, best.sha256Map);
+          this.hasVerifiedFullInstaller(best.latestVersion, activePreparedUrl, best.sha256Map);
         let updateMode = "";
         let expectedBytes = 0;
+        let appDeltaUrl = best.appDeltaZip || "";
+        let appDeltaSha256 = "";
         if (hasUpdate) {
           const probe = await this.probeUpdateModeAndSize(best);
           updateMode = probe.updateMode;
           expectedBytes = probe.expectedBytes;
+          if (probe.appDeltaUrl) appDeltaUrl = probe.appDeltaUrl;
+          if (probe.appDeltaSha256) appDeltaSha256 = probe.appDeltaSha256;
+          if (probe.sha256Extra) {
+            best.sha256Map = { ...(best.sha256Map || {}), ...probe.sha256Extra };
+          }
+          const verifyUrl = updateMode === "hot" && appDeltaUrl ? appDeltaUrl : best.downloadUrl;
+          readyToApply =
+            rolloutGate.allowed &&
+            !circuit.blocked &&
+            this.hasVerifiedFullInstaller(best.latestVersion, verifyUrl, best.sha256Map);
         }
         if (_downloadSessionId > 0 && _downloadSessionId !== this._downloadSessionId) {
           if (this.updateInfo.checking) {
@@ -1547,15 +1826,20 @@ class RuntimeManager extends EventEmitter {
           releaseUrl: best.releasePage || DEFAULT_RELEASE_URL,
           uiLanguage: this.settings.language || "auto",
         });
+        const sameReadyVersion =
+          readyToApply &&
+          this.updateInfo.latestVersion === best.latestVersion &&
+          Boolean(this.updateInfo.readySinceAt);
         this.updateInfo = {
           ...this.updateInfo,
           currentVersion: this.appVersion,
           latestVersion: hasUpdate ? best.latestVersion : this.appVersion,
           hasUpdate,
           readyToApply,
+          readySinceAt: sameReadyVersion ? this.updateInfo.readySinceAt : readyToApply ? new Date().toISOString() : "",
           updateMode,
           updateType: updateMode === "hot" ? "hot" : "full",
-          requiresRestart: Boolean(hasUpdate && (updateMode !== "hot" || readyToApply)),
+          requiresRestart: Boolean(hasUpdate),
           summary: hasUpdate ? digest.summary : "",
           highlights: hasUpdate ? digest.highlights : [],
           urgency: hasUpdate ? digest.urgency : "normal",
@@ -1568,12 +1852,27 @@ class RuntimeManager extends EventEmitter {
           releaseTitle: best.releaseTitle || "",
           releasePage: best.releasePage,
           downloadUrl: best.downloadUrl,
+          appDeltaUrl,
+          appDeltaSha256,
+          appManifestUrl: best.appManifestUrl || "",
           checksumsUrl: best.checksumsUrl || "",
           sha256Map: best.sha256Map || {},
           stagedInstallerPath: readyToApply ? this.updateInfo.stagedInstallerPath : "",
           stagedAppBundlePath:
             readyToApply && this.isValidMacStagedBundle(this.updateInfo.stagedAppBundlePath)
               ? this.updateInfo.stagedAppBundlePath
+              : "",
+          stagedWinDirPath:
+            readyToApply && this.isValidWinStagedDir(this.updateInfo.stagedWinDirPath)
+              ? this.updateInfo.stagedWinDirPath
+              : "",
+          stagedExePath:
+            readyToApply && this.isValidWinStagedDir(this.updateInfo.stagedWinDirPath)
+              ? this.updateInfo.stagedExePath
+              : "",
+          stagedAppDirPath:
+            readyToApply && this.isValidStagedAppDir(this.updateInfo.stagedAppDirPath)
+              ? this.updateInfo.stagedAppDirPath
               : "",
           verifiedSha256: readyToApply ? this.updateInfo.verifiedSha256 : "",
           killSwitch: false,
@@ -1646,6 +1945,51 @@ class RuntimeManager extends EventEmitter {
   }
 
   async probeUpdateModeAndSize(cand) {
+    const manifestUrl = String(cand?.appManifestUrl || "").trim();
+    const deltaUrl = String(cand?.appDeltaZip || "").trim();
+    const trustedRe = this.getTrustedReleaseHostRegex();
+    if (manifestUrl && deltaUrl && trustedRe.test(manifestUrl) && trustedRe.test(deltaUrl)) {
+      try {
+        let manifest = null;
+        if (this.probeAppManifestFn) {
+          manifest = await this.probeAppManifestFn(manifestUrl, cand);
+        } else {
+          const fetched = await this.fetchBufferWithRetry(manifestUrl, {
+            accept: "application/json",
+            timeoutMs: 3500,
+          });
+          if (fetched.ok && fetched.buffer) {
+            manifest = JSON.parse(fetched.buffer.toString("utf8"));
+          }
+        }
+        const curAbi = this.getRuntimeAbi();
+        const remoteVer = String(manifest?.version || "").replace(/^v/i, "").trim();
+        const targetVer = String(cand?.latestVersion || "").replace(/^v/i, "").trim();
+        const manifestSha = String(manifest?.sha256 || "").trim().toLowerCase();
+        const manifestSize = Number(manifest?.size || 0);
+        if (
+          manifest &&
+          manifest.runtimeAbi &&
+          curAbi &&
+          manifest.runtimeAbi === curAbi &&
+          remoteVer &&
+          targetVer &&
+          compareSemverStrict(remoteVer, targetVer) === 0 &&
+          /^[0-9a-f]{64}$/.test(manifestSha) &&
+          manifestSize > 0
+        ) {
+          const deltaBase = path.basename(new URL(deltaUrl).pathname);
+          return {
+            updateMode: "hot",
+            expectedBytes: manifestSize,
+            appDeltaUrl: deltaUrl,
+            appDeltaSha256: manifestSha,
+            sha256Extra: { [deltaBase]: manifestSha },
+          };
+        }
+      } catch {}
+    }
+
     const dlUrl = String(cand?.downloadUrl || "").trim();
     const cachedBytes = Number(cand?.expectedBytes || 0);
     const expectedBytes =
@@ -1711,7 +2055,7 @@ class RuntimeManager extends EventEmitter {
     const dirs = Array.isArray(scanDirs)
       ? Array.from(new Set(scanDirs.filter(Boolean)))
       : Array.from(new Set([this.downloadsDir, os.tmpdir()].filter(Boolean)));
-    const installerRe = /^LocalMCP-.*(?:\.msi|\.exe|\.dmg|-portable\.zip|-mac-arm64\.zip)$/i;
+    const installerRe = /^LocalMCP-.*(?:\.msi|\.exe|\.dmg|-portable\.zip|-mac-arm64\.zip|-app\.zip)$/i;
     const versionRe = /^LocalMCP-v?(\d+\.\d+\.\d+)(?:-|\.)/i;
     const removed = [];
     const kept = [];
@@ -1854,7 +2198,7 @@ class RuntimeManager extends EventEmitter {
     throw lastErr || new Error("Network error");
   }
 
-  async prepareFullUpdateIfCompatible({ silent = false, force = false } = {}) {
+  async prepareFullUpdateIfCompatible({ silent = false, force = false, forceFull = false } = {}) {
     if (!this.isBundled || this.mode === "dev") {
       return { mode: "skipped", reason: "dev_mode" };
     }
@@ -1875,11 +2219,11 @@ class RuntimeManager extends EventEmitter {
       }
     }
     if (this.isDownloadActive()) {
-      const prep = await this.downloadAndPrepareUpdate({ force });
+      const prep = await this.downloadAndPrepareUpdate({ force, forceFull });
       if (prep?.cancelled) {
         return { mode: "cancelled", prep };
       }
-      return { mode: "full", prep };
+      return { mode: prep?.updateMode || "full", prep };
     }
     if (!this.updateInfo.hasUpdate || !this.updateInfo.latestVersion) {
       await this.checkForUpdates({ silent, force });
@@ -1900,11 +2244,11 @@ class RuntimeManager extends EventEmitter {
       }
     }
     try {
-      const prep = await this.downloadAndPrepareUpdate({ force });
+      const prep = await this.downloadAndPrepareUpdate({ force, forceFull });
       if (prep?.cancelled) {
         return { mode: "cancelled", prep };
       }
-      return { mode: "full", prep };
+      return { mode: prep?.updateMode || "full", prep };
     } catch (err) {
       if (silent && !force && this.updateInfo.latestVersion) {
         recordUpdateApplyFailure(
@@ -1917,7 +2261,130 @@ class RuntimeManager extends EventEmitter {
     }
   }
 
-  downloadAndPrepareUpdate({ force = false } = {}) {
+  async _finalizePreparedArchive({
+    useHotDelta = false,
+    activeUpdateMode = "full",
+    ext = "",
+    destPath = "",
+    verifiedPath = "",
+    rawUrl = "",
+    bytes = 0,
+    actualSha = "",
+    knownTotal = 0,
+    reused = false,
+    attempts = 0,
+    sessionAbortCtrl = null,
+    isSessionActive = () => true,
+    updateSessionInfo = () => false,
+  }) {
+    let stagedAppBundlePath = "";
+    let stagedWinDirPath = "";
+    let stagedExePath = "";
+    let stagedAppDirPath = "";
+    try {
+      fs.writeFileSync(
+        verifiedPath,
+        JSON.stringify({
+          version: this.updateInfo.latestVersion || "",
+          url: rawUrl,
+          bytes,
+          sha256: actualSha,
+          expectedShaVerified: true,
+          verifiedAt: new Date().toISOString(),
+        }),
+        "utf8"
+      );
+    } catch {}
+    if (useHotDelta && ext === ".zip" && this.enableAppDeltaPrestage) {
+      stagedAppDirPath = await this.ensureAppDeltaPrestaged({
+        zipPath: destPath,
+        verifiedPath,
+        version: this.updateInfo.latestVersion || "",
+        url: rawUrl,
+        bytes,
+        sha256: actualSha,
+        signal: sessionAbortCtrl?.signal || null,
+      });
+      if (!isSessionActive()) {
+        safeRemoveDirSync(this.resolveAppDeltaStageDir(this.updateInfo.latestVersion || ""));
+        return { ok: false, cancelled: true };
+      }
+    } else if (this.enableMacPrestage && ext === ".zip") {
+      stagedAppBundlePath = await this.ensureMacPrestagedApp({
+        zipPath: destPath,
+        verifiedPath,
+        version: this.updateInfo.latestVersion || "",
+        url: rawUrl,
+        bytes,
+        sha256: actualSha,
+        signal: sessionAbortCtrl?.signal || null,
+      });
+      if (!isSessionActive()) {
+        safeRemoveDirSync(this.macUpdateStageDir);
+        return { ok: false, cancelled: true };
+      }
+    } else if (this.enableWinPrestage && ext === ".zip") {
+      const winStaged = await this.ensureWinPrestagedDir({
+        zipPath: destPath,
+        verifiedPath,
+        version: this.updateInfo.latestVersion || "",
+        url: rawUrl,
+        bytes,
+        sha256: actualSha,
+        signal: sessionAbortCtrl?.signal || null,
+      });
+      stagedWinDirPath = winStaged.stagedRoot || "";
+      stagedExePath = winStaged.stagedExePath || "";
+      if (!isSessionActive()) {
+        safeRemoveDirSync(this.resolveWinFullStageDir(this.updateInfo.latestVersion || ""));
+        return { ok: false, cancelled: true };
+      }
+    }
+    const readyAt = this.updateInfo.readySinceAt || new Date().toISOString();
+    const effectiveTotal = knownTotal > 0 ? knownTotal : bytes;
+    if (
+      !updateSessionInfo({
+        updateMode: activeUpdateMode,
+        updateType: activeUpdateMode === "hot" ? "hot" : "full",
+        expectedBytes: effectiveTotal,
+        readyToApply: true,
+        readySinceAt: readyAt,
+        stagedInstallerPath: destPath,
+        stagedAppBundlePath,
+        stagedWinDirPath,
+        stagedExePath,
+        stagedAppDirPath,
+        verifiedSha256: actualSha,
+        downloading: false,
+        verifying: false,
+        retrying: false,
+        downloadProgress: 100,
+        downloadedBytes: bytes,
+        totalBytes: effectiveTotal,
+        error: "",
+      })
+    ) {
+      return { ok: false, cancelled: true };
+    }
+    this.saveCachedUpdateState();
+    this.emitState();
+    return {
+      ok: true,
+      updateMode: activeUpdateMode,
+      installerPath: destPath,
+      stagedAppBundlePath,
+      stagedWinDirPath,
+      stagedExePath,
+      stagedAppDirPath,
+      ext,
+      ...(reused ? { reused: true } : {}),
+      bytes,
+      sha256: actualSha,
+      ...(attempts ? { attempts } : {}),
+    };
+  }
+
+  downloadAndPrepareUpdate({ force = false, forceFull = false } = {}) {
     if (this._downloadInFlight) {
       return this._downloadInFlight;
     }
@@ -1941,6 +2408,7 @@ class RuntimeManager extends EventEmitter {
     let settled = null;
     run = this._runDownloadAndPrepareUpdate({
       force,
+      forceFull,
       sessionId,
       sessionAbortCtrl,
       prevSettled,
@@ -1966,6 +2434,7 @@ class RuntimeManager extends EventEmitter {
 
   async _runDownloadAndPrepareUpdate({
     force = false,
+    forceFull = false,
     sessionId = 0,
     sessionAbortCtrl = new AbortController(),
     prevSettled = null,
@@ -2016,14 +2485,16 @@ class RuntimeManager extends EventEmitter {
     if (this.updateInfo.killSwitch) {
       throw new Error("远程更新通道已临时暂停（killSwitch）");
     }
-    const rawUrl = String(this.updateInfo.downloadUrl || "").trim();
+    const useHotDelta = Boolean(!forceFull && this.updateInfo.updateMode === "hot" && this.updateInfo.appDeltaUrl);
+    const activeUpdateMode = useHotDelta ? "hot" : "full";
+    const rawUrl = String((useHotDelta ? this.updateInfo.appDeltaUrl : this.updateInfo.downloadUrl) || "").trim();
     const trustedHostRe = this.getTrustedReleaseHostRegex();
     if (!rawUrl || !trustedHostRe.test(rawUrl)) {
       throw new Error("未获取到直连安装包地址，请在浏览器打开下载页");
     }
     const parsed = new URL(rawUrl);
     const baseName =
-      path.basename(parsed.pathname) || `LocalMCP-${this.updateInfo.latestVersion || "latest"}-setup.exe`;
+      path.basename(parsed.pathname) || `LocalMCP-${this.updateInfo.latestVersion || "latest"}-win-x64-portable.zip`;
     const ext = path.extname(baseName).toLowerCase();
     if (![".exe", ".dmg", ".zip", ".msi"].includes(ext)) {
       throw new Error("当前更新链接为网页地址，请在浏览器打开下载");
@@ -2038,9 +2509,6 @@ class RuntimeManager extends EventEmitter {
     } else if (process.platform === "win32") {
       if (this.mode === "portable" && ext !== ".zip") {
         throw new Error("便携版仅支持 portable ZIP 更新包，已拒绝下载安装版");
-      }
-      if (this.mode === "installed" && ext === ".zip") {
-        throw new Error("安装版仅支持 MSI/EXE 安装包，已拒绝下载便携 ZIP");
       }
     }
 
@@ -2140,66 +2608,21 @@ class RuntimeManager extends EventEmitter {
         } else {
           fs.rmSync(partPath, { force: true });
           fs.rmSync(metaPath, { force: true });
-          let stagedAppBundlePath = "";
-          try {
-            fs.writeFileSync(
-              verifiedPath,
-              JSON.stringify({
-                version: this.updateInfo.latestVersion || "",
-                url: rawUrl,
-                bytes: destSize,
-                sha256: actualSha,
-                expectedShaVerified: true,
-                verifiedAt: new Date().toISOString(),
-              }),
-              "utf8"
-            );
-          } catch {}
-          if (this.enableMacPrestage && ext === ".zip") {
-            stagedAppBundlePath = await this.ensureMacPrestagedApp({
-              zipPath: destPath,
-              verifiedPath,
-              version: this.updateInfo.latestVersion || "",
-              url: rawUrl,
-              bytes: destSize,
-              sha256: actualSha,
-              signal: sessionAbortCtrl.signal,
-            });
-            if (!isSessionActive()) {
-              safeRemoveDirSync(this.macUpdateStageDir);
-              return { ok: false, cancelled: true };
-            }
-          }
-          if (
-            !updateSessionInfo({
-              updateMode: "full",
-              expectedBytes: knownTotal,
-              readyToApply: true,
-              stagedInstallerPath: destPath,
-              stagedAppBundlePath,
-              verifiedSha256: actualSha,
-              downloading: false,
-              verifying: false,
-              retrying: false,
-              downloadProgress: 100,
-              downloadedBytes: destSize,
-              totalBytes: knownTotal,
-              error: "",
-            })
-          ) {
-            return { ok: false, cancelled: true };
-          }
-          this.saveCachedUpdateState();
-          this.emitState();
-          return {
-            ok: true,
-            installerPath: destPath,
-            stagedAppBundlePath,
+          return await this._finalizePreparedArchive({
+            useHotDelta,
+            activeUpdateMode,
             ext,
-            reused: true,
+            destPath,
+            verifiedPath,
+            rawUrl,
             bytes: destSize,
-            sha256: actualSha,
-          };
+            actualSha,
+            knownTotal,
+            reused: true,
+            sessionAbortCtrl,
+            isSessionActive,
+            updateSessionInfo,
+          });
         }
       }
     }
@@ -2221,7 +2644,7 @@ class RuntimeManager extends EventEmitter {
 
     if (
       !updateSessionInfo({
-        updateMode: "full",
+        updateMode: activeUpdateMode,
         expectedBytes: initialTotal,
         downloading: true,
         retrying: false,
@@ -2355,7 +2778,7 @@ class RuntimeManager extends EventEmitter {
           const startPct = knownTotal > 0 ? Math.min(99, Math.floor((received / knownTotal) * 100)) : 0;
           if (
             !updateSessionInfo({
-              updateMode: "full",
+              updateMode: activeUpdateMode,
               expectedBytes: knownTotal || this.updateInfo.expectedBytes,
               downloading: true,
               retrying: false,
@@ -2445,7 +2868,7 @@ class RuntimeManager extends EventEmitter {
                     lastEmitAt = now;
                     if (
                       updateSessionInfo({
-                        updateMode: "full",
+                        updateMode: activeUpdateMode,
                         ...(knownTotal > 0 ? { expectedBytes: knownTotal } : {}),
                         downloading: true,
                         retrying: false,
@@ -2572,66 +2995,21 @@ class RuntimeManager extends EventEmitter {
         );
       }
 
-      let stagedAppBundlePath = "";
-      try {
-        fs.writeFileSync(
-          verifiedPath,
-          JSON.stringify({
-            version: this.updateInfo.latestVersion || "",
-            url: rawUrl,
-            bytes: finalSize,
-            sha256: actualSha,
-            expectedShaVerified: true,
-            verifiedAt: new Date().toISOString(),
-          }),
-          "utf8"
-        );
-      } catch {}
-
-      if (this.enableMacPrestage && ext === ".zip") {
-        stagedAppBundlePath = await this.ensureMacPrestagedApp({
-          zipPath: destPath,
-          verifiedPath,
-          version: this.updateInfo.latestVersion || "",
-          url: rawUrl,
-          bytes: finalSize,
-          sha256: actualSha,
-          signal: sessionAbortCtrl.signal,
-        });
-        if (!isSessionActive()) {
-          safeRemoveDirSync(this.macUpdateStageDir);
-          return { ok: false, cancelled: true };
-        }
-      }
-
-      if (
-        !updateSessionInfo({
-          readyToApply: true,
-          stagedInstallerPath: destPath,
-          stagedAppBundlePath,
-          verifiedSha256: actualSha,
-          downloading: false,
-          verifying: false,
-          retrying: false,
-          downloadProgress: 100,
-          downloadedBytes: finalSize,
-          totalBytes: finalSize,
-          error: "",
-        })
-      ) {
-        return { ok: false, cancelled: true };
-      }
-      this.saveCachedUpdateState();
-      this.emitState();
-      return {
-        ok: true,
-        installerPath: destPath,
-        stagedAppBundlePath,
+      return await this._finalizePreparedArchive({
+        useHotDelta,
+        activeUpdateMode,
         ext,
+        destPath,
+        verifiedPath,
+        rawUrl,
         bytes: finalSize,
-        sha256: actualSha,
+        actualSha,
+        knownTotal: finalSize,
         attempts: attemptsUsed,
-      };
+        sessionAbortCtrl,
+        isSessionActive,
+        updateSessionInfo,
+      });
     } catch (err) {
       if (!isSessionActive()) {
         safeRemoveDirSync(this.macUpdateStageDir);
@@ -2646,7 +3024,11 @@ class RuntimeManager extends EventEmitter {
       if (
         updateSessionInfo({
           readyToApply: false,
+          readySinceAt: "",
           stagedAppBundlePath: "",
+          stagedWinDirPath: "",
+          stagedExePath: "",
+          stagedAppDirPath: "",
           downloading: false,
           verifying: false,
           retrying: false,
@@ -7799,6 +8181,9 @@ class RuntimeManager extends EventEmitter {
 
   async dispose() {
     this.disposed = true;
+    try {
+      flushUiEngagement({ artifactDir: this.artifactDir, dataDir: this.dataDir });
+    } catch {}
     this._downloadSessionId = 0;
     this._downloadInFlight = null;
     if (this._downloadAbortController && !this._downloadAbortController.signal.aborted) {

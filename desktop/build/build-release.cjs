@@ -7,6 +7,8 @@ const rceditMod = require("rcedit");
 const { buildWindowsIcon } = require("./build-ico.cjs");
 const { ensureMsiAssets } = require("./build-msi-assets.cjs");
 const {
+  buildBundledPackageManifest,
+  copyPackagedMetaFiles,
   ensureCloudflaredBinary,
   ensureCuaDriverBinaries,
   ensureEverythingBinary,
@@ -405,24 +407,9 @@ async function buildBaseUnpacked(targetDir, { portable, icoPath }) {
   const appResDir = path.join(targetDir, "resources", "app");
   fs.mkdirSync(path.join(appResDir, "desktop"), { recursive: true });
 
-  const rootPkg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, "package.json"), "utf8"));
-  const prodPkg = {
-    name: "local-mcp",
-    productName: DISPLAY_NAME,
-    version: PKG_VERSION,
-    license: rootPkg.license || "Apache-2.0",
-    type: "module",
-    main: "desktop/main.cjs",
-    dependencies: { ...rootPkg.dependencies },
-  };
-  delete prodPkg.dependencies.cloudflared;
+  const { prodPkg } = buildBundledPackageManifest({ rootDir: ROOT_DIR, productName: DISPLAY_NAME });
   fs.writeFileSync(path.join(appResDir, "package.json"), JSON.stringify(prodPkg, null, 2), "utf8");
-  for (const legalFile of ["LICENSE", "NOTICE"]) {
-    const legalSrc = path.join(ROOT_DIR, legalFile);
-    if (fs.existsSync(legalSrc)) {
-      fs.copyFileSync(legalSrc, path.join(appResDir, legalFile));
-    }
-  }
+  copyPackagedMetaFiles(ROOT_DIR, appResDir);
 
   for (const rel of [
     "desktop/main.cjs",

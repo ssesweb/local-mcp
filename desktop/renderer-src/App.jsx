@@ -1875,7 +1875,9 @@ export default function App() {
   }, []);
 
   const [toasts, setToasts] = useState([]);
+  const [applyingCutoverVer, setApplyingCutoverVer] = useState("");
   const lastPhaseRef = useRef("idle");
+  const arrivedToastShownRef = useRef("");
   const stageRef = useRef(null);
   const crosshairXRef = useRef(null);
   const crosshairYRef = useRef(null);
@@ -2308,6 +2310,17 @@ export default function App() {
     document.documentElement.lang = resolvedLang === "zh" ? "zh-CN" : resolvedLang;
   }, [resolvedLang]);
 
+  const showArrivalToastForState = (snap) => {
+    const arrivedVer = String(
+      snap?.updateInfo?.justUpdated?.version || snap?.justUpdated?.version || ""
+    ).trim();
+    if (!arrivedVer || arrivedToastShownRef.current === arrivedVer) return;
+    arrivedToastShownRef.current = arrivedVer;
+    const snapCopy = getUiCopy(snap?.settings?.language || langPref || "auto");
+    const tpl = snapCopy?.desktop?.about?.postUpdateArrivedToast || "Updated to v{ver}";
+    pushToast(tpl.replace("{ver}", arrivedVer), false, 3600);
+  };
+
   useEffect(() => {
     if (!api) return undefined;
     let mounted = true;
@@ -2324,6 +2337,7 @@ export default function App() {
         const initFrp = frpFromSettings(initState.settings);
         lastSyncedFrpRef.current = initFrp;
         setFrpDraft(initFrp);
+        showArrivalToastForState(initState);
       })
       .catch(() => {});
 
@@ -2345,6 +2359,7 @@ export default function App() {
       setState(next);
       syncFrpDraftFromSettings(next?.settings);
       if (next.phase !== "connected") setRemoteQrOpen(false);
+      showArrivalToastForState(next);
       if (becameConnected) {
         const nextCopy = getUiCopy(next?.settings?.language || "auto");
         const isLocalConn = next?.settings?.connectionMode === "local";
@@ -5508,9 +5523,15 @@ export default function App() {
                                     );
                                   } else if (res?.inPlace) {
                                     pushToast(dCopy.about.inPlaceUpdatedToast.replace("{ver}", res.version));
-                                  } else if (res?.hotApplied) {
+                                  } else if (res?.hotApplied || res?.fastSwap) {
+                                    setApplyingCutoverVer(
+                                      String(state.updateInfo?.latestVersion || state.appVersion || "")
+                                    );
                                     pushToast(dCopy.about.restartingToast);
                                   } else if (res?.launchedInstaller) {
+                                    setApplyingCutoverVer(
+                                      String(state.updateInfo?.latestVersion || state.appVersion || "")
+                                    );
                                     pushToast(
                                       res?.silent
                                         ? dCopy.about.silentInstallingToast
@@ -5643,7 +5664,7 @@ export default function App() {
                           <div className="flex items-center justify-between gap-3 text-[13px]">
                             <span className="font-mono text-foreground">
                               {state.updateInfo.verifying
-                                ? dCopy.about.verifyingStatus
+                                ? dCopy.about.precheckStatus || dCopy.about.verifyingStatus
                                 : state.updateInfo.retrying
                                 ? dCopy.about.retryingStatus
                                 : dCopy.about.downloadingStatus}
@@ -5658,17 +5679,20 @@ export default function App() {
                                 : `${state.updateInfo.downloadProgress || 0}%`}
                             </span>
                           </div>
-                          <div className="h-1.5 w-full overflow-hidden rounded-[1px] bg-muted">
-                            <div
-                              className="h-full bg-[var(--hg-accent)] transition-[width] duration-150"
-                              style={{
-                                width: `${
-                                  state.updateInfo.verifying
-                                    ? 100
-                                    : Math.max(0, Math.min(100, Number(state.updateInfo.downloadProgress) || 0))
-                                }%`,
-                              }}
-                            />
+                          <div className="h-1.5 w-full overflow-hidden rounded-[2px] bg-muted">
+                            {state.updateInfo.verifying ? (
+                              <div className="hg-progress-indeterminate h-full w-full" />
+                            ) : (
+                              <div
+                                className="hg-progress-flow h-full bg-[var(--hg-accent)] transition-[width] duration-150"
+                                style={{
+                                  width: `${Math.max(
+                                    0,
+                                    Math.min(100, Number(state.updateInfo.downloadProgress) || 0)
+                                  )}%`,
+                                }}
+                              />
+                            )}
                           </div>
                         </div>
                       )}
@@ -6816,6 +6840,38 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {(state?.updateInfo?.applying || Boolean(applyingCutoverVer)) && (() => {
+        const cutoverVer = String(
+          state?.updateInfo?.applyingVersion ||
+            applyingCutoverVer ||
+            state?.updateInfo?.latestVersion ||
+            state?.appVersion ||
+            ""
+        ).trim();
+        const isHotOverlay = state?.updateInfo?.updateMode === "hot";
+        const tpl = isHotOverlay
+          ? dCopy.about.applyingOverlayHotTitle || dCopy.about.applyingOverlayTitle
+          : dCopy.about.applyingOverlayTitle;
+        return (
+          <div
+            data-cutover-overlay="true"
+            className="hg-modal-backdrop fixed inset-0 z-50 flex items-center justify-center bg-black/55"
+            role="status"
+            aria-live="polite"
+          >
+            <div className="hg-modal-card flex w-[320px] flex-col gap-3 rounded-[3px] border border-border border-t-2 border-t-[var(--hg-accent)] bg-card px-5 py-4 shadow-md">
+              <div className="flex items-center gap-2.5 text-[14px] font-medium text-foreground">
+                <RefreshCw size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className={`${ICON_CLS.sm} shrink-0 animate-spin text-[var(--hg-accent)]`} />
+                <span className="truncate">{String(tpl || "").replace("{ver}", cutoverVer)}</span>
+              </div>
+              <div className="h-1.5 w-full overflow-hidden rounded-[2px] bg-muted">
+                <div className="hg-progress-indeterminate h-full w-full" />
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       <div
         className="pointer-events-none fixed right-4 bottom-5 z-50 flex flex-col items-end gap-2"

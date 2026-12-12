@@ -21,6 +21,7 @@ import {
   findNewestGlobFile,
   guardMacAppQuarantine,
   inspectMacAppQuarantine,
+  isMacQuarantineUserApproved,
   isUuid,
   resolveCwdPath,
 } from "../../src/agents/providers/bin-resolve.js";
@@ -207,6 +208,30 @@ test("bin-resolve macOS quarantine inspection, error construction, and CUA fallb
   });
   assert.equal(hit.quarantined, true);
   assert.equal(hit.appBundlePath, "/Applications/DeepSeek Harness.app");
+
+  assert.equal(isMacQuarantineUserApproved("03c1;6b03980f;Chrome;11111111-1111-1111-1111-111111111111"), true);
+  assert.equal(isMacQuarantineUserApproved("00c1;6b03980f;Safari;UUID"), true);
+  assert.equal(isMacQuarantineUserApproved("0081;6b03980f;Chrome;UUID"), false);
+  assert.equal(isMacQuarantineUserApproved("0381;6b03980f;Chrome;UUID"), false);
+  assert.equal(isMacQuarantineUserApproved(""), false);
+
+  const approved = inspectMacAppQuarantine("/Applications/Antigravity.app/Contents/Resources/app/bin/antigravity", {
+    platform: "darwin",
+    execFileSyncFn: (_cmd, args) => {
+      if (args[2] === "/Applications/Antigravity.app") return "03c1;6b03980f;Chrome;UUID\n";
+      throw new Error("missing");
+    },
+  });
+  assert.equal(approved.quarantined, false);
+  assert.equal(approved.appBundlePath, "/Applications/Antigravity.app");
+
+  for (const unapprovedAttr of ["0081;6b03980f;Chrome;UUID\n", "0381;6b03980f;Chrome;UUID\n"]) {
+    const blocked = inspectMacAppQuarantine("/Applications/Antigravity.app/Contents/Resources/app/bin/antigravity", {
+      platform: "darwin",
+      execFileSyncFn: () => unapprovedAttr,
+    });
+    assert.equal(blocked.quarantined, true);
+  }
 
   const err = createMacQuarantineError({
     engine: "codex",

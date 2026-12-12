@@ -3,7 +3,12 @@
 const { execFileSync, execSync, spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
-const { ensureCloudflaredBinary, ensureCuaDriverBinaries } = require("./release-bins.cjs");
+const {
+  buildBundledPackageManifest,
+  copyPackagedMetaFiles,
+  ensureCloudflaredBinary,
+  ensureCuaDriverBinaries,
+} = require("./release-bins.cjs");
 const { createMacDmgBackgroundPng, createMacDmgInstallHelperHtml } = require("./dmg-guide-gen.cjs");
 
 const ROOT_DIR = path.resolve(__dirname, "..", "..");
@@ -74,24 +79,9 @@ async function main() {
   fs.mkdirSync(binDir, { recursive: true });
 
   try {
-    const rootPkg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, "package.json"), "utf8"));
-    const prodPkg = {
-      name: "local-mcp",
-      productName: ASCII_NAME,
-      version: PKG_VERSION,
-      license: rootPkg.license || "Apache-2.0",
-      type: "module",
-      main: "desktop/main.cjs",
-      dependencies: { ...rootPkg.dependencies },
-    };
-    delete prodPkg.dependencies.cloudflared;
+    const { prodPkg } = buildBundledPackageManifest({ rootDir: ROOT_DIR, productName: ASCII_NAME });
     fs.writeFileSync(path.join(stageDir, "package.json"), JSON.stringify(prodPkg, null, 2), "utf8");
-    for (const legalFile of ["LICENSE", "NOTICE"]) {
-      const legalSrc = path.join(ROOT_DIR, legalFile);
-      if (fs.existsSync(legalSrc)) {
-        fs.copyFileSync(legalSrc, path.join(stageDir, legalFile));
-      }
-    }
+    copyPackagedMetaFiles(ROOT_DIR, stageDir);
 
     for (const rel of [
       "desktop/main.cjs",

@@ -493,11 +493,79 @@ async function ensureEverythingBinary({
   return { exePath, licensePath };
 }
 
+/**
+ * Return pinned runtime binary versions stamped into bundled package.json and app-delta manifest.
+ */
+function getPackagedBinVersions() {
+  return {
+    cloudflared: String(CLOUDFLARED_VERSION || ""),
+    cuaDriver: String(CUA_DRIVER_VERSION || ""),
+    everything: String(EVERYTHING_VERSION || ""),
+  };
+}
+
+/**
+ * Resolve packaged Electron major version from installed electron package or root devDependencies.
+ */
+function resolvePackagedElectronVersion(rootDir) {
+  try {
+    const elPkg = JSON.parse(fs.readFileSync(path.join(rootDir, "node_modules", "electron", "package.json"), "utf8"));
+    if (elPkg?.version) return String(elPkg.version).replace(/^[^\d]*/, "");
+  } catch {}
+  try {
+    const rootPkg = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf8"));
+    if (rootPkg?.devDependencies?.electron) {
+      return String(rootPkg.devDependencies.electron).replace(/^[^\d]*/, "");
+    }
+  } catch {}
+  return "0";
+}
+
+/**
+ * Build normalized production package.json metadata shared by full installers and App-Layer delta zips.
+ */
+function buildBundledPackageManifest({ rootDir, productName = "LocalMCP", electronVersion = "" } = {}) {
+  const rootPkg = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf8"));
+  const resolvedElectron = String(electronVersion || resolvePackagedElectronVersion(rootDir) || "0").replace(/^[^\d]*/, "");
+  const electronMajor = resolvedElectron.split(".")[0] || "0";
+  const prodPkg = {
+    name: "local-mcp",
+    productName,
+    version: rootPkg.version || "0.0.2",
+    license: rootPkg.license || "Apache-2.0",
+    type: "module",
+    main: "desktop/main.cjs",
+    dependencies: { ...rootPkg.dependencies },
+    localmcpRuntime: {
+      electronMajor,
+      bins: getPackagedBinVersions(),
+    },
+  };
+  delete prodPkg.dependencies.cloudflared;
+  return { prodPkg, electronVersion: resolvedElectron, electronMajor };
+}
+
+/**
+ * Copy non-secret bundle metadata files (LICENSE, NOTICE, version.json) into a packaged app directory.
+ */
+function copyPackagedMetaFiles(rootDir, destAppDir) {
+  for (const metaFile of ["LICENSE", "NOTICE", "version.json"]) {
+    const src = path.join(rootDir, metaFile);
+    if (fs.existsSync(src)) {
+      fs.copyFileSync(src, path.join(destAppDir, metaFile));
+    }
+  }
+}
+
 module.exports = {
   CLOUDFLARED_VERSION,
   CUA_DRIVER_VERSION,
   EVERYTHING_VERSION,
   FRP_VERSION,
+  getPackagedBinVersions,
+  resolvePackagedElectronVersion,
+  buildBundledPackageManifest,
+  copyPackagedMetaFiles,
   ensureCloudflaredBinary,
   ensureCuaDriverBinaries,
   ensureEverythingBinary,

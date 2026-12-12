@@ -271,6 +271,20 @@ export function extractMacAppBundlePath(targetPath) {
   return "";
 }
 
+const QTN_FLAG_USER_APPROVED = 0x0040;
+
+/**
+ * Return true when a macOS com.apple.quarantine attribute carries QTN_FLAG_USER_APPROVED (0x0040).
+ */
+export function isMacQuarantineUserApproved(attrValue) {
+  const raw = String(attrValue || "").trim();
+  if (!raw) return false;
+  const hexToken = raw.split(";")[0].trim();
+  if (!/^[0-9a-f]+$/i.test(hexToken)) return false;
+  const flags = parseInt(hexToken, 16);
+  return Number.isFinite(flags) && (flags & QTN_FLAG_USER_APPROVED) !== 0;
+}
+
 export function inspectMacAppQuarantine(
   binPath,
   { platform = PLATFORM, execFileSyncFn = execFileSync } = {}
@@ -283,6 +297,7 @@ export function inspectMacAppQuarantine(
     return { quarantined: false, appBundlePath: "", matchedPath: "", attrValue: "" };
   }
   const targets = Array.from(new Set([appBundlePath, String(binPath).trim()].filter(Boolean)));
+  let approvedAttrValue = "";
   for (const target of targets) {
     try {
       const out = execFileSyncFn("/usr/bin/xattr", ["-p", "com.apple.quarantine", target], {
@@ -292,18 +307,21 @@ export function inspectMacAppQuarantine(
       });
       const attrValue = String(out ?? "").trim();
       if (attrValue) {
-        return {
-          quarantined: true,
-          appBundlePath,
-          matchedPath: target,
-          attrValue,
-        };
+        if (!isMacQuarantineUserApproved(attrValue)) {
+          return {
+            quarantined: true,
+            appBundlePath,
+            matchedPath: target,
+            attrValue,
+          };
+        }
+        approvedAttrValue = approvedAttrValue || attrValue;
       }
     } catch {
       // No com.apple.quarantine xattr on this path; check next target.
     }
   }
-  return { quarantined: false, appBundlePath, matchedPath: "", attrValue: "" };
+  return { quarantined: false, appBundlePath, matchedPath: "", attrValue: approvedAttrValue };
 }
 
 export function createMacQuarantineError({ engine = "", bin = "", appBundlePath = "" } = {}) {
