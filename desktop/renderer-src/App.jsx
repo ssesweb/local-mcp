@@ -53,7 +53,13 @@ import {
   ICON_STROKE_BRAND,
   ICON_STROKE_CHECK,
 } from "@/lib/icons";
-import { getUiCopy, pickLocalizedNotes, resolveUiLocale } from "../../src/ui/copy.js";
+import {
+  getUiCopy,
+  isPlaceholderModelName,
+  pickLocalizedNotes,
+  resolveAgentAvailabilityHint,
+  resolveUiLocale,
+} from "../../src/ui/copy.js";
 import { renderQrSvg } from "../../src/ui/qr.js";
 
 const VERNIER_TICKS = Array.from({ length: 60 }, (_, i) => i);
@@ -633,7 +639,7 @@ function LibraryPage({
       const next = await api.invoke("setSessionEngineEnabled", { engine: row.engine, enabled: checked });
       setLibrary(next);
       const tpl = checked ? libCopy.sessionEnabledToast : libCopy.sessionDisabledToast;
-      pushToast?.((tpl || "{name}").replace("{name}", row.label));
+      pushToast?.((tpl || "{name}").replace("{name}", getScopeDisplayName(row) || row.label));
     } catch (err) {
       setError(err.message || String(err));
     } finally {
@@ -789,14 +795,28 @@ function LibraryPage({
     return new Set((primaryDir?.skills || []).map((s) => s.name));
   }, [library?.directories, library?.activeDirectory?.id]);
 
+  const resolveCatalogLabel = useCallback(
+    (row) => {
+      if (!row) return "";
+      if (row.id === "custom") {
+        return getPathBasename(row.skillDir) || engineNames.custom || row.label;
+      }
+      const engKey = String(row.engine || "").trim().toLowerCase();
+      const idKey = String(row.id || "").trim().toLowerCase();
+      return (engKey && engineNames[engKey]) || (idKey && engineNames[idKey]) || row.label || engKey || idKey;
+    },
+    [engineNames]
+  );
+
   const activeDirDisplayName = useMemo(() => {
     const ad = library?.activeDirectory;
     if (!ad) return "";
     if (ad.id === "custom") {
-      return getPathBasename(ad.path) || ad.label || "";
+      return getPathBasename(ad.path) || engineNames.custom || ad.label || "";
     }
-    return ad.label || "";
-  }, [library?.activeDirectory]);
+    const idKey = String(ad.id || "").trim().toLowerCase();
+    return (idKey && engineNames[idKey]) || ad.label || "";
+  }, [library?.activeDirectory, engineNames]);
 
   const scopeRows = useMemo(
     () =>
@@ -806,13 +826,7 @@ function LibraryPage({
     [catalogRows]
   );
 
-  const getScopeDisplayName = (row) => {
-    if (!row) return "";
-    if (row.id === "custom") {
-      return getPathBasename(row.skillDir) || row.label;
-    }
-    return row.label;
-  };
+  const getScopeDisplayName = (row) => resolveCatalogLabel(row);
 
   const scopeTabs = useMemo(() => {
     const tabs = [
@@ -885,9 +899,9 @@ function LibraryPage({
   const quotaModels = useMemo(() => {
     if (!isAgentsPage || !Array.isArray(quotaData?.engines)) return [];
     return quotaData.engines.map((item) =>
-      mapEngineQuotaToRingModel(item, { sessionCopy, libCopy, engineNames })
+      mapEngineQuotaToRingModel(item, { sessionCopy, libCopy, engineNames, uiLocale })
     );
-  }, [isAgentsPage, quotaData?.engines, sessionCopy, libCopy, engineNames]);
+  }, [isAgentsPage, quotaData?.engines, sessionCopy, libCopy, engineNames, uiLocale]);
 
   const quotaTimeLabel = useMemo(() => {
     const raw = quotaData?.generatedAt;
@@ -1013,7 +1027,7 @@ function LibraryPage({
                           isMissing ? "text-muted-foreground" : "text-foreground"
                         }`}
                       >
-                        {row.label}
+                        {resolveCatalogLabel(row)}
                       </span>
                     </div>
 
@@ -1059,7 +1073,7 @@ function LibraryPage({
                           ? "text-muted-foreground"
                           : "text-foreground"
                       }`}
-                      title={row.agentNextStep || row.acpCommand || ""}
+                      title={resolveAgentAvailabilityHint(row, uiLocale) || row.acpCommand || ""}
                     >
                       {row.skillDir ? `${countText} / ${statusText}` : statusText}
                     </span>
@@ -1186,9 +1200,11 @@ function LibraryPage({
                               {m.planType}
                             </span>
                           ) : null}
-                          {m.creditsBalance ? (
+                          {m.creditsBalance && (m.mode === "layered" || m.centerPrimary !== m.creditsBalance) ? (
                             <span className="shrink-0 font-mono text-[13px] text-muted-foreground tabular-nums">
-                              {`${sessionCopy.quotaCredits || "额度点"} ${m.creditsBalance}`}
+                              {/^[¥$€£]/.test(m.creditsBalance)
+                                ? m.creditsBalance
+                                : `${sessionCopy.quotaCredits || "额度点"} ${m.creditsBalance}`}
                             </span>
                           ) : null}
                         </div>
@@ -1236,7 +1252,7 @@ function LibraryPage({
                                     <div className="flex shrink-0 items-center gap-2 font-mono tabular-nums">
                                       {tier.resetAt ? (
                                         <span className="text-[13px] text-muted-foreground">
-                                          {formatResetCompact(tier.resetAt)}
+                                          {formatResetCompact(tier.resetAt, uiLocale)}
                                         </span>
                                       ) : null}
                                       <span className="text-[13.5px] font-semibold text-foreground">
@@ -1332,7 +1348,7 @@ function LibraryPage({
                         <span>
                           {`${sessionCopy.quotaRecentSessions || "近期会话"} ${m.usage.sessionCount}`}
                         </span>
-                        {m.usage.latestModel ? (
+                        {m.usage.latestModel && !isPlaceholderModelName(m.usage.latestModel) ? (
                           <span className="max-w-[180px] truncate" title={m.usage.latestModel}>
                             {m.usage.latestModel}
                           </span>
@@ -1401,10 +1417,7 @@ function LibraryPage({
                       <div className="max-h-72 divide-y divide-border overflow-y-auto">
                         {discoveredDirs.map((dirItem) => {
                           const isCurrent = dirItem.id === library?.activeDirectory?.id;
-                          const dirTitle =
-                            dirItem.id === "custom"
-                              ? getPathBasename(dirItem.path) || dirItem.label
-                              : dirItem.label;
+                          const dirTitle = getScopeDisplayName(dirItem);
                           return (
                             <div
                               key={dirItem.id}
@@ -3925,6 +3938,8 @@ export default function App() {
                   section="skills"
                   initialScope={skillScopeJump}
                   libCopy={dCopy.library}
+                  sessionCopy={UI_COPY.session}
+                  engineNames={UI_COPY.engines}
                   uiLocale={resolvedLang}
                   pushToast={pushToast}
                   onRefreshGuidePreview={refreshGuidePreview}
@@ -3936,6 +3951,8 @@ export default function App() {
                   key="library-packs"
                   section="packs"
                   libCopy={dCopy.library}
+                  sessionCopy={UI_COPY.session}
+                  engineNames={UI_COPY.engines}
                   uiLocale={resolvedLang}
                   pushToast={pushToast}
                 />

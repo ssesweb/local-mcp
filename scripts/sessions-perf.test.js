@@ -1886,10 +1886,22 @@ test("unified layered quota ring mapper handles multi-layer pools, severity colo
   assert.equal(codexModel.mode, "layered");
   assert.equal(codexModel.layers.length, 2);
   assert.equal(codexModel.centerPrimary, "28%");
-  assert.equal(codexModel.centerSecondary, "5h");
+  assert.equal(codexModel.centerSecondary, "5小时");
   assert.equal(codexModel.layers[0].tone, "warn");
   assert.equal(codexModel.layers[1].tone, "ok");
   assert.ok(codexModel.layers[0].r > codexModel.layers[1].r);
+
+  const codexEnModel = mapEngineQuotaToRingModel(
+    {
+      engine: "codex",
+      quotaSupported: true,
+      quotaStatus: "ok",
+      planType: "plus",
+      buckets: [{ id: "p", window: "5h", remainingPercent: 28, usedPercent: 72 }],
+    },
+    { engineNames: { codex: "Codex" }, uiLocale: "en" }
+  );
+  assert.equal(codexEnModel.centerSecondary, "5h");
 
   // 2. Antigravity multi-pool caps concentric rings at 4 and tracks extraTierCount
   const agModel = mapEngineQuotaToRingModel({
@@ -2200,4 +2212,408 @@ test("mesh.mjs multi-target collab parsing, antigravity outboundCollabHints, tur
   assert.equal(detailCollabs.length, 3);
   const stepDetail = ctl.getSessionStepDetail(`antigravity:${agCoordSid}`, detailCollabs[1].stepId);
   assert.ok(stepDetail?.step?.events?.[0]?.inputPreview?.includes("通知B"));
+});
+
+test("Antigravity GetUserStatus direct RPC, GetCommandModelConfigs fallback, and agy CLI synergy", async (t) => {
+  const { collectAntigravityQuota } = await import("../src/ui/engine-quota.js");
+  const { createServer: createHttpServer } = await import("node:http");
+
+  const home = await realpath(await temporary(t));
+  const daemonDir = path.join(home, ".gemini", "antigravity", "daemon");
+  await mkdir(daemonDir, { recursive: true });
+
+  let useFallbackOnly = false;
+  const server = createHttpServer((req, res) => {
+    if (req.headers["x-codeium-csrf-token"] !== "test-csrf-token-ag") {
+      res.writeHead(403, { "content-type": "application/json" });
+      res.end(JSON.stringify({ code: "permission_denied" }));
+      return;
+    }
+    if (req.url?.endsWith("/GetUserStatus")) {
+      if (useFallbackOnly) {
+        res.writeHead(501, { "content-type": "application/json" });
+        res.end(JSON.stringify({ code: "unimplemented" }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          userStatus: {
+            planStatus: { planInfo: { planName: "Pro" } },
+            cascadeModelConfigData: {
+              clientModelConfigs: [
+                { label: "Gemini 4 Neon (High)", modelId: "gemini-4-neon-high", quotaInfo: { remainingFraction: 0.42, resetTime: "2026-12-14T01:22:04Z" } },
+                { label: "Orchestrator (Neon)", modelId: "gemini-pro-orchestrator-neon", quotaInfo: { remainingFraction: 0.42, resetTime: "2026-12-14T01:22:04Z" } },
+                { label: "Claude Sonnet 5.5 (High)", modelId: "claude-sonnet-5-5-high", quotaInfo: { remainingFraction: 0.9, resetTime: "2026-12-12T08:17:59Z" } },
+              ],
+            },
+          },
+        })
+      );
+      return;
+    }
+    if (req.url?.endsWith("/GetCommandModelConfigs")) {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          clientModelConfigs: [
+            { label: "Gemini 4 Carbon", modelId: "gemini-4-carbon", quotaInfo: { remainingFraction: 0.75, resetTime: "2026-12-14T01:00:00Z" } },
+          ],
+        })
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => {
+    server.closeAllConnections?.();
+    return new Promise((r) => server.close(() => r()));
+  });
+  const port = server.address().port;
+  await writeFile(
+    path.join(daemonDir, "hub_test.json"),
+    JSON.stringify({ pid: process.pid, httpPort: port, csrfToken: "test-csrf-token-ag" }),
+    "utf8"
+  );
+
+  // 1. Without agy CLI, GetUserStatus yields quotaStatus: "ok", planType: "Pro", and 2 grouped buckets
+  const hubOnly = await collectAntigravityQuota({
+    agProbe: { engine: "antigravity", installed: true, available: true, hasAgyCli: false },
+    homeDir: home,
+    env: {},
+    timeoutMs: 2000,
+  });
+  assert.equal(hubOnly.quotaStatus, "ok");
+  assert.equal(hubOnly.planType, "Pro");
+  assert.equal(hubOnly.groups.length, 2);
+  assert.equal(hubOnly.groups[0].name, "Gemini Models");
+  assert.equal(hubOnly.groups[0].buckets[0].remainingPercent, 42);
+  assert.equal(hubOnly.groups[1].name, "Claude and GPT models");
+  assert.equal(hubOnly.groups[1].buckets[0].remainingPercent, 90);
+
+  // 2. With agy CLI installed and succeeding, keeps weekly/5h dual windows and attaches planType from GetUserStatus
+  const fakeAgy = path.join(home, process.platform === "win32" ? "agy.exe" : "agy");
+  await writeFile(fakeAgy, "", "utf8");
+  const combined = await collectAntigravityQuota({
+    agProbe: { engine: "antigravity", installed: true, available: true, hasAgyCli: true, executable: fakeAgy },
+    homeDir: home,
+    env: { AGY_BIN: fakeAgy },
+    timeoutMs: 2000,
+    execFileFn: async () => ({
+      stdout: JSON.stringify({
+        command: {
+          data: {
+            groups: [
+              {
+                name: "Gemini Models",
+                buckets: [
+                  { id: "gw", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 0.42 },
+                  { id: "g5", name: "Five Hour Limit Remaining", window: "5h", remaining_fraction: 0.96 },
+                ],
+              },
+            ],
+          },
+        },
+      }),
+    }),
+  });
+  assert.equal(combined.quotaStatus, "ok");
+  assert.equal(combined.planType, "Pro");
+  assert.equal(combined.groups[0].buckets.length, 2);
+  assert.equal(combined.groups[0].buckets[0].window, "weekly");
+  assert.equal(combined.groups[0].buckets[1].window, "5h");
+
+  // 3. When agy CLI errors, cleanly falls back to GetUserStatus
+  const cliFailedFallback = await collectAntigravityQuota({
+    agProbe: { engine: "antigravity", installed: true, available: true, hasAgyCli: true, executable: fakeAgy },
+    homeDir: home,
+    env: { AGY_BIN: fakeAgy },
+    timeoutMs: 2000,
+    execFileFn: async () => {
+      throw new Error("agy cli missing");
+    },
+  });
+  assert.equal(cliFailedFallback.quotaStatus, "ok");
+  assert.equal(cliFailedFallback.planType, "Pro");
+
+  // 4. GetCommandModelConfigs fallback when GetUserStatus returns 501
+  useFallbackOnly = true;
+  const cmdFallback = await collectAntigravityQuota({
+    agProbe: { engine: "antigravity", installed: true, available: true, hasAgyCli: false },
+    homeDir: home,
+    env: {},
+    timeoutMs: 2000,
+  });
+  assert.equal(cmdFallback.quotaStatus, "ok");
+  assert.equal(cmdFallback.groups[0].buckets[0].remainingPercent, 75);
+});
+
+test("DSH official account/API, cordis.patch.yml, cc-switch.db (dsh/claude/codex), NewAPI, and active third-party surfacing", async (t) => {
+  const { createRuntimeConfig } = await import("../src/core/config.js");
+  const { createSessionController } = await import("../src/ui/sessions.js");
+  const { classifyProviderProbeKind, collectDshQuota } = await import("../src/ui/engine-quota.js");
+  const { getUiCopy } = await import("../src/ui/copy.js");
+  const { mapEngineQuotaToRingModel } = await import("../desktop/renderer-src/lib/quota-rings.js");
+  const { DatabaseSync } = await import("node:sqlite");
+
+  assert.deepEqual(classifyProviderProbeKind({ providerId: "zai-coding-cn" }), {
+    kind: "bigmodel_coding_plan",
+    origin: "https://open.bigmodel.cn",
+  });
+  assert.deepEqual(classifyProviderProbeKind({ providerId: "zai-coding" }), {
+    kind: "bigmodel_coding_plan",
+    origin: "https://api.z.ai",
+  });
+  assert.deepEqual(classifyProviderProbeKind({ providerId: "zai-coding", host: "open.bigmodel.cn" }), {
+    kind: "bigmodel_coding_plan",
+    origin: "https://open.bigmodel.cn",
+  });
+  assert.deepEqual(classifyProviderProbeKind({ providerId: "deepseek-official" }), {
+    kind: "deepseek",
+    origin: "https://api.deepseek.com",
+  });
+  assert.deepEqual(
+    classifyProviderProbeKind({ providerId: "universal-1", name: "NewAPI", baseUrl: "https://newapi.example.test/v1", websiteUrl: "https://www.newapi.pro" }),
+    { kind: "newapi", origin: "https://newapi.example.test" }
+  );
+
+  const home = await realpath(await temporary(t));
+  const repo = path.join(home, "repo");
+  const dshDir = path.join(home, ".dsh");
+  const dshDesktop = path.join(dshDir, "profiles", "desktop");
+  const claudeDir = path.join(home, ".claude");
+  const ccDir = path.join(home, ".cc-switch");
+  await mkdir(repo, { recursive: true });
+  await mkdir(dshDesktop, { recursive: true });
+  await mkdir(claudeDir, { recursive: true });
+  await mkdir(ccDir, { recursive: true });
+
+  const dshAcctToken = "dsh_test_grant_token_fixture";
+  const dsApiKey = "sk-test-deepseek-fixture";
+  const zaiKey = "sk-test-zai-fixture";
+  const claudeBmKey = "sk-test-claude-bm-fixture";
+  const newApiKey = "sk-test-newapi-fixture";
+
+  await writeFile(
+    path.join(dshDir, ".credentials.yaml"),
+    [
+      "version: 1",
+      "records:",
+      "  deepseek-account-platform/default:",
+      "    kind: grant",
+      "    payload:",
+      "      version: 1",
+      `      token: ${dshAcctToken}`,
+      "      issuer: https://platform.deepseek.com",
+      "refs:",
+      `  DEEPSEEK_API_KEY: ${dsApiKey}`,
+      `  ZAI_CODING_CN_API_KEY: ${zaiKey}`,
+    ].join("\n") + "\n",
+    "utf8"
+  );
+
+  await writeFile(
+    path.join(dshDesktop, "cordis.patch.yml"),
+    [
+      "- id: agent-default-model",
+      "  config:",
+      "    provider: zai-coding-cn",
+      "    model: glm-5.3-flash",
+      "- id: llm-pi-ai",
+      "  config:",
+      "    providers:",
+      "      zai-coding-cn:",
+      "        apiKeyEnv: ZAI_CODING_CN_API_KEY",
+      "        models:",
+      "          - id: glm-5.3-flash",
+      "      custom-relay:",
+      "        baseURL: https://relay.example.invalid/v1",
+      "        models:",
+      "          - id: test-model",
+    ].join("\n") + "\n",
+    "utf8"
+  );
+
+  await writeFile(
+    path.join(claudeDir, "settings.json"),
+    JSON.stringify({
+      env: {
+        ANTHROPIC_BASE_URL: "https://open.bigmodel.cn/api/anthropic",
+        ANTHROPIC_AUTH_TOKEN: claudeBmKey,
+        ANTHROPIC_MODEL: "glm-5.1",
+      },
+    }),
+    "utf8"
+  );
+
+  const dbPath = path.join(ccDir, "cc-switch.db");
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec(`
+      CREATE TABLE providers (
+        id TEXT PRIMARY KEY,
+        app_type TEXT NOT NULL,
+        name TEXT NOT NULL,
+        settings_config TEXT NOT NULL,
+        website_url TEXT,
+        is_current INTEGER DEFAULT 0,
+        meta TEXT,
+        sort_index INTEGER DEFAULT 0
+      );
+    `);
+    const ins = db.prepare(
+      "INSERT INTO providers (id, app_type, name, settings_config, website_url, is_current, meta, sort_index) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    );
+    ins.run(
+      "newapi-codex",
+      "codex",
+      "NewAPI",
+      JSON.stringify({
+        auth: { OPENAI_API_KEY: newApiKey },
+        config: 'model_provider = "newapi"\nmodel = "gpt-5"\n[model_providers.newapi]\nbase_url = "https://gw.example.test/v1"',
+      }),
+      "https://www.newapi.pro",
+      1,
+      "{}",
+      0
+    );
+    ins.run(
+      "bm-claude",
+      "claude",
+      "BigModel Coding",
+      JSON.stringify({
+        env: { ANTHROPIC_BASE_URL: "https://open.bigmodel.cn/api/anthropic", ANTHROPIC_AUTH_TOKEN: claudeBmKey },
+      }),
+      "https://open.bigmodel.cn",
+      1,
+      "{}",
+      0
+    );
+  } finally {
+    db.close();
+  }
+
+  const mockFetch = async (url, opts) => {
+    if (url === "https://platform.deepseek.com/api/v0/users/get_user_summary") {
+      assert.equal(opts?.headers?.["x-dsh-auth-token"], dshAcctToken);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          code: 0,
+          data: {
+            biz_code: 0,
+            biz_data: {
+              normal_wallets: [{ currency: "CNY", balance: "1.50" }],
+              bonus_wallets: [{ currency: "CNY", balance: "1.37" }],
+            },
+          },
+        }),
+      };
+    }
+    if (url === "https://api.deepseek.com/user/balance") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ is_available: true, balance_infos: [{ currency: "CNY", total_balance: "10.00" }] }),
+      };
+    }
+    if (url === "https://open.bigmodel.cn/api/monitor/usage/quota/limit") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          code: 200,
+          data: {
+            level: "lite",
+            limits: [
+              { type: "TOKENS_LIMIT", unit: 3, number: 5, percentage: 12 },
+              { type: "TIME_LIMIT", unit: 5, number: 1, usage: 100, currentValue: 7, remaining: 93, percentage: 7 },
+            ],
+          },
+        }),
+      };
+    }
+    if (url === "https://open.bigmodel.cn/api/biz/subscription/list") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ code: 200, data: [{ productName: "GLM Coding Lite", status: "VALID" }] }),
+      };
+    }
+    if (url === "https://gw.example.test/api/usage/token") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          code: true,
+          data: { object: "token_usage", total_granted: 1_000_000, total_used: 250_000, total_available: 750_000, unlimited_quota: false },
+        }),
+      };
+    }
+    throw new Error(`Unexpected fetch ${url}`);
+  };
+
+  const dshDirect = await collectDshQuota({ homeDir: home, env: {}, fetchFn: mockFetch, timeoutMs: 2000 });
+  assert.equal(dshDirect.quotaStatus, "ok");
+  assert.equal(dshDirect.credits?.balance, "¥2.87");
+  assert.equal(dshDirect.activeProvider?.id, "zai-coding-cn");
+  assert.equal(dshDirect.activeProvider?.buckets?.[1]?.window, "MCP (93/100)");
+
+  const fakeHub = {
+    events: { on() {}, off() {} },
+    probeEngines: () => [
+      { engine: "dsh", installed: true, available: true },
+      { engine: "claude", installed: true, available: true },
+      { engine: "codex", installed: true, available: false, issue: "not_logged_in" },
+    ],
+    providers: new Map(),
+    store: { listRegistered: () => [], listTasks: () => [], baseDir: path.join(home, "hub") },
+  };
+  const cfg = createRuntimeConfig({ cwd: repo, env: { ALLOW_AGENTS: "1", ALLOWED_ROOTS: home } });
+  const ctl = createSessionController({ config: cfg, agentHub: fakeHub, homeDir: home, dbPath: null, env: {}, fetchFn: mockFetch });
+  t.after(() => ctl.close());
+
+  const quota = await ctl.getQuotaOverview({ refresh: true });
+  const serialized = JSON.stringify(quota);
+  for (const s of [dshAcctToken, dsApiKey, zaiKey, claudeBmKey, newApiKey]) {
+    assert.equal(serialized.includes(s), false, "Quota overview must never leak credentials");
+  }
+
+  const dshItem = quota.engines.find((e) => e.engine === "dsh");
+  assert.equal(dshItem?.quotaStatus, "ok");
+  assert.equal(dshItem?.credits?.balance, "¥2.87");
+  assert.equal(dshItem?.activeProvider?.id, "zai-coding-cn");
+
+  const dshRing = mapEngineQuotaToRingModel(dshItem, {
+    sessionCopy: getUiCopy("zh").session,
+    libCopy: getUiCopy("zh").desktop.library,
+    engineNames: getUiCopy("zh").engines,
+    uiLocale: "zh",
+  });
+  assert.equal(dshRing.mode, "layered");
+  assert.equal(dshRing.centerPrimary, "88%");
+  assert.equal(dshRing.centerSecondary, "5小时");
+  assert.equal(dshRing.planType, "GLM Coding Lite");
+  assert.match(dshRing.badgeText, /实时/);
+  assert.equal(dshRing.allTiers[1].label, "MCP 剩余 93/100");
+
+  const claudeItem = quota.engines.find((e) => e.engine === "claude");
+  assert.equal(claudeItem?.quotaStatus, "third_party_only");
+  assert.equal(claudeItem?.activeProvider?.name, "BigModel Coding");
+  const claudeRing = mapEngineQuotaToRingModel(claudeItem, {
+    sessionCopy: getUiCopy("en").session,
+    libCopy: getUiCopy("en").desktop.library,
+    engineNames: getUiCopy("en").engines,
+    uiLocale: "en",
+  });
+  assert.equal(claudeRing.mode, "layered");
+  assert.equal(claudeRing.badgeText, "BigModel Coding · LIVE");
+
+  const codexItem = quota.engines.find((e) => e.engine === "codex");
+  assert.equal(codexItem?.quotaStatus, "third_party_only");
+  assert.equal(codexItem?.activeProvider?.quotaText, "$1.50 / $2");
+  assert.equal(codexItem?.activeProvider?.buckets?.[0]?.remainingPercent, 75);
 });

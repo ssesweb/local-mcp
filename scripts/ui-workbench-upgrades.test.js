@@ -26,7 +26,16 @@ import { createAuditLogger } from "../src/core/audit.js";
 import { createAuthService } from "../src/core/auth.js";
 import { createRuntimeConfig } from "../src/core/config.js";
 import { createUiRouter } from "../src/ui/api.js";
-import { getUiCopy, localizeRuntimeStatusText, resolveTimelineEmptyHint } from "../src/ui/copy.js";
+import {
+  getUiCopy,
+  localizePlanType,
+  localizeQuotaBucketLabel,
+  localizeQuotaGroupName,
+  localizeQuotaWindowLabel,
+  localizeRuntimeStatusText,
+  resolveAgentAvailabilityHint,
+  resolveTimelineEmptyHint,
+} from "../src/ui/copy.js";
 import { parseAntigravityEntries } from "../src/ui/sessions/antigravity.js";
 import { summarizeTitle, toPreviewText } from "../src/ui/sessions/io-cache.js";
 import { computeSessionDeltaSignature } from "../src/ui/session-stream.js";
@@ -765,7 +774,7 @@ test("UI contract: ring popover quota mapping and loading/unavailable hints avoi
   const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1")), "..");
   const appSrc = readFileSync(path.join(repoRoot, "src", "ui", "public", "app.js"), "utf8");
   const fracMatch = appSrc.match(/function resolveQuotaBucketFraction\(b\)[\s\S]*?\r?\n\}\r?\n/);
-  const quotaMatch = appSrc.match(/function resolveEngineQuotaSummary\(engine, detail\)[\s\S]*?function renderComposerRingWrapMarkup/);
+  const quotaMatch = appSrc.match(/function findSurfacedQuotaProvider\(item\)[\s\S]*?function renderComposerRingWrapMarkup/);
   assert.ok(fracMatch && quotaMatch, "Expected quota summary and ring popover helpers in app.js");
   const quotaCode = `${fracMatch[0]}\n${quotaMatch[0].replace(/function renderComposerRingWrapMarkup$/, "")}`;
   const zhCopy = getUiCopy("zh");
@@ -784,6 +793,7 @@ test("UI contract: ring popover quota mapping and loading/unavailable hints avoi
     "formatTokensCompact",
     "formatQuotaResetDisplay",
     "engineLabel",
+    "localizeQuotaBucketLabel",
     `${quotaCode}; return { resolveQuotaBucketFraction, resolveEngineQuotaSummary, renderRingPopoverMarkup };`
   );
   const h = loadQuotaHelpers(
@@ -793,7 +803,8 @@ test("UI contract: ring popover quota mapping and loading/unavailable hints avoi
     esc,
     (n) => `${n}`,
     (r) => (r ? "2h" : ""),
-    (eng) => eng === "antigravity" ? "Antigravity" : eng
+    (eng) => eng === "antigravity" ? "Antigravity" : eng,
+    localizeQuotaBucketLabel
   );
 
   // 1. Loading before quotaData arrives shows loading text, never bare "-"
@@ -809,7 +820,7 @@ test("UI contract: ring popover quota mapping and loading/unavailable hints avoi
   assert.match(unavailPop, /暂无可用额度数据/);
   assert.doesNotMatch(unavailPop, /<div class="ring-pop-status">—<\/div>/);
 
-  // 3. Populated Antigravity groups render group + window + remaining percent + reset display
+  // 3. Populated Antigravity groups render localized group + window + remaining percent + reset display
   state.quotaData = {
     engines: [
       {
@@ -832,11 +843,11 @@ test("UI contract: ring popover quota mapping and loading/unavailable hints avoi
     ],
   };
   const okPop = h.renderRingPopoverMarkup(agDetail);
-  assert.match(okPop, /Gemini Models · weekly/);
+  assert.match(okPop, /Gemini · 每周/);
   assert.match(okPop, /32% 剩余/);
-  assert.match(okPop, /Gemini Models · 5h/);
+  assert.match(okPop, /Gemini · 5小时/);
   assert.match(okPop, /99% 剩余/);
-  assert.match(okPop, /Claude and GPT models · weekly/);
+  assert.match(okPop, /Claude \/ GPT · 每周/);
   assert.match(okPop, /100% 剩余/);
 });
 
@@ -1587,4 +1598,169 @@ test("renderProcessGroupMarkup permanently shows .process-collab-strip when sett
   });
   assert.ok(openCollabHtml.includes("完整协作消息内容"));
   assert.match(openCollabHtml, /class="collab-node-wrap is-open"/);
+});
+
+test("trilingual engines, availability hints, quota labels, reset countdowns, B-unit formatting, and synthetic filter work consistently", async (t) => {
+  const { formatResetCompact, formatTokensCompact, mapEngineQuotaToRingModel } = await import(
+    "../desktop/renderer-src/lib/quota-rings.js"
+  );
+  const { parseSingleClaudeJsonl } = await import("../src/ui/sessions/claude.js");
+
+  // 1. All compatible software names exist across zh / en / ja
+  for (const loc of ["zh", "en", "ja"]) {
+    const c = getUiCopy(loc);
+    for (const key of [
+      "antigravity",
+      "codex",
+      "claude",
+      "dsh",
+      "opencode",
+      "gemini",
+      "workbuddy",
+      "zcode",
+      "cursor",
+      "windsurf",
+      "kimi",
+      "qwen-code",
+      "auggie",
+      "cline",
+      "github-copilot-cli",
+      "qoder",
+      "kiro",
+    ]) {
+      assert.ok(c.engines[key], `${loc}.engines.${key} must exist`);
+    }
+  }
+
+  // 2. Availability hover hints localize cleanly per language without leaking Chinese in en/ja
+  const notLoggedInRow = {
+    engine: "dsh",
+    agentIssue: "not_logged_in",
+    agentNextStep: "DSH CLI 尚未配置模型凭据，请先打开 DeepSeek Harness 桌面端完成登录。",
+  };
+  assert.match(resolveAgentAvailabilityHint(notLoggedInRow, "zh"), /DeepSeek Harness/);
+  assert.match(resolveAgentAvailabilityHint(notLoggedInRow, "en"), /DSH credentials are missing/);
+  assert.doesNotMatch(resolveAgentAvailabilityHint(notLoggedInRow, "en"), /[\u4e00-\u9fff]/);
+  assert.match(resolveAgentAvailabilityHint(notLoggedInRow, "ja"), /DSH の認証情報が未設定/);
+
+  const notRunningRow = { engine: "cursor", agentIssue: "not_running", agentActivationMode: "needs_desktop_open" };
+  assert.match(resolveAgentAvailabilityHint(notRunningRow, "en"), /Cursor app is installed/);
+  assert.match(resolveAgentAvailabilityHint(notRunningRow, "ja"), /Cursor は導入済み/);
+
+  // 3. Antigravity group + bucket localization, MCP remaining semantics, LIVE badge, and planType
+  const agItem = {
+    engine: "antigravity",
+    quotaSupported: true,
+    quotaStatus: "ok",
+    planType: "free",
+    groups: [
+      {
+        name: "Gemini Models",
+        buckets: [
+          { id: "gw", name: "Weekly Limit Remaining", window: "weekly", remainingPercent: 24 },
+          { id: "g5", name: "Five Hour Limit Remaining", window: "5h", remainingPercent: 96 },
+        ],
+      },
+      {
+        name: "Claude and GPT models",
+        buckets: [
+          { id: "cw", name: "Weekly Limit Remaining", window: "weekly", remainingPercent: 100 },
+          { id: "c5", name: "Five Hour Limit Remaining", window: "5h", remainingPercent: 100 },
+        ],
+      },
+    ],
+    usageSummary: { sessionCount: 2, latestModel: "<synthetic>", totalTokensObserved: 24_888_000_000 },
+  };
+
+  const zhModel = mapEngineQuotaToRingModel(agItem, {
+    sessionCopy: getUiCopy("zh").session,
+    libCopy: getUiCopy("zh").desktop.library,
+    engineNames: getUiCopy("zh").engines,
+    uiLocale: "zh",
+  });
+  assert.equal(zhModel.badgeText, "实时");
+  assert.equal(zhModel.planType, "免费版");
+  assert.equal(zhModel.centerSecondary, "每周");
+  assert.deepEqual(zhModel.allTiers.map((x) => x.label), [
+    "Gemini · 每周",
+    "Gemini · 5小时",
+    "Claude / GPT · 每周",
+    "Claude / GPT · 5小时",
+  ]);
+  assert.equal(zhModel.usage.latestModel, "");
+
+  const enModel = mapEngineQuotaToRingModel(agItem, {
+    sessionCopy: getUiCopy("en").session,
+    libCopy: getUiCopy("en").desktop.library,
+    engineNames: getUiCopy("en").engines,
+    uiLocale: "en",
+  });
+  assert.equal(enModel.badgeText, "LIVE");
+  assert.equal(enModel.planType, "Free");
+  assert.deepEqual(enModel.allTiers.map((x) => x.label), [
+    "Gemini · Weekly",
+    "Gemini · 5h",
+    "Claude & GPT · Weekly",
+    "Claude & GPT · 5h",
+  ]);
+
+  const jaModel = mapEngineQuotaToRingModel(agItem, {
+    sessionCopy: getUiCopy("ja").session,
+    libCopy: getUiCopy("ja").desktop.library,
+    engineNames: getUiCopy("ja").engines,
+    uiLocale: "ja",
+  });
+  assert.equal(jaModel.badgeText, "リアルタイム");
+  assert.equal(jaModel.planType, "無料");
+  assert.equal(jaModel.centerSecondary, "週次");
+  assert.deepEqual(jaModel.allTiers.map((x) => x.label), [
+    "Gemini · 週次",
+    "Gemini · 5時間",
+    "Claude / GPT · 週次",
+    "Claude / GPT · 5時間",
+  ]);
+
+  assert.equal(localizeQuotaGroupName("Claude and GPT models", "en"), "Claude & GPT");
+  assert.equal(localizeQuotaWindowLabel("30d", "zh"), "30天");
+  assert.equal(localizeQuotaWindowLabel("1w", "zh"), "1周");
+  assert.equal(localizeQuotaWindowLabel("30d", "ja"), "30日");
+  assert.equal(localizeQuotaWindowLabel("1w", "ja"), "1週");
+  assert.equal(localizePlanType("team", "zh"), "团队版");
+  assert.equal(localizePlanType("enterprise", "ja"), "法人");
+  assert.equal(localizePlanType("GLM Coding Lite", "zh"), "GLM Coding Lite");
+
+  const mcpBucket = { id: "bm-mcp", label: "MCP", window: "MCP (93/100)", limit: 100, used: 7, remaining: 93, remainingPercent: 93 };
+  assert.equal(localizeQuotaBucketLabel(mcpBucket, "zh"), "MCP 剩余 93/100");
+  assert.equal(localizeQuotaBucketLabel(mcpBucket, "en"), "MCP 93/100 left");
+  assert.equal(localizeQuotaBucketLabel(mcpBucket, "ja"), "MCP 残り 93/100");
+
+  // 4. Countdown localization & B-unit token compact formatting
+  const future1d22h = new Date(Date.now() + (46 * 60 + 2) * 60_000).toISOString();
+  const future1h7m = new Date(Date.now() + 67 * 60_000).toISOString();
+  const future45m = new Date(Date.now() + 45 * 60_000).toISOString();
+  assert.match(formatResetCompact(future1d22h, "zh"), /^1天22小时$/);
+  assert.match(formatResetCompact(future1h7m, "zh"), /^1小时7分$/);
+  assert.match(formatResetCompact(future45m, "zh"), /^45分$/);
+  assert.match(formatResetCompact(future1d22h, "ja"), /^1日22時間$/);
+  assert.match(formatResetCompact(future1h7m, "ja"), /^1時間7分$/);
+  assert.match(formatResetCompact(future1d22h, "en"), /^1d 22h$/);
+
+  assert.equal(formatTokensCompact(24_888_000_000), "24.9B");
+  assert.equal(formatTokensCompact(1_250_000_000), "1.3B");
+
+  // 5. Claude parser filters <synthetic> placeholder model
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "lmcp-claude-synth-"));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+  const jsonlPath = path.join(tmpDir, "synth.jsonl");
+  writeFileSync(
+    jsonlPath,
+    [
+      JSON.stringify({ type: "user", message: { content: "hi" }, cwd: tmpDir }),
+      JSON.stringify({ type: "assistant", message: { model: "claude-opus-4-6", content: [{ type: "text", text: "ok" }] } }),
+      JSON.stringify({ type: "assistant", message: { model: "<synthetic>", content: [{ type: "text", text: "err" }] } }),
+    ].join("\n") + "\n",
+    "utf8"
+  );
+  const parsedClaude = parseSingleClaudeJsonl({ full: jsonlPath, mtimeMs: Date.now(), size: 512 }, { sessionId: "synth" });
+  assert.equal(parsedClaude.usage?.model, "claude-opus-4-6");
 });

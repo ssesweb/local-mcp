@@ -7,7 +7,19 @@ import {
   shouldCollapsePastedText,
   UPLOAD_CONCURRENCY,
 } from "/assets/composer-attachments.js";
-import { getUiCopy, localizeRuntimeStatusText, resolveTimelineEmptyHint, resolveUiLocale } from "/assets/copy.js";
+import {
+  formatQuotaResetLocalized,
+  getUiCopy,
+  isPlaceholderModelName,
+  localizePlanType,
+  localizeQuotaBucketLabel,
+  localizeQuotaGroupName,
+  localizeQuotaWindowLabel,
+  localizeRuntimeStatusText,
+  resolveAgentAvailabilityHint,
+  resolveTimelineEmptyHint,
+  resolveUiLocale,
+} from "/assets/copy.js";
 import { escHtml as esc, parseFileLink, renderDiffLines, renderMarkdown } from "/assets/markdown.js";
 import {
   disposeWorkspaceMediaState,
@@ -1362,6 +1374,7 @@ function formatBytes(n) {
 function formatTokensCompact(n) {
   const num = Number(n) || 0;
   if (num <= 0) return "";
+  if (num >= 1_000_000_000) return `${(num / 1_000_000_000).toFixed(num >= 100_000_000_000 ? 0 : 1)}B`;
   if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(1)}M`;
   if (num >= 1000) return `${(num / 1000).toFixed(num >= 100000 ? 0 : 1)}k`;
   return String(num);
@@ -4413,6 +4426,27 @@ function renderPermissionBannerMarkup(detail) {
   `;
 }
 
+function findSurfacedQuotaProvider(item) {
+  if (item?.activeProvider && typeof item.activeProvider === "object") {
+    return item.activeProvider;
+  }
+  const allProviders = Array.isArray(item?.providers) ? item.providers : [];
+  const defaultBucket = allProviders.find(
+    (p) => p?.isDefault && p?.quotaStatus === "ok" && Array.isArray(p?.buckets) && p.buckets.length > 0
+  );
+  if (defaultBucket) return defaultBucket;
+  const defaultLive = allProviders.find((p) => p?.isDefault && p?.quotaStatus === "ok" && p?.quotaText);
+  if (defaultLive) return defaultLive;
+  const bucketLive = allProviders.filter(
+    (p) => p?.quotaStatus === "ok" && Array.isArray(p?.buckets) && p.buckets.length > 0
+  );
+  if (bucketLive.length === 1) return bucketLive[0];
+  if (allProviders.length === 1 && allProviders[0]?.quotaStatus === "ok" && allProviders[0]?.quotaText) {
+    return allProviders[0];
+  }
+  return null;
+}
+
 function resolveEngineQuotaSummary(engine, detail) {
   const wb = wbCopy();
   const s = UI_COPY.session || {};
@@ -4430,18 +4464,8 @@ function resolveEngineQuotaSummary(engine, detail) {
           const frac = resolveQuotaBucketFraction(b);
           const pct = frac !== null ? Math.round(frac * 100) : null;
           if (pct !== null && (primaryPct === null || pct < primaryPct)) primaryPct = pct;
-          const bWin = String(b.window || "").trim();
-          const bName = String(b.name || b.label || "").trim();
-          let lbl = "quota";
-          if (grpTitle && bWin) {
-            lbl = `${grpTitle} · ${bWin}`;
-          } else if (grpTitle && bName && bName !== grpTitle) {
-            lbl = `${grpTitle} · ${bName}`;
-          } else {
-            lbl = bWin || bName || grpTitle || String(b.id || "quota");
-          }
           items.push({
-            label: lbl,
+            label: localizeQuotaBucketLabel(b, UI_COPY, { includeGroup: true, groupName: grpTitle }),
             pct,
             resetText: formatQuotaResetDisplay(b.resetAt || b.resetTime || b.reset_time),
           });
@@ -4453,7 +4477,7 @@ function resolveEngineQuotaSummary(engine, detail) {
         const pct = frac !== null ? Math.round(frac * 100) : null;
         if (primaryPct === null && pct !== null) primaryPct = pct;
         items.push({
-          label: b.window || b.label || b.name || b.id || "quota",
+          label: localizeQuotaBucketLabel(b, UI_COPY),
           pct,
           resetText: formatQuotaResetDisplay(b.resetAt || b.resetTime || b.reset_time),
         });
@@ -4464,26 +4488,28 @@ function resolveEngineQuotaSummary(engine, detail) {
         const pct = frac !== null ? Math.round(frac * 100) : null;
         if (pct !== null && (primaryPct === null || pct < primaryPct)) primaryPct = pct;
         items.push({
-          label: t.label || t.window || t.name || "quota",
+          label: localizeQuotaBucketLabel(t, UI_COPY),
           pct,
           resetText: formatQuotaResetDisplay(t.resetAt || t.resetTime),
         });
       }
-    } else if (Array.isArray(item.providers) && item.providers.length > 0) {
-      const defProv = item.providers.find((p) => p.isDefault) || item.providers[0];
-      if (Array.isArray(defProv?.buckets) && defProv.buckets.length > 0) {
-        for (const b of defProv.buckets) {
+    } else {
+      const surfaced = findSurfacedQuotaProvider(item);
+      if (surfaced && Array.isArray(surfaced.buckets) && surfaced.buckets.length > 0) {
+        for (const b of surfaced.buckets) {
           const frac = resolveQuotaBucketFraction(b);
           const pct = frac !== null ? Math.round(frac * 100) : null;
           if (primaryPct === null && pct !== null) primaryPct = pct;
           items.push({
-            label: `${defProv.name || defProv.id} · ${b.window || b.label || "quota"}`,
+            label: `${surfaced.name || surfaced.id} · ${localizeQuotaBucketLabel(b, UI_COPY)}`,
             pct,
             resetText: formatQuotaResetDisplay(b.resetAt || b.resetTime || b.reset_time),
           });
         }
-      } else if (defProv?.quotaText) {
-        statusText = defProv.quotaText;
+      } else if (surfaced?.quotaText) {
+        statusText = surfaced.name ? `${surfaced.name} · ${surfaced.quotaText}` : surfaced.quotaText;
+      } else if (item.credits?.balance !== undefined && item.credits?.balance !== null && String(item.credits.balance).trim()) {
+        statusText = `${s.quotaBalance || "Balance"}: ${item.credits.balance}`;
       }
     }
 
@@ -6530,19 +6556,7 @@ function renderCreateModelFieldsMarkup() {
 }
 
 function formatQuotaResetDisplay(rawReset) {
-  if (!rawReset) return "";
-  const num = Number(rawReset);
-  const dt = Number.isFinite(num) && num > 0 ? new Date(num > 1e12 ? num : num * 1000) : new Date(rawReset);
-  if (Number.isNaN(dt.getTime())) return String(rawReset);
-  const diffMs = dt.getTime() - Date.now();
-  if (diffMs > 0 && diffMs < 7 * 86_400_000) {
-    const mins = Math.round(diffMs / 60_000);
-    if (mins < 60) return `${mins}m`;
-    const hrs = Math.floor(mins / 60);
-    const remM = mins % 60;
-    if (hrs < 48) return remM > 0 ? `${hrs}h ${remM}m` : `${hrs}h`;
-  }
-  return dt.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  return formatQuotaResetLocalized(rawReset, UI_COPY);
 }
 
 function resolveQuotaBucketFraction(b) {
@@ -6586,8 +6600,13 @@ function renderQuotaProviderRow(p, s) {
   const statusErr = p.quotaStatus === "error";
   const hasBuckets = Array.isArray(p.buckets) && p.buckets.length > 0;
   let statusText = "";
+  const liveWord = s.quotaBadgeLive || "LIVE";
   if (statusLive) {
-    statusText = hasBuckets ? p.planType || "LIVE" : p.quotaText;
+    statusText = hasBuckets
+      ? localizePlanType(p.planType, UI_COPY) || liveWord
+      : p.quotaText === "Unlimited"
+      ? s.quotaUnlimited || "Unlimited"
+      : p.quotaText;
   } else if (statusErr) {
     if (p.errorCode === "timeout") {
       statusText = s.quotaProviderProbeTimeout || "Timeout";
@@ -6625,7 +6644,7 @@ function renderQuotaProviderRow(p, s) {
       ? `<div class="quota-provider-buckets">${p.buckets
           .map((b) =>
             renderQuotaBucketBar(
-              b.window || b.label || b.name || b.id || "window",
+              localizeQuotaBucketLabel(b, UI_COPY),
               resolveQuotaBucketFraction(b),
               b.resetAt || b.resetTime
             )
@@ -6665,12 +6684,27 @@ function renderQuotaModalMarkup() {
         const liveOk = hasQuota && item.quotaStatus === "ok";
         const allProviders = Array.isArray(item.providers) ? item.providers : [];
         const thirdPartyProviders = allProviders.filter((p) => p.sourceType === "third_party");
+        const hasOfficialBuckets = Array.isArray(item.buckets) && item.buckets.length > 0;
+        const hasGroups = Array.isArray(item.groups) && item.groups.length > 0;
+        const surfaced = !hasOfficialBuckets && !hasGroups ? findSurfacedQuotaProvider(item) : null;
+        const surfacedHasBuckets = Boolean(surfaced && Array.isArray(surfaced.buckets) && surfaced.buckets.length > 0);
+        const liveWord = s.quotaBadgeLive || "LIVE";
+        const officialBalStr =
+          item.credits?.balance !== undefined && item.credits?.balance !== null
+            ? String(item.credits.balance).trim()
+            : "";
 
         let badgeClass = "";
         let badgeText = s.quotaNotExposed || "Global quota not exposed";
-        if (liveOk) {
+        if (surfacedHasBuckets && surfaced) {
+          badgeClass = surfaced.sourceType === "third_party" ? " is-third-party" : " is-live";
+          badgeText = surfaced.name ? `${surfaced.name} · ${liveWord}` : liveWord;
+        } else if (liveOk) {
           badgeClass = " is-live";
-          badgeText = "LIVE";
+          badgeText = liveWord;
+        } else if (surfaced && surfaced.quotaText) {
+          badgeClass = surfaced.sourceType === "third_party" ? " is-third-party" : " is-live";
+          badgeText = surfaced.name ? `${surfaced.name} · ${liveWord}` : liveWord;
         } else if (item.quotaStatus === "logged_in_unexposed") {
           badgeClass = " is-auth";
           badgeText = s.quotaLoggedInUnexposed || "Signed in · No quota API";
@@ -6687,46 +6721,73 @@ function renderQuotaModalMarkup() {
           badgeText = s.quotaUnavailable || "Unavailable";
         }
 
+        const localizedPlan = localizePlanType(item.planType || surfaced?.planType || "", UI_COPY);
+        const metaLine = [
+          localizedPlan ? `${s.quotaPlan || "Plan"}: ${localizedPlan}` : "",
+          officialBalStr
+            ? /^[¥$€£]/.test(officialBalStr)
+              ? `${s.quotaBalance || "Balance"}: ${officialBalStr}`
+              : `${s.quotaCredits || "Credits"}: ${officialBalStr}`
+            : "",
+        ]
+          .filter(Boolean)
+          .join(" · ");
+
         let quotaBody = "";
-        const hasOfficialBuckets = Array.isArray(item.buckets) && item.buckets.length > 0;
-        if (item.engine === "antigravity" && Array.isArray(item.groups) && item.groups.length > 0) {
-          quotaBody = item.groups
+        if (hasGroups) {
+          const groupHtml = item.groups
             .map((grp) => {
-              const grpTitle = grp.name || grp.label || grp.id || "";
+              const grpTitle = localizeQuotaGroupName(grp.name || grp.label || grp.id || "", UI_COPY);
               const buckets = Array.isArray(grp.buckets) ? grp.buckets : [];
               const bars = buckets
-                .map((b) => {
-                  const lbl =
-                    b.name && b.name !== grpTitle && b.window
-                      ? `${b.name} (${b.window})`
-                      : b.window || b.name || b.label || "window";
-                  return renderQuotaBucketBar(lbl, resolveQuotaBucketFraction(b), b.resetAt || b.resetTime);
-                })
+                .map((b) =>
+                  renderQuotaBucketBar(
+                    localizeQuotaBucketLabel(b, UI_COPY),
+                    resolveQuotaBucketFraction(b),
+                    b.resetAt || b.resetTime
+                  )
+                )
                 .join("");
               return `${grpTitle ? `<div class="quota-group-label">${esc(grpTitle)}</div>` : ""}${bars}`;
             })
             .join("");
+          quotaBody = `${metaLine ? `<div class="field-hint">${esc(metaLine)}</div>` : ""}${groupHtml}`;
         } else if (hasOfficialBuckets) {
-          const metaLine = [
-            item.planType ? `${s.quotaPlan || "Plan"}: ${item.planType}` : "",
-            item.credits?.balance !== undefined && item.credits?.balance !== null
-              ? `${s.quotaCredits || "Credits"}: ${item.credits.balance}`
-              : "",
-          ]
-            .filter(Boolean)
-            .join(" · ");
           quotaBody = `
             ${metaLine ? `<div class="field-hint">${esc(metaLine)}</div>` : ""}
             ${item.buckets
               .map((b) =>
                 renderQuotaBucketBar(
-                  b.window || b.label || b.name || b.id || "window",
+                  localizeQuotaBucketLabel(b, UI_COPY),
                   resolveQuotaBucketFraction(b),
                   b.resetAt || b.resetTime
                 )
               )
               .join("")}
           `;
+        } else if (surfacedHasBuckets && surfaced) {
+          quotaBody = `
+            ${metaLine ? `<div class="field-hint">${esc(metaLine)}</div>` : ""}
+            ${surfaced.buckets
+              .map((b) =>
+                renderQuotaBucketBar(
+                  localizeQuotaBucketLabel(b, UI_COPY),
+                  resolveQuotaBucketFraction(b),
+                  b.resetAt || b.resetTime
+                )
+              )
+              .join("")}
+          `;
+        } else if (officialBalStr || surfaced?.quotaText) {
+          const balParts = [
+            metaLine,
+            !officialBalStr && surfaced?.quotaText
+              ? `${surfaced.name || s.quotaBalance || "Balance"}: ${surfaced.quotaText === "Unlimited" ? s.quotaUnlimited || "Unlimited" : surfaced.quotaText}`
+              : "",
+          ]
+            .filter(Boolean)
+            .join(" · ");
+          quotaBody = balParts ? `<div class="field-hint">${esc(balParts)}</div>` : "";
         } else if (item.error) {
           quotaBody = `<div class="field-hint">${esc(item.error)}</div>`;
         }
@@ -6751,6 +6812,7 @@ function renderQuotaModalMarkup() {
         const ctxUsed = u.latestContextTokens > 0 ? formatTokensCompact(u.latestContextTokens) : "";
         const ctxWin = u.contextWindow > 0 ? ` / ${formatTokensCompact(u.contextWindow)}` : "";
         const obsTok = u.totalTokensObserved > 0 ? formatTokensCompact(u.totalTokensObserved) : "";
+        const cleanLatestModel = u.latestModel && !isPlaceholderModelName(u.latestModel) ? u.latestModel : "";
 
         return `
           <section class="quota-engine-card">
@@ -6764,8 +6826,8 @@ function renderQuotaModalMarkup() {
               <span class="quota-usage-k">${esc(s.quotaRecentSessions || "Sessions")}</span>
               <span class="quota-usage-v">${u.sessionCount || 0}</span>
               ${
-                u.latestModel
-                  ? `<span class="quota-usage-k">${esc(s.quotaLatestModel || "Latest Model")}</span><span class="quota-usage-v" title="${esc(u.latestModel)}">${esc(modelDisplayLabel(item.engine, u.latestModel))}</span>`
+                cleanLatestModel
+                  ? `<span class="quota-usage-k">${esc(s.quotaLatestModel || "Latest Model")}</span><span class="quota-usage-v" title="${esc(cleanLatestModel)}">${esc(modelDisplayLabel(item.engine, cleanLatestModel))}</span>`
                   : ""
               }
               ${
@@ -6834,7 +6896,7 @@ function renderModalsMarkup() {
                       <strong>${esc(engineLabel(e.engine))}</strong>
                       <span class="status-pill">${esc(issueLabels[e.issue] || e.issue)}</span>
                     </div>
-                    <div class="engine-hint-body">${esc(e.nextStep)}</div>
+                    <div class="engine-hint-body">${esc(resolveAgentAvailabilityHint(e, UI_COPY))}</div>
                   </div>
                 `
               )

@@ -1,6 +1,7 @@
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { normalizeCanonicalKey } from "../agents/project-grouping.js";
+import { isPlaceholderModelName } from "./copy.js";
 
 const DAY_MS = 86_400_000;
 const SCHEMA_VERSION = 1;
@@ -831,7 +832,9 @@ export function openUiDb(dbPath) {
       const u = safeJsonParse(r.usage_json, null);
       if (u && typeof u === "object") {
         acc.sessionsWithUsage += 1;
-        if (!acc.latestModel && u.model) acc.latestModel = String(u.model);
+        if (!acc.latestModel && u.model && !isPlaceholderModelName(u.model)) {
+          acc.latestModel = String(u.model);
+        }
         const ctx = Number(u.contextTokens || 0);
         if (!acc.latestContextTokens && ctx > 0) acc.latestContextTokens = ctx;
         const cw = Number(u.contextWindow || 0);

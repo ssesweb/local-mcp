@@ -4,6 +4,7 @@
 export const SUPPORTED_UI_LOCALES = Object.freeze(["zh", "en", "ja"]);
 
 const ZH_COPY = Object.freeze({
+  langCode: "zh",
   brand: {
     name: "本地智控",
     cockpitTitle: "远程工作台",
@@ -73,18 +74,28 @@ const ZH_COPY = Object.freeze({
   },
   engines: {
     all: "全部",
+    agents: "Agents",
     antigravity: "Antigravity",
     codex: "Codex",
     claude: "Claude Code",
     dsh: "DSH",
     opencode: "OpenCode",
     gemini: "Gemini CLI",
+    "gemini-config": "Gemini",
     workbuddy: "WorkBuddy",
     cursor: "Cursor",
     windsurf: "Windsurf",
     zcode: "ZCode",
     kimi: "Kimi",
     "qwen-code": "Qwen Code",
+    auggie: "Auggie CLI",
+    cline: "Cline",
+    "github-copilot-cli": "GitHub Copilot",
+    qoder: "Qoder CLI",
+    kiro: "Kiro CLI",
+    goose: "Goose",
+    trae: "Trae",
+    custom: "自定义目录",
   },
   status: {
     running: "运行中",
@@ -306,6 +317,42 @@ const ZH_COPY = Object.freeze({
     quotaLatestContext: "最新上下文",
     quotaCumulative: "累计观测",
     quotaGeneratedAt: "采集时间",
+    quotaBadgeLive: "实时",
+    quotaBalance: "余额",
+    quotaUnlimited: "不限量",
+    quotaMcpRemaining: "MCP 剩余 {rem}/{limit}",
+    quotaGroups: {
+      gemini: "Gemini",
+      claudeGpt: "Claude / GPT",
+    },
+    quotaWindows: {
+      weekly: "每周",
+      monthly: "每月",
+      daily: "每日",
+      hours: "{n}小时",
+      days: "{n}天",
+      weeks: "{n}周",
+      months: "{n}个月",
+      minutes: "{n}分",
+      quota: "额度",
+      token: "Token",
+      credit: "额度点",
+      pool: "共享池",
+    },
+    quotaPlanTypes: {
+      free: "免费版",
+      plus: "Plus",
+      pro: "Pro",
+      team: "团队版",
+      enterprise: "企业版",
+    },
+    quotaResetUnits: {
+      daysHours: "{d}天{h}小时",
+      days: "{d}天",
+      hoursMins: "{h}小时{m}分",
+      hours: "{h}小时",
+      mins: "{m}分",
+    },
     modelLabel: "模型",
     modelDefault: "默认模型",
     modelPresetLabel: "预设模型",
@@ -358,6 +405,48 @@ const ZH_COPY = Object.freeze({
       not_running: "未运行",
       quarantined: "已隔离",
     },
+  },
+  agentHints: {
+    notInstalledDefault: "请先安装 {engine} 后重试，再刷新状态。",
+    installByEngine: {
+      claude: "请先安装 Claude Code CLI：npm install -g @anthropic-ai/claude-code。",
+      codex: "请先安装 Codex CLI（npm install -g @openai/codex）或 Codex 桌面端。",
+      gemini: "请先安装 Gemini CLI：npm install -g @google/gemini-cli。",
+      opencode: "请先安装 OpenCode：npm install -g opencode-ai。",
+      zcode: "请先安装 ZCode 桌面端或内置 CLI。",
+      dsh: "请先安装 DeepSeek Harness（DSH）桌面端，或将其 CLI 目录加入 PATH。",
+      antigravity: "请先安装并启动 Antigravity 桌面端（或安装 agy CLI）。",
+      workbuddy: "请先安装并打开 WorkBuddy / CodeBuddy 桌面端。",
+      cursor: "请先安装并打开 Cursor 桌面端。",
+      windsurf: "请先安装并打开 Windsurf 桌面端。",
+      trae: "请先安装并打开 Trae 桌面端。",
+      qoder: "请先安装 Qoder 桌面端或 Qoder CLI。",
+      kiro: "请先安装 Kiro 桌面端或 Kiro CLI。",
+      kimi: "请先安装 Kimi CLI：npm i -g @moonshot-ai/kimi-code。",
+      "qwen-code": "请先安装 Qwen Code CLI：npm i -g @qwen-code/qwen-code。",
+      auggie: "请先安装 Auggie CLI：npm i -g @augmentcode/auggie。",
+      cline: "请先安装 Cline CLI：npm i -g cline。",
+      "github-copilot-cli": "请先安装 GitHub Copilot CLI：npm i -g @github/copilot。",
+      goose: "请先安装 Goose CLI 后重试。",
+    },
+    notLoggedInDefault: "{engine} 尚未登录或未配置凭据，请先完成授权后使用。",
+    loginByEngine: {
+      zcode: "ZCode 尚未登录，请打开 ZCode 桌面端或运行 zcode login 完成授权。",
+      claude: "Claude Code 尚未登录，请运行 claude login 或配置 ANTHROPIC_API_KEY。",
+      codex: "Codex CLI 尚未登录，请运行 codex login 或配置 OPENAI_API_KEY。",
+      dsh: "DSH 尚未配置凭据，请打开 DeepSeek Harness 桌面端登录或配置 ~/.dsh/.credentials.yaml。",
+      workbuddy: "WorkBuddy 尚未登录，请运行 codebuddy login 或配置 CODEBUDDY_API_KEY。",
+      opencode: "OpenCode 尚未配置凭据，请运行 opencode auth login 或配置对应 API Key。",
+      gemini: "Gemini CLI 尚未登录，请运行 gemini 完成登录或配置 GEMINI_API_KEY。",
+    },
+    notConfiguredDefault: "{engine} 尚未完成默认模型或运行配置。",
+    notConfiguredByEngine: {
+      zcode: "ZCode 尚未配置默认模型，请在客户端或配置中指定默认模型。",
+    },
+    notOnPath: "已定位 {engine} 可执行文件（{path}），不在当前 PATH 中（已自动按完整路径调用）。",
+    notRunning: "{engine} 桌面端已安装但未运行，请手动打开 {engine} 以启用联动。",
+    quarantined: "{engine} 已被系统安全隔离，请先解除隔离属性后再试。",
+    readyAcp: "ACP 协议已就绪（{cmd}）",
   },
   projectModal: {
     tag: "NEW // PROJECT",
@@ -1120,6 +1209,7 @@ const ZH_COPY = Object.freeze({
 });
 
 const EN_COPY = Object.freeze({
+  langCode: "en",
   brand: {
     name: "LocalMCP",
     cockpitTitle: "Remote Cockpit",
@@ -1189,18 +1279,28 @@ const EN_COPY = Object.freeze({
   },
   engines: {
     all: "All",
+    agents: "Agents",
     antigravity: "Antigravity",
     codex: "Codex",
     claude: "Claude Code",
     dsh: "DSH",
     opencode: "OpenCode",
     gemini: "Gemini CLI",
+    "gemini-config": "Gemini",
     workbuddy: "WorkBuddy",
     cursor: "Cursor",
     windsurf: "Windsurf",
     zcode: "ZCode",
     kimi: "Kimi",
     "qwen-code": "Qwen Code",
+    auggie: "Auggie CLI",
+    cline: "Cline",
+    "github-copilot-cli": "GitHub Copilot",
+    qoder: "Qoder CLI",
+    kiro: "Kiro CLI",
+    goose: "Goose",
+    trae: "Trae",
+    custom: "Custom Folder",
   },
   status: {
     running: "Running",
@@ -1422,6 +1522,42 @@ const EN_COPY = Object.freeze({
     quotaLatestContext: "Context",
     quotaCumulative: "Observed",
     quotaGeneratedAt: "Snapshot",
+    quotaBadgeLive: "LIVE",
+    quotaBalance: "Balance",
+    quotaUnlimited: "Unlimited",
+    quotaMcpRemaining: "MCP {rem}/{limit} left",
+    quotaGroups: {
+      gemini: "Gemini",
+      claudeGpt: "Claude & GPT",
+    },
+    quotaWindows: {
+      weekly: "Weekly",
+      monthly: "Monthly",
+      daily: "Daily",
+      hours: "{n}h",
+      days: "{n}d",
+      weeks: "{n}w",
+      months: "{n}mo",
+      minutes: "{n}m",
+      quota: "Quota",
+      token: "Token",
+      credit: "Credit",
+      pool: "Pool",
+    },
+    quotaPlanTypes: {
+      free: "Free",
+      plus: "Plus",
+      pro: "Pro",
+      team: "Team",
+      enterprise: "Enterprise",
+    },
+    quotaResetUnits: {
+      daysHours: "{d}d {h}h",
+      days: "{d}d",
+      hoursMins: "{h}h {m}m",
+      hours: "{h}h",
+      mins: "{m}m",
+    },
     modelLabel: "Model",
     modelDefault: "Default",
     modelPresetLabel: "Preset",
@@ -1474,6 +1610,48 @@ const EN_COPY = Object.freeze({
       not_running: "Not Running",
       quarantined: "Quarantined",
     },
+  },
+  agentHints: {
+    notInstalledDefault: "Install {engine} and rescan.",
+    installByEngine: {
+      claude: "Install Claude Code CLI: npm install -g @anthropic-ai/claude-code.",
+      codex: "Install Codex CLI (npm install -g @openai/codex) or Codex desktop app.",
+      gemini: "Install Gemini CLI: npm install -g @google/gemini-cli.",
+      opencode: "Install OpenCode: npm install -g opencode-ai.",
+      zcode: "Install ZCode desktop app or built-in CLI.",
+      dsh: "Install DeepSeek Harness (DSH) desktop app or add its CLI directory to PATH.",
+      antigravity: "Install and launch Antigravity desktop app (or install agy CLI).",
+      workbuddy: "Install and open WorkBuddy / CodeBuddy desktop app.",
+      cursor: "Install and open Cursor desktop app.",
+      windsurf: "Install and open Windsurf desktop app.",
+      trae: "Install and open Trae desktop app.",
+      qoder: "Install Qoder desktop app or Qoder CLI.",
+      kiro: "Install Kiro desktop app or Kiro CLI.",
+      kimi: "Install Kimi CLI: npm i -g @moonshot-ai/kimi-code.",
+      "qwen-code": "Install Qwen Code CLI: npm i -g @qwen-code/qwen-code.",
+      auggie: "Install Auggie CLI: npm i -g @augmentcode/auggie.",
+      cline: "Install Cline CLI: npm i -g cline.",
+      "github-copilot-cli": "Install GitHub Copilot CLI: npm i -g @github/copilot.",
+      goose: "Install Goose CLI and rescan.",
+    },
+    notLoggedInDefault: "Sign in or configure credentials for {engine} first.",
+    loginByEngine: {
+      zcode: "ZCode is not signed in. Open ZCode desktop or run zcode login.",
+      claude: "Claude Code is not signed in. Run claude login or set ANTHROPIC_API_KEY.",
+      codex: "Codex CLI is not signed in. Run codex login or set OPENAI_API_KEY.",
+      dsh: "DSH credentials are missing. Sign in via DeepSeek Harness desktop or configure ~/.dsh/.credentials.yaml.",
+      workbuddy: "WorkBuddy is not signed in. Run codebuddy login or set CODEBUDDY_API_KEY.",
+      opencode: "OpenCode credentials are missing. Run opencode auth login or set a provider API key.",
+      gemini: "Gemini CLI is not signed in. Run gemini to sign in or set GEMINI_API_KEY.",
+    },
+    notConfiguredDefault: "{engine} default model or provider settings are incomplete.",
+    notConfiguredByEngine: {
+      zcode: "ZCode default model is not configured yet.",
+    },
+    notOnPath: "Located {engine} at {path} (outside PATH; LocalMCP invokes it directly by full path).",
+    notRunning: "{engine} app is installed but not running; open {engine} to enable live dispatch.",
+    quarantined: "{engine} is quarantined by macOS Gatekeeper; clear the quarantine attribute and retry.",
+    readyAcp: "ACP v1 ready ({cmd})",
   },
   projectModal: {
     tag: "NEW // PROJECT",
@@ -2236,6 +2414,7 @@ const EN_COPY = Object.freeze({
 });
 
 const JA_COPY = Object.freeze({
+  langCode: "ja",
   brand: {
     name: "LocalMCP",
     cockpitTitle: "リモートコンソール",
@@ -2305,18 +2484,28 @@ const JA_COPY = Object.freeze({
   },
   engines: {
     all: "すべて",
+    agents: "Agents",
     antigravity: "Antigravity",
     codex: "Codex",
     claude: "Claude Code",
     dsh: "DSH",
     opencode: "OpenCode",
     gemini: "Gemini CLI",
+    "gemini-config": "Gemini",
     workbuddy: "WorkBuddy",
     cursor: "Cursor",
     windsurf: "Windsurf",
     zcode: "ZCode",
     kimi: "Kimi",
     "qwen-code": "Qwen Code",
+    auggie: "Auggie CLI",
+    cline: "Cline",
+    "github-copilot-cli": "GitHub Copilot",
+    qoder: "Qoder CLI",
+    kiro: "Kiro CLI",
+    goose: "Goose",
+    trae: "Trae",
+    custom: "カスタム",
   },
   status: {
     running: "実行中",
@@ -2538,6 +2727,42 @@ const JA_COPY = Object.freeze({
     quotaLatestContext: "コンテキスト",
     quotaCumulative: "累計トークン",
     quotaGeneratedAt: "取得時刻",
+    quotaBadgeLive: "リアルタイム",
+    quotaBalance: "残高",
+    quotaUnlimited: "無制限",
+    quotaMcpRemaining: "MCP 残り {rem}/{limit}",
+    quotaGroups: {
+      gemini: "Gemini",
+      claudeGpt: "Claude / GPT",
+    },
+    quotaWindows: {
+      weekly: "週次",
+      monthly: "月次",
+      daily: "日次",
+      hours: "{n}時間",
+      days: "{n}日",
+      weeks: "{n}週",
+      months: "{n}ヶ月",
+      minutes: "{n}分",
+      quota: "利用枠",
+      token: "トークン",
+      credit: "クレジット",
+      pool: "プール",
+    },
+    quotaPlanTypes: {
+      free: "無料",
+      plus: "Plus",
+      pro: "Pro",
+      team: "チーム",
+      enterprise: "法人",
+    },
+    quotaResetUnits: {
+      daysHours: "{d}日{h}時間",
+      days: "{d}日",
+      hoursMins: "{h}時間{m}分",
+      hours: "{h}時間",
+      mins: "{m}分",
+    },
     modelLabel: "モデル",
     modelDefault: "デフォルト",
     modelPresetLabel: "プリセット",
@@ -2590,6 +2815,48 @@ const JA_COPY = Object.freeze({
       not_running: "未起動",
       quarantined: "隔離済み",
     },
+  },
+  agentHints: {
+    notInstalledDefault: "{engine} をインストールして再スキャンしてください。",
+    installByEngine: {
+      claude: "Claude Code CLI をインストールしてください：npm install -g @anthropic-ai/claude-code。",
+      codex: "Codex CLI（npm install -g @openai/codex）または Codex デスクトップ版を導入してください。",
+      gemini: "Gemini CLI をインストールしてください：npm install -g @google/gemini-cli。",
+      opencode: "OpenCode をインストールしてください：npm install -g opencode-ai。",
+      zcode: "ZCode デスクトップ版または内蔵 CLI を導入してください。",
+      dsh: "DeepSeek Harness (DSH) デスクトップ版を導入するか、CLI パスを通してください。",
+      antigravity: "Antigravity デスクトップ版を起動するか、agy CLI を導入してください。",
+      workbuddy: "WorkBuddy / CodeBuddy デスクトップ版を導入して開いてください。",
+      cursor: "Cursor デスクトップ版を導入して開いてください。",
+      windsurf: "Windsurf デスクトップ版を導入して開いてください。",
+      trae: "Trae デスクトップ版を導入して開いてください。",
+      qoder: "Qoder デスクトップ版または Qoder CLI を導入してください。",
+      kiro: "Kiro デスクトップ版または Kiro CLI を導入してください。",
+      kimi: "Kimi CLI をインストールしてください：npm i -g @moonshot-ai/kimi-code。",
+      "qwen-code": "Qwen Code CLI をインストールしてください：npm i -g @qwen-code/qwen-code。",
+      auggie: "Auggie CLI をインストールしてください：npm i -g @augmentcode/auggie。",
+      cline: "Cline CLI をインストールしてください：npm i -g cline。",
+      "github-copilot-cli": "GitHub Copilot CLI をインストールしてください：npm i -g @github/copilot。",
+      goose: "Goose CLI をインストールして再スキャンしてください。",
+    },
+    notLoggedInDefault: "{engine} にログインまたは認証情報を設定してください。",
+    loginByEngine: {
+      zcode: "ZCode に未ログインです。デスクトップ版を開くか zcode login を実行してください。",
+      claude: "Claude Code に未ログインです。claude login を実行するか ANTHROPIC_API_KEY を設定してください。",
+      codex: "Codex CLI に未ログインです。codex login を実行するか OPENAI_API_KEY を設定してください。",
+      dsh: "DSH の認証情報が未設定です。DeepSeek Harness を開いてログインするか ~/.dsh/.credentials.yaml を設定してください。",
+      workbuddy: "WorkBuddy に未ログインです。codebuddy login を実行するか CODEBUDDY_API_KEY を設定してください。",
+      opencode: "OpenCode の認証情報が未設定です。opencode auth login を実行してください。",
+      gemini: "Gemini CLI に未ログインです。gemini を実行してログインするか GEMINI_API_KEY を設定してください。",
+    },
+    notConfiguredDefault: "{engine} のデフォルトモデルまたはプロバイダ設定が未完了です。",
+    notConfiguredByEngine: {
+      zcode: "ZCode のデフォルトモデルが未設定です。",
+    },
+    notOnPath: "{engine} を {path} で検出しました（PATH 外ですがフルパスで直接実行できます）。",
+    notRunning: "{engine} は導入済みですが未起動です。アプリを開くと連携できます。",
+    quarantined: "{engine} は macOS Gatekeeper により隔離されています。隔離解除後に再試行してください。",
+    readyAcp: "ACP v1 利用可能（{cmd}）",
   },
   projectModal: {
     tag: "NEW // PROJECT",
@@ -3529,4 +3796,246 @@ export function resolveTimelineEmptyHint(detail, { copy = null, locale = "", eng
     return statusLabel(detail?.status) || String(sess.emptyTimelineHint || "No messages yet");
   }
   return activeCopy?.status?.[detail?.status] || String(sess.emptyTimelineHint || "No messages yet");
+}
+
+function resolveCopyFromArg(copyOrLocale = null) {
+  if (copyOrLocale && typeof copyOrLocale === "object") {
+    if (copyOrLocale.session) return copyOrLocale;
+    if (copyOrLocale.quotaResetUnits || copyOrLocale.quotaBadgeLive || copyOrLocale.quotaWindows) {
+      return {
+        langCode: copyOrLocale.quotaBadgeLive === "LIVE" ? "en" : copyOrLocale.quotaBadgeLive === "リアルタイム" ? "ja" : "zh",
+        session: copyOrLocale,
+      };
+    }
+  }
+  if (typeof copyOrLocale === "string" && copyOrLocale.trim()) {
+    return getUiCopy(copyOrLocale);
+  }
+  return UI_COPY;
+}
+
+export function isPlaceholderModelName(model) {
+  const clean = String(model || "").trim();
+  if (!clean) return true;
+  return /^<synthetic>$/i.test(clean);
+}
+
+export function localizeQuotaGroupName(rawGroup, copyOrLocale = null) {
+  const clean = String(rawGroup || "").trim();
+  if (!clean) return "";
+  const activeCopy = resolveCopyFromArg(copyOrLocale);
+  const grp = activeCopy?.session?.quotaGroups || {};
+  const low = clean.toLowerCase();
+  if (low === "gemini models" || low === "gemini") {
+    return grp.gemini || "Gemini";
+  }
+  if (/^claude\s*(?:and|&|\/)\s*gpt(?:\s+models)?$/i.test(clean)) {
+    return grp.claudeGpt || "Claude / GPT";
+  }
+  return clean;
+}
+
+export function localizeQuotaWindowLabel(rawWindow, copyOrLocale = null) {
+  const clean = String(rawWindow || "").trim();
+  if (!clean) return "";
+  const activeCopy = resolveCopyFromArg(copyOrLocale);
+  const sess = activeCopy?.session || {};
+  const w = sess.quotaWindows || {};
+  const low = clean.toLowerCase();
+
+  const mcpMatch = clean.match(/^MCP\s*\((\d+)\s*\/\s*(\d+)\)$/i);
+  if (mcpMatch) {
+    return (sess.quotaMcpRemaining || "MCP 剩余 {rem}/{limit}")
+      .replace("{rem}", mcpMatch[1])
+      .replace("{limit}", mcpMatch[2]);
+  }
+  if (low === "mcp") return "MCP";
+  if (low === "weekly" || /^weekly\s+limit(?:\s+remaining)?$/i.test(clean)) {
+    return w.weekly || "Weekly";
+  }
+  if (low === "monthly") return w.monthly || "Monthly";
+  if (low === "daily") return w.daily || "Daily";
+  if (/^(?:five[- ]?hour|5[- ]?hour)\s+limit(?:\s+remaining)?$/i.test(clean)) {
+    return (w.hours || "{n}h").replace("{n}", "5");
+  }
+
+  let m = clean.match(/^(\d+)\s*h(?:ours?)?$/i);
+  if (m) return (w.hours || "{n}h").replace("{n}", m[1]);
+  m = clean.match(/^(\d+)\s*d(?:ays?)?$/i);
+  if (m) return (w.days || "{n}d").replace("{n}", m[1]);
+  m = clean.match(/^(\d+)\s*w(?:eeks?)?$/i);
+  if (m) return (w.weeks || "{n}w").replace("{n}", m[1]);
+  m = clean.match(/^(\d+)\s*mo(?:nths?)?$/i);
+  if (m) return (w.months || "{n}mo").replace("{n}", m[1]);
+  m = clean.match(/^(\d+)\s*m(?:in(?:utes?)?)?$/i);
+  if (m) return (w.minutes || "{n}m").replace("{n}", m[1]);
+
+  if (low === "quota") return w.quota || "Quota";
+  if (low === "token" || low === "tokens") return w.token || "Token";
+  if (low === "credit" || low === "credits") return w.credit || "Credit";
+  if (low === "pool") return w.pool || "Pool";
+  if (low === "unlimited") return sess.quotaUnlimited || "Unlimited";
+  return clean;
+}
+
+function isGenericQuotaBucketName(name, winRaw, locWin) {
+  const clean = String(name || "").trim();
+  if (!clean) return true;
+  if (/^(?:weekly|five[- ]?hour|5[- ]?hour|hourly|daily|monthly)\s+limit(?:\s+remaining)?$/i.test(clean)) {
+    return true;
+  }
+  if (/^(?:quota|pool|remaining|window)$/i.test(clean)) return true;
+  const low = clean.toLowerCase();
+  if (winRaw && low === winRaw.toLowerCase()) return true;
+  if (locWin && localizeQuotaWindowLabel(clean) === localizeQuotaWindowLabel(winRaw)) return true;
+  return false;
+}
+
+export function localizeQuotaBucketLabel(bucket, copyOrLocale = null, { includeGroup = false, groupName = "" } = {}) {
+  const activeCopy = resolveCopyFromArg(copyOrLocale);
+  const sess = activeCopy?.session || {};
+  const w = sess.quotaWindows || {};
+
+  const bWinRaw = String(bucket?.window || "").trim();
+  const bNameRaw = String(bucket?.name || bucket?.label || "").trim();
+  const isMcp =
+    String(bucket?.label || "").toUpperCase() === "MCP" ||
+    /^MCP\b/i.test(bWinRaw) ||
+    /^MCP\b/i.test(bNameRaw);
+
+  if (isMcp && Number(bucket?.limit) > 0 && bucket?.remaining !== undefined && bucket?.remaining !== null) {
+    return (sess.quotaMcpRemaining || "MCP 剩余 {rem}/{limit}")
+      .replace("{rem}", String(bucket.remaining))
+      .replace("{limit}", String(bucket.limit));
+  }
+
+  const locWin = localizeQuotaWindowLabel(bWinRaw, activeCopy);
+  const locGroup = groupName ? localizeQuotaGroupName(groupName, activeCopy) : "";
+  const genericName = isGenericQuotaBucketName(bNameRaw, bWinRaw, locWin);
+  const locName = bNameRaw ? localizeQuotaWindowLabel(bNameRaw, activeCopy) : "";
+
+  if (includeGroup && locGroup) {
+    if (genericName) {
+      return locWin ? `${locGroup} · ${locWin}` : locGroup;
+    }
+    return locWin && locWin !== locName ? `${locGroup} · ${locName} (${locWin})` : `${locGroup} · ${locName}`;
+  }
+
+  if (genericName) {
+    return locWin || locName || String(bucket?.id || w.quota || "Quota");
+  }
+  if (locWin && locWin !== locName) {
+    return `${locName} (${locWin})`;
+  }
+  return locName || locWin || String(bucket?.id || w.quota || "Quota");
+}
+
+export function localizePlanType(rawPlan, copyOrLocale = null) {
+  const clean = String(rawPlan || "").trim();
+  if (!clean) return "";
+  const activeCopy = resolveCopyFromArg(copyOrLocale);
+  const sess = activeCopy?.session || {};
+  const map = sess.quotaPlanTypes || {};
+  const low = clean.toLowerCase();
+  if (low === "free") return map.free || clean;
+  if (low === "plus") return map.plus || "Plus";
+  if (low === "pro") return map.pro || "Pro";
+  if (low === "team" || low === "teams") return map.team || clean;
+  if (low === "enterprise") return map.enterprise || clean;
+  if (low === "unlimited") return sess.quotaUnlimited || clean;
+  return clean;
+}
+
+export function formatQuotaResetLocalized(raw, copyOrLocale = null) {
+  const clean = String(raw || "").trim();
+  if (!clean) return "";
+  const num = Number(clean);
+  const ms =
+    Number.isFinite(num) && num > 0
+      ? (num > 1e12 ? num : num * 1000)
+      : Date.parse(clean);
+  if (!Number.isFinite(ms)) return clean;
+
+  const activeCopy = resolveCopyFromArg(copyOrLocale);
+  const u = activeCopy?.session?.quotaResetUnits || {};
+  const diffMs = ms - Date.now();
+  if (diffMs > 0 && diffMs < 48 * 3_600_000) {
+    const totalMins = Math.max(1, Math.round(diffMs / 60_000));
+    const hours = Math.floor(totalMins / 60);
+    const mins = totalMins % 60;
+    if (hours >= 24) {
+      const days = Math.floor(hours / 24);
+      const remHours = hours % 24;
+      if (remHours > 0) {
+        return (u.daysHours || "{d}d {h}h").replace("{d}", String(days)).replace("{h}", String(remHours));
+      }
+      return (u.days || "{d}d").replace("{d}", String(days));
+    }
+    if (hours > 0) {
+      if (mins > 0) {
+        return (u.hoursMins || "{h}h {m}m").replace("{h}", String(hours)).replace("{m}", String(mins));
+      }
+      return (u.hours || "{h}h").replace("{h}", String(hours));
+    }
+    return (u.mins || "{m}m").replace("{m}", String(mins));
+  }
+  const d = new Date(ms);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  return `${d.getMonth() + 1}/${d.getDate()} ${hh}:${mm}`;
+}
+
+export function resolveAgentAvailabilityHint(row = {}, copyOrLocale = null) {
+  const activeCopy = resolveCopyFromArg(copyOrLocale);
+  const lang = activeCopy?.langCode || "zh";
+  const engine = String(row?.engine || "").trim().toLowerCase();
+  const issue = String(row?.agentIssue ?? row?.issue ?? "").trim().toLowerCase();
+  const activationMode = String(row?.agentActivationMode ?? row?.activationMode ?? "").trim().toLowerCase();
+  const rawNext = String(row?.agentNextStep ?? row?.nextStep ?? "").trim();
+  const executable = String(row?.executable || "").trim();
+  const acpCommand = String(row?.acpCommand || "").trim();
+
+  if (lang === "zh" && rawNext) {
+    return rawNext;
+  }
+
+  const engineLabel =
+    (engine && activeCopy?.engines?.[engine]) ||
+    String(row?.label || row?.engine || "Agent").trim();
+  const hints = activeCopy?.agentHints || {};
+
+  if (issue === "not_installed" || activationMode === "not_installed") {
+    const tpl = (engine && hints.installByEngine?.[engine]) || hints.notInstalledDefault || rawNext;
+    return String(tpl || "").replace("{engine}", engineLabel);
+  }
+  if (issue === "not_logged_in") {
+    const tpl = (engine && hints.loginByEngine?.[engine]) || hints.notLoggedInDefault || rawNext;
+    return String(tpl || "").replace("{engine}", engineLabel);
+  }
+  if (issue === "not_configured") {
+    const tpl = (engine && hints.notConfiguredByEngine?.[engine]) || hints.notConfiguredDefault || rawNext;
+    return String(tpl || "").replace("{engine}", engineLabel);
+  }
+  if (issue === "not_on_path") {
+    if (executable && hints.notOnPath) {
+      return hints.notOnPath.replace("{engine}", engineLabel).replace("{path}", executable);
+    }
+    return rawNext || (hints.notOnPath || "").replace("{engine}", engineLabel).replace("{path}", engine);
+  }
+  if (issue === "not_running" || activationMode === "needs_desktop_open") {
+    return String(hints.notRunning || rawNext).replace(/\{engine\}/g, engineLabel);
+  }
+  if (issue === "quarantined") {
+    const base = String(hints.quarantined || rawNext).replace(/\{engine\}/g, engineLabel);
+    const xattrMatch = rawNext.match(/xattr[^\n`]+/);
+    return xattrMatch ? `${base} (${xattrMatch[0]})` : base;
+  }
+  if (activationMode === "needs_cli_login") {
+    const tpl = (engine && hints.loginByEngine?.[engine]) || hints.notLoggedInDefault || rawNext;
+    return String(tpl || "").replace("{engine}", engineLabel);
+  }
+  if (acpCommand && hints.readyAcp) {
+    return hints.readyAcp.replace("{cmd}", acpCommand);
+  }
+  return rawNext || acpCommand || "";
 }

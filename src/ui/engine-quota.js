@@ -5,6 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { sanitizeSensitiveText } from "../agents/store.js";
+import { findActiveAntigravityHub, resolveAntigravityDaemonDir } from "../agents/providers/antigravity-transcript.js";
+import { isPlaceholderModelName } from "./copy.js";
 import { listAllCodexRolloutFiles } from "./session-index.js";
 
 const execFileAsync = promisify(execFile);
@@ -166,7 +168,23 @@ function isEncryptedSecret(val) {
 
 function extractPlainSecret(obj) {
   if (!obj || typeof obj !== "object") return "";
-  for (const field of ["apiKey", "api_key", "key", "token", "accessToken", "access_token", "authToken", "access"]) {
+  for (const field of [
+    "apiKey",
+    "api_key",
+    "key",
+    "token",
+    "accessToken",
+    "access_token",
+    "authToken",
+    "access",
+    "OPENAI_API_KEY",
+    "CODEX_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "API_KEY",
+  ]) {
     const v = obj[field];
     if (typeof v === "string" && v.trim() && !isEncryptedSecret(v)) {
       return v.trim();
@@ -208,7 +226,10 @@ function extractCredentialFromAny(val) {
   return { hasCredential: false, encrypted: false, plainKey: "", authKind: "none" };
 }
 
-async function fetchJsonWithTimeout(url, { headers = {}, timeoutMs = DEFAULT_PROBE_TIMEOUT_MS, fetchFn = globalThis.fetch } = {}) {
+async function fetchJsonWithTimeout(
+  url,
+  { method = "GET", headers = {}, body = undefined, timeoutMs = DEFAULT_PROBE_TIMEOUT_MS, fetchFn = globalThis.fetch } = {}
+) {
   if (typeof fetchFn !== "function") {
     return { ok: false, errorCode: "no_fetch", status: 0, data: null };
   }
@@ -217,8 +238,9 @@ async function fetchJsonWithTimeout(url, { headers = {}, timeoutMs = DEFAULT_PRO
   try {
     const fetchPromise = Promise.resolve(
       fetchFn(url, {
-        method: "GET",
+        method,
         headers,
+        ...(body !== undefined ? { body } : {}),
         signal: ctrl.signal,
       })
     );
@@ -307,9 +329,15 @@ function parseBigModelQuotaResponse(payload) {
     const resetAt = Number.isFinite(resetMs) && resetMs > 0 ? new Date(resetMs).toISOString() : "";
     const windowLabel = formatBigModelWindowLabel(item);
     const isMcp = String(item.type || "").toUpperCase() === "TIME_LIMIT";
+    const remainingCount =
+      Number.isFinite(Number(item.usage)) && Number(item.usage) > 0
+        ? Number.isFinite(Number(item.remaining))
+          ? Number(item.remaining)
+          : Math.max(0, Number(item.usage) - (Number(item.currentValue) || 0))
+        : 0;
     buckets.push({
       id: `bm-${String(item.type || i).toLowerCase()}-${i}`,
-      window: isMcp && Number(item.usage) > 0 ? `MCP (${Number(item.currentValue) || 0}/${Number(item.usage)})` : windowLabel,
+      window: isMcp && Number(item.usage) > 0 ? `MCP (${remainingCount}/${Number(item.usage)})` : windowLabel,
       label: windowLabel,
       usedPercent,
       remainingPercent,
@@ -318,7 +346,7 @@ function parseBigModelQuotaResponse(payload) {
         ? {
             limit: Number(item.usage),
             used: Number(item.currentValue) || 0,
-            remaining: Number.isFinite(Number(item.remaining)) ? Number(item.remaining) : Math.max(0, Number(item.usage) - (Number(item.currentValue) || 0)),
+            remaining: remainingCount,
           }
         : {}),
     });
@@ -346,29 +374,46 @@ function parseBigModelSubscription(payload) {
   return String(active.productName || active.productBigTitle || "").trim();
 }
 
-function classifyProviderProbeKind({ providerId = "", host = "", baseUrl = "", name = "" } = {}) {
+export function classifyProviderProbeKind({
+  providerId = "",
+  host = "",
+  baseUrl = "",
+  name = "",
+  websiteUrl = "",
+  modelProvider = "",
+} = {}) {
   const idLow = String(providerId || "").toLowerCase();
   const hostLow = String(host || "").toLowerCase();
   const urlLow = String(baseUrl || "").toLowerCase();
   const nameLow = String(name || "").toLowerCase();
+  const siteLow = String(websiteUrl || "").toLowerCase();
+  const mpLow = String(modelProvider || "").toLowerCase();
 
-  if (
+  const isCnBigModel =
     hostLow === "open.bigmodel.cn" ||
     hostLow === "bigmodel.cn" ||
-    hostLow === "api.z.ai" ||
-    hostLow === "z.ai" ||
-    /bigmodel-coding-plan|zai-coding-plan|zhipuai-coding-plan|zai-coding/.test(idLow)
-  ) {
-    const isZai = hostLow.includes("z.ai") || (/^builtin:zai|^zai(-|$)/.test(idLow) && !hostLow.includes("bigmodel.cn"));
+    /bigmodel|zhipu|zai-coding-cn/.test(idLow) ||
+    /bigmodel|zhipu/.test(nameLow);
+  const isGlobalZai =
+    !isCnBigModel &&
+    (hostLow === "api.z.ai" ||
+      hostLow === "z.ai" ||
+      /^builtin:zai|^zai(?:-coding)?(?:$|-)/.test(idLow) ||
+      /\bz\.ai\b/.test(nameLow));
+  if (isCnBigModel || isGlobalZai) {
     return {
       kind: "bigmodel_coding_plan",
-      origin: isZai ? "https://api.z.ai" : "https://open.bigmodel.cn",
+      origin: isCnBigModel ? "https://open.bigmodel.cn" : "https://api.z.ai",
     };
   }
   if (hostLow === "openrouter.ai" || idLow === "openrouter") {
     return { kind: "openrouter", origin: "https://openrouter.ai" };
   }
-  if (hostLow === "api.deepseek.com" || (/^deepseek/.test(idLow) && (!hostLow || hostLow.includes("deepseek.com")))) {
+  if (
+    hostLow === "api.deepseek.com" ||
+    (/^deepseek(?:-official)?$/.test(idLow) && (!hostLow || hostLow.includes("deepseek.com"))) ||
+    (/^deepseek/.test(idLow) && (!hostLow || hostLow.includes("deepseek.com")))
+  ) {
     return { kind: "deepseek", origin: "https://api.deepseek.com" };
   }
   if (hostLow === "api.siliconflow.cn" || hostLow === "api.siliconflow.com" || /^siliconflow/.test(idLow)) {
@@ -387,6 +432,17 @@ function classifyProviderProbeKind({ providerId = "", host = "", baseUrl = "", n
       kind: "moonshot",
       origin: hostLow.includes("moonshot.ai") ? "https://api.moonshot.ai" : "https://api.moonshot.cn",
     };
+  }
+  const isNewApiHint =
+    /(?:^|[-_\s])(newapi|oneapi|new-api|one-api|veloera|donehub|done-hub)(?:$|[-_\s])/.test(`${idLow} ${nameLow} ${mpLow}`) ||
+    /newapi\.pro|oneapi/.test(siteLow);
+  if (isNewApiHint && baseUrl) {
+    try {
+      const parsed = new URL(baseUrl);
+      if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+        return { kind: "newapi", origin: parsed.origin };
+      }
+    } catch {}
   }
   return null;
 }
@@ -601,6 +657,110 @@ async function probeKnownProviderQuota({
       buckets: [],
       quotaText: formatMoney(amt, cur),
       balance: { amount: amt, currency: cur },
+    };
+  }
+
+  if (probeSpec.kind === "newapi") {
+    const headers = { Authorization: `Bearer ${apiKey}` };
+    const tokenRes = await fetchJsonWithTimeout(`${probeSpec.origin}/api/usage/token`, {
+      headers,
+      timeoutMs,
+      fetchFn,
+    });
+    if (!tokenRes.ok && tokenRes.errorCode === "auth_failed") {
+      return { quotaStatus: "error", errorCode: tokenRes.errorCode, httpStatus: tokenRes.status, buckets: [], quotaText: "" };
+    }
+    if (tokenRes.ok && tokenRes.data && typeof tokenRes.data === "object") {
+      const d = tokenRes.data?.data && typeof tokenRes.data.data === "object" ? tokenRes.data.data : tokenRes.data;
+      if (d?.unlimited_quota === true) {
+        return {
+          quotaStatus: "ok",
+          buckets: [],
+          quotaText: "Unlimited",
+          unlimited: true,
+        };
+      }
+      const granted = Number(d?.total_granted);
+      const avail = Number(d?.total_available);
+      if (Number.isFinite(avail) && avail >= 0 && (d?.object === "token_usage" || Number.isFinite(granted))) {
+        const scale = Math.max(Number.isFinite(granted) ? granted : 0, avail) >= 1000 ? 500_000 : 1;
+        const availUsd = avail / scale;
+        const grantedUsd = Number.isFinite(granted) && granted > 0 ? granted / scale : 0;
+        const remPct =
+          Number.isFinite(granted) && granted > 0
+            ? Math.max(0, Math.min(100, Math.round((avail / granted) * 1000) / 10))
+            : null;
+        const expSec = Number(d?.expires_at || 0);
+        const resetAt = Number.isFinite(expSec) && expSec > 0 ? new Date(expSec * 1000).toISOString() : "";
+        const buckets =
+          remPct !== null
+            ? [
+                {
+                  id: "newapi-token",
+                  window: "Quota",
+                  remainingPercent: remPct,
+                  usedPercent: Math.round((100 - remPct) * 10) / 10,
+                  resetAt,
+                },
+              ]
+            : [];
+        const quotaText =
+          grantedUsd > 0 ? `${formatMoney(availUsd, "USD")} / ${formatMoney(grantedUsd, "USD")}` : formatMoney(availUsd, "USD");
+        return {
+          quotaStatus: "ok",
+          buckets,
+          quotaText,
+          balance: { amount: Math.round(availUsd * 100) / 100, currency: "USD" },
+        };
+      }
+    }
+
+    const subRes = await fetchJsonWithTimeout(`${probeSpec.origin}/v1/dashboard/billing/subscription`, {
+      headers,
+      timeoutMs,
+      fetchFn,
+    });
+    if (!subRes.ok) {
+      if (subRes.errorCode === "auth_failed" || subRes.errorCode === "timeout") {
+        return { quotaStatus: "error", errorCode: subRes.errorCode, httpStatus: subRes.status, buckets: [], quotaText: "" };
+      }
+      return { quotaStatus: "not_exposed", buckets: [], quotaText: "" };
+    }
+    const rawLimit = subRes.data?.hard_limit_usd ?? subRes.data?.soft_limit_usd;
+    const limitUsd = Number(rawLimit);
+    if (!Number.isFinite(limitUsd) || limitUsd < 0) {
+      return { quotaStatus: "not_exposed", buckets: [], quotaText: "" };
+    }
+    const usageRes = await fetchJsonWithTimeout(`${probeSpec.origin}/v1/dashboard/billing/usage`, {
+      headers,
+      timeoutMs,
+      fetchFn,
+    });
+    const usedUsd =
+      usageRes.ok && Number.isFinite(Number(usageRes.data?.total_usage))
+        ? Number(usageRes.data.total_usage) / 100
+        : 0;
+    const remUsd = Math.max(0, limitUsd - usedUsd);
+    const remPct = limitUsd > 0 ? Math.max(0, Math.min(100, Math.round((remUsd / limitUsd) * 1000) / 10)) : null;
+    const buckets =
+      remPct !== null
+        ? [
+            {
+              id: "newapi-billing",
+              window: "Quota",
+              remainingPercent: remPct,
+              usedPercent: Math.round((100 - remPct) * 10) / 10,
+              resetAt: "",
+            },
+          ]
+        : [];
+    const quotaText =
+      limitUsd > 0 ? `${formatMoney(remUsd, "USD")} / ${formatMoney(limitUsd, "USD")}` : formatMoney(remUsd, "USD");
+    return {
+      quotaStatus: "ok",
+      buckets,
+      quotaText,
+      balance: { amount: Math.round(remUsd * 100) / 100, currency: "USD" },
     };
   }
 
@@ -1142,6 +1302,7 @@ export async function collectZCodeQuota({
         modelCount: mSummary.modelCount,
         quotaStatus: probeRes.quotaStatus || "not_exposed",
         quotaText: probeRes.quotaText || "",
+        ...(probeRes.planType ? { planType: probeRes.planType } : {}),
         ...(Array.isArray(probeRes.buckets) && probeRes.buckets.length > 0 ? { buckets: probeRes.buckets } : {}),
         ...(probeRes.balance ? { balance: probeRes.balance } : {}),
         ...(probeRes.errorCode ? { errorCode: probeRes.errorCode } : {}),
@@ -1224,12 +1385,15 @@ export async function collectZCodeQuota({
     quotaStatus = "third_party_only";
   }
 
+  const activeProvider = officialBuckets.length === 0 ? pickActiveProvider(providers) : null;
+
   return {
     hasAnyConfig: hasAnyFile || Boolean(envOfficialKey) || dbStats.sessionCount > 0,
     quotaSupported,
     quotaStatus,
     ...(officialError ? { error: officialError } : {}),
     ...(planType ? { planType } : {}),
+    ...(activeProvider ? { activeProvider } : {}),
     officialAuth: {
       loggedIn: officialLoggedIn,
       provider: officialLoggedIn ? providers[0]?.name || "BigModel" : "",
@@ -1274,6 +1438,7 @@ export async function collectOpenCodeQuota({
   env = process.env,
   fetchFn = globalThis.fetch,
   timeoutMs = DEFAULT_PROBE_TIMEOUT_MS,
+  ccSwitchProviders = [],
 } = {}) {
   const dataHome = hasNonEmptyString(env?.XDG_DATA_HOME)
     ? resolveUserPath(env.XDG_DATA_HOME, homeDir)
@@ -1457,6 +1622,26 @@ export async function collectOpenCodeQuota({
     });
   }
 
+  // 5. Merge cc-switch providers (app_type = 'opencode')
+  for (const cp of Array.isArray(ccSwitchProviders) ? ccSwitchProviders : []) {
+    if (!cp?.id) continue;
+    upsertThirdParty(cp.id, {
+      name: cp.name || cp.id,
+      host: cp.host || "",
+      baseUrl: cp.baseUrl || "",
+      hasCredential: Boolean(cp.hasCredential),
+      authKind: cp.authKind || "none",
+      plainKey: cp.plainKey || "",
+      models: cp.models || [],
+      websiteUrl: cp.websiteUrl || "",
+      modelProvider: cp.modelProvider || "",
+      isCurrent: Boolean(cp.isCurrent),
+    });
+    if (cp.isCurrent && !defaultProviderId) {
+      defaultProviderId = cp.id;
+    }
+  }
+
   const officialLoggedIn = officialItems.length > 0;
 
   // Probe third-party providers concurrently
@@ -1469,19 +1654,21 @@ export async function collectOpenCodeQuota({
           host: tp.host,
           baseUrl: tp.baseUrl,
           name: tp.name,
+          websiteUrl: tp.websiteUrl,
+          modelProvider: tp.modelProvider,
         });
         if (probeSpec) {
           probeRes = await probeKnownProviderQuota({
             probeSpec,
             apiKey: tp.plainKey,
-            includeSubscription: false,
+            includeSubscription: probeSpec.kind === "bigmodel_coding_plan",
             fetchFn,
             timeoutMs,
           });
         }
       }
       const mSummary = summarizeModelsList(tp.models);
-      const isDefault = Boolean(defaultProviderId && tp.id === defaultProviderId);
+      const isDefault = Boolean((defaultProviderId && tp.id === defaultProviderId) || (!defaultProviderId && tp.isCurrent));
       const obsRaw = dbStats.byProvider.get(tp.id);
       const obs = obsRaw ? { calls: obsRaw.calls, totalTokens: obsRaw.totalTokens, latestModel: obsRaw.latestModel } : null;
       return {
@@ -1498,6 +1685,7 @@ export async function collectOpenCodeQuota({
         modelCount: mSummary.modelCount,
         quotaStatus: probeRes.quotaStatus || "not_exposed",
         quotaText: probeRes.quotaText || "",
+        ...(probeRes.planType ? { planType: probeRes.planType } : {}),
         ...(Array.isArray(probeRes.buckets) && probeRes.buckets.length > 0 ? { buckets: probeRes.buckets } : {}),
         ...(probeRes.balance ? { balance: probeRes.balance } : {}),
         ...(probeRes.errorCode ? { errorCode: probeRes.errorCode } : {}),
@@ -1541,10 +1729,13 @@ export async function collectOpenCodeQuota({
     quotaStatus = "third_party_only";
   }
 
+  const activeProvider = pickActiveProvider(providers);
+
   return {
     hasAnyConfig: Boolean(authData || opencodeCfg || officialLoggedIn || thirdPartyProbed.length > 0 || dbStats.sessionCount > 0),
     quotaSupported: false,
     quotaStatus,
+    ...(activeProvider ? { activeProvider } : {}),
     officialAuth: {
       loggedIn: officialLoggedIn,
       provider: officialLoggedIn ? officialItems[0].name : "",
@@ -1706,73 +1897,1374 @@ function resolveAgyBinary(agProbe, homeDir, env = process.env) {
   return existsSync(candidate) ? candidate : "";
 }
 
+function parseAntigravityModelConfigs(rawConfigs) {
+  const list = Array.isArray(rawConfigs) ? rawConfigs : [];
+  const geminiModels = [];
+  const thirdPartyModels = [];
+  for (const c of list) {
+    if (!c || typeof c !== "object") continue;
+    const remFrac = Number(c?.quotaInfo?.remainingFraction);
+    if (!Number.isFinite(remFrac)) continue;
+    const remainingPercent = Math.max(0, Math.min(100, Math.round(remFrac * 1000) / 10));
+    const resetAt = String(c?.quotaInfo?.resetTime || "").trim();
+    const rawLabel = String(c?.label || c?.modelId || c?.modelOrAlias?.model || "").trim();
+    const modelId = String(c?.modelId || c?.modelOrAlias?.model || "").trim();
+    const isClaudeOrGpt = /claude|gpt|sonnet|opus|haiku|openai|anthropic|\bo[134]\b/i.test(`${rawLabel} ${modelId}`);
+    const entry = {
+      id: modelId || rawLabel || `m-${geminiModels.length + thirdPartyModels.length}`,
+      baseLabel: rawLabel.replace(/\s*\((?:High|Medium|Low|XHigh|Minimal|Thinking)\)\s*$/i, "").trim() || rawLabel,
+      remainingPercent,
+      usedPercent: Math.round((100 - remainingPercent) * 10) / 10,
+      resetAt,
+    };
+    if (isClaudeOrGpt) {
+      thirdPartyModels.push(entry);
+    } else {
+      geminiModels.push(entry);
+    }
+  }
+
+  const buildBuckets = (entries, prefix) => {
+    if (entries.length === 0) return [];
+    const dedup = new Map();
+    for (const e of entries) {
+      const key = `${Math.round(e.remainingPercent * 10)}|${e.resetAt}`;
+      if (!dedup.has(key)) dedup.set(key, e);
+    }
+    const unique = Array.from(dedup.values());
+    if (unique.length === 1) {
+      const only = unique[0];
+      return [
+        {
+          id: `${prefix}-quota`,
+          name: "Quota",
+          window: "Quota",
+          remainingPercent: only.remainingPercent,
+          usedPercent: only.usedPercent,
+          resetAt: only.resetAt,
+        },
+      ];
+    }
+    return unique.slice(0, 4).map((e, idx) => ({
+      id: `${prefix}-${idx}-${sanitizeQuotaText(e.id, 32)}`,
+      name: sanitizeQuotaText(e.baseLabel || "Quota", 64),
+      window: "Quota",
+      remainingPercent: e.remainingPercent,
+      usedPercent: e.usedPercent,
+      resetAt: e.resetAt,
+    }));
+  };
+
+  const groups = [];
+  const gBuckets = buildBuckets(geminiModels, "gemini");
+  if (gBuckets.length > 0) {
+    groups.push({ name: "Gemini Models", buckets: gBuckets });
+  }
+  const tpBuckets = buildBuckets(thirdPartyModels, "3p");
+  if (tpBuckets.length > 0) {
+    groups.push({ name: "Claude and GPT models", buckets: tpBuckets });
+  }
+  return groups;
+}
+
+export async function collectAntigravityHubQuota({
+  homeDir = os.homedir(),
+  fetchFn = globalThis.fetch,
+  timeoutMs = DEFAULT_PROBE_TIMEOUT_MS,
+} = {}) {
+  const hub = findActiveAntigravityHub(resolveAntigravityDaemonDir(homeDir));
+  if (!hub || typeof fetchFn !== "function") return null;
+  const headers = {
+    "content-type": "application/json",
+    "x-codeium-csrf-token": hub.csrfToken,
+    "connect-protocol-version": "1",
+  };
+  const body = JSON.stringify({
+    metadata: { ideName: "antigravity", extensionName: "antigravity", locale: "en" },
+  });
+  const baseUrl = `http://127.0.0.1:${hub.httpPort}/exa.language_server_pb.LanguageServerService`;
+
+  let res = await fetchJsonWithTimeout(`${baseUrl}/GetUserStatus`, {
+    method: "POST",
+    headers,
+    body,
+    timeoutMs,
+    fetchFn,
+  });
+  let userStatus = res.ok ? res.data?.userStatus : null;
+  let modelConfigs = userStatus?.cascadeModelConfigData?.clientModelConfigs;
+
+  if (!res.ok || !Array.isArray(modelConfigs) || modelConfigs.length === 0) {
+    const fallbackRes = await fetchJsonWithTimeout(`${baseUrl}/GetCommandModelConfigs`, {
+      method: "POST",
+      headers,
+      body,
+      timeoutMs,
+      fetchFn,
+    });
+    if (fallbackRes.ok && fallbackRes.data) {
+      res = fallbackRes;
+      if (!userStatus && fallbackRes.data.userStatus) userStatus = fallbackRes.data.userStatus;
+      modelConfigs =
+        fallbackRes.data?.clientModelConfigs ||
+        fallbackRes.data?.cascadeModelConfigData?.clientModelConfigs ||
+        modelConfigs;
+    }
+  }
+
+  if (!res.ok) {
+    return {
+      quotaStatus: "unavailable",
+      groups: [],
+      planType: "",
+      error: res.errorCode === "timeout" ? "timeout" : "",
+    };
+  }
+
+  const planType = sanitizeQuotaText(
+    userStatus?.planStatus?.planInfo?.planName || userStatus?.userTier?.name || "",
+    48
+  );
+  const groups = parseAntigravityModelConfigs(modelConfigs);
+  if (groups.length === 0) {
+    return { quotaStatus: "unavailable", groups: [], planType, error: "" };
+  }
+  return { quotaStatus: "ok", groups, planType, error: "" };
+}
+
 export async function collectAntigravityQuota({
   agProbe = null,
   homeDir = os.homedir(),
   env = process.env,
   timeoutMs = DEFAULT_ENGINE_QUOTA_TIMEOUT_MS,
   execFileFn = execFileAsync,
+  fetchFn = globalThis.fetch,
 } = {}) {
   const agyBin = resolveAgyBinary(agProbe, homeDir, env);
-  if (!agyBin) {
+  const hasHub = Boolean(findActiveAntigravityHub(resolveAntigravityDaemonDir(homeDir)));
+
+  if (!agyBin && !hasHub) {
     return { quotaStatus: agProbe?.issue === "not_logged_in" ? "unauthenticated" : "unavailable", groups: [], error: "" };
   }
-  try {
-    const res = await runWithTimeout(
-      () =>
-        execFileFn(agyBin, ["usage", "--json"], {
-          encoding: "utf8",
-          timeout: Math.max(500, Number(timeoutMs) || DEFAULT_ENGINE_QUOTA_TIMEOUT_MS),
-          windowsHide: true,
-        }),
-      timeoutMs,
-      null
-    );
-    if (res.timedOut) {
-      return { quotaStatus: "unavailable", groups: [], error: "timeout" };
-    }
-    if (res.error) {
-      return {
-        quotaStatus: "unavailable",
-        groups: [],
-        error: sanitizeQuotaText(res.error?.message || "agy usage failed", 160),
-      };
-    }
-    const parsed = JSON.parse(String(res.value?.stdout || "{}").trim());
-    const rawGroups = Array.isArray(parsed?.command?.data?.groups) ? parsed.command.data.groups : [];
-    const groups = rawGroups.map((g) => ({
-      name: sanitizeQuotaText(g.name || "", 80),
-      description: sanitizeQuotaText(g.description || "", 120),
-      buckets: (Array.isArray(g.buckets) ? g.buckets : []).map((b) => {
-        const rem = Number.isFinite(Number(b.remaining_fraction))
-          ? Math.max(0, Math.min(100, Math.round(Number(b.remaining_fraction) * 1000) / 10))
-          : null;
-        return {
-          id: String(b.id || ""),
-          name: sanitizeQuotaText(b.name || "", 80),
-          window: sanitizeQuotaText(b.window || "", 40),
-          remainingPercent: rem,
-          usedPercent: rem !== null ? Math.round((100 - rem) * 10) / 10 : null,
-          resetAt: String(b.reset_time || ""),
-          description: sanitizeQuotaText(b.description || "", 120),
-        };
-      }),
-    }));
-    if (groups.length > 0) {
-      return { quotaStatus: "ok", groups, error: "" };
-    }
+
+  const hubPromise = hasHub
+    ? collectAntigravityHubQuota({
+        homeDir,
+        fetchFn,
+        timeoutMs: Math.min(2500, Math.max(200, Number(timeoutMs) || DEFAULT_ENGINE_QUOTA_TIMEOUT_MS)),
+      }).catch(() => null)
+    : Promise.resolve(null);
+
+  const cliBudgetMs = hasHub
+    ? Math.max(200, (Number(timeoutMs) || DEFAULT_ENGINE_QUOTA_TIMEOUT_MS) - 180)
+    : Number(timeoutMs) || DEFAULT_ENGINE_QUOTA_TIMEOUT_MS;
+
+  const cliPromise = agyBin
+    ? runWithTimeout(
+        () =>
+          execFileFn(agyBin, ["usage", "--json"], {
+            encoding: "utf8",
+            timeout: Math.max(500, cliBudgetMs),
+            windowsHide: true,
+          }),
+        cliBudgetMs,
+        null
+      ).then((res) => {
+        if (res.timedOut) return { quotaStatus: "unavailable", groups: [], error: "timeout" };
+        if (res.error) {
+          return {
+            quotaStatus: "unavailable",
+            groups: [],
+            error: sanitizeQuotaText(res.error?.message || "agy usage failed", 160),
+          };
+        }
+        try {
+          const parsed = JSON.parse(String(res.value?.stdout || "{}").trim());
+          const rawGroups = Array.isArray(parsed?.command?.data?.groups) ? parsed.command.data.groups : [];
+          const groups = rawGroups.map((g) => ({
+            name: sanitizeQuotaText(g.name || "", 80),
+            description: sanitizeQuotaText(g.description || "", 120),
+            buckets: (Array.isArray(g.buckets) ? g.buckets : []).map((b) => {
+              const rem = Number.isFinite(Number(b.remaining_fraction))
+                ? Math.max(0, Math.min(100, Math.round(Number(b.remaining_fraction) * 1000) / 10))
+                : null;
+              return {
+                id: String(b.id || ""),
+                name: sanitizeQuotaText(b.name || "", 80),
+                window: sanitizeQuotaText(b.window || "", 40),
+                remainingPercent: rem,
+                usedPercent: rem !== null ? Math.round((100 - rem) * 10) / 10 : null,
+                resetAt: String(b.reset_time || ""),
+                description: sanitizeQuotaText(b.description || "", 120),
+              };
+            }),
+          }));
+          if (groups.length > 0) return { quotaStatus: "ok", groups, error: "" };
+          return {
+            quotaStatus: agProbe?.issue === "not_logged_in" ? "unauthenticated" : "unavailable",
+            groups: [],
+            error: "",
+          };
+        } catch (err) {
+          return {
+            quotaStatus: "unavailable",
+            groups: [],
+            error: sanitizeQuotaText(err?.message || "agy usage failed", 160),
+          };
+        }
+      })
+    : Promise.resolve(null);
+
+  const [hubRes, cliRes] = await Promise.all([hubPromise, cliPromise]);
+
+  if (cliRes?.quotaStatus === "ok" && cliRes.groups.length > 0) {
     return {
-      quotaStatus: agProbe?.issue === "not_logged_in" ? "unauthenticated" : "unavailable",
-      groups: [],
+      quotaStatus: "ok",
+      ...(hubRes?.planType ? { planType: hubRes.planType } : {}),
+      groups: cliRes.groups,
       error: "",
     };
-  } catch (err) {
+  }
+  if (hubRes?.quotaStatus === "ok" && hubRes.groups.length > 0) {
     return {
-      quotaStatus: "unavailable",
-      groups: [],
-      error: sanitizeQuotaText(err?.message || "agy usage failed", 160),
+      quotaStatus: "ok",
+      ...(hubRes.planType ? { planType: hubRes.planType } : {}),
+      groups: hubRes.groups,
+      error: "",
     };
   }
+  if (cliRes) return cliRes;
+  if (hubRes) return hubRes;
+  return {
+    quotaStatus: agProbe?.issue === "not_logged_in" ? "unauthenticated" : "unavailable",
+    groups: [],
+    error: "",
+  };
+}
+
+function stripYamlScalar(raw) {
+  const s = String(raw || "").trim();
+  if (!s || s === "null" || s === "~") return "";
+  if (s.startsWith('"') && s.endsWith('"') && s.length >= 2) {
+    return s.slice(1, -1);
+  }
+  if (s.startsWith("'") && s.endsWith("'") && s.length >= 2) {
+    return s.slice(1, -1).replace(/''/g, "'");
+  }
+  const cIdx = s.indexOf(" #");
+  const clean = (cIdx >= 0 ? s.slice(0, cIdx) : s).trim();
+  return clean === "null" || clean === "~" ? "" : clean;
+}
+
+function unquoteYamlKey(raw) {
+  const k = String(raw || "").trim();
+  if ((k.startsWith('"') && k.endsWith('"')) || (k.startsWith("'") && k.endsWith("'"))) {
+    return k.slice(1, -1);
+  }
+  return k;
+}
+
+function parseDshDotEnv(rawText) {
+  const out = {};
+  for (const line of String(rawText || "").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    const key = trimmed.slice(0, eq).trim().replace(/^export\s+/, "");
+    const val = stripYamlScalar(trimmed.slice(eq + 1));
+    if (key && val) out[key] = val;
+  }
+  return out;
+}
+
+function parseDshCredentialsYaml(rawText) {
+  const res = { accountToken: "", accountIssuer: "", refs: {} };
+  const lines = String(rawText || "").split(/\r?\n/);
+  let section = "";
+  let sectionIndent = -1;
+  let inAccount = false;
+  let accountIndent = -1;
+  let inPayload = false;
+  let payloadIndent = -1;
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const indent = rawLine.length - rawLine.trimStart().length;
+
+    if (section && indent <= sectionIndent) {
+      section = "";
+      sectionIndent = -1;
+      inAccount = false;
+      inPayload = false;
+    }
+    if (inAccount && indent <= accountIndent) {
+      inAccount = false;
+      inPayload = false;
+    }
+    if (inPayload && indent <= payloadIndent) {
+      inPayload = false;
+    }
+
+    const kv = trimmed.match(/^(.+?)\s*:\s*(.*)$/);
+    if (!kv) continue;
+    const key = unquoteYamlKey(kv[1]);
+    const val = stripYamlScalar(kv[2]);
+
+    if (indent === 0 && (key === "records" || key === "refs")) {
+      section = key;
+      sectionIndent = indent;
+      continue;
+    }
+    if (section === "records") {
+      if (!inAccount && /^deepseek-account(?:-platform)?\/default$/i.test(key)) {
+        inAccount = true;
+        accountIndent = indent;
+        continue;
+      }
+      if (inAccount) {
+        if (key === "payload" && !val) {
+          inPayload = true;
+          payloadIndent = indent;
+          continue;
+        }
+        if (inPayload || indent > accountIndent) {
+          if (key === "token" && val) res.accountToken = val;
+          else if (key === "issuer" && val) res.accountIssuer = val;
+        }
+      }
+    } else if (section === "refs" && val) {
+      res.refs[key] = val;
+    }
+  }
+  return res;
+}
+
+function parseDshCordisPatch(rawText) {
+  const lines = String(rawText || "").split(/\r?\n/);
+  const result = { defaultProvider: "", defaultModel: "", providers: {} };
+  let currentId = "";
+  let currentIndent = 0;
+  let inConfig = false;
+  let configIndent = 0;
+  let inProviders = false;
+  let providersIndent = 0;
+  let curProvId = "";
+  let curProvIndent = 0;
+  let inOptions = false;
+  let optionsIndent = 0;
+  let inModels = false;
+  let modelsIndent = 0;
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const indent = rawLine.length - rawLine.trimStart().length;
+
+    const topItem = rawLine.match(/^(\s*)-\s+id\s*:\s*(.+)$/);
+    if (topItem && topItem[1].length <= 2) {
+      currentId = stripYamlScalar(topItem[2]);
+      currentIndent = topItem[1].length;
+      inConfig = false;
+      inProviders = false;
+      curProvId = "";
+      inOptions = false;
+      inModels = false;
+      continue;
+    }
+    if (!currentId) continue;
+    if (indent <= currentIndent && !trimmed.startsWith("-")) {
+      currentId = "";
+      inConfig = false;
+      inProviders = false;
+      continue;
+    }
+
+    if (inConfig && indent <= configIndent) {
+      inConfig = false;
+      inProviders = false;
+      curProvId = "";
+      inOptions = false;
+      inModels = false;
+    }
+    if (!inConfig) {
+      const cfgMatch = trimmed.match(/^config\s*:\s*(.*)$/);
+      if (cfgMatch) {
+        inConfig = true;
+        configIndent = indent;
+      }
+      continue;
+    }
+
+    if (currentId === "agent-default-model") {
+      const kv = trimmed.match(/^([a-zA-Z0-9_-]+)\s*:\s*(.*)$/);
+      if (!kv) continue;
+      const val = stripYamlScalar(kv[2]);
+      if (kv[1] === "provider" && val && !result.defaultProvider) result.defaultProvider = val;
+      if (kv[1] === "model" && val && !result.defaultModel) result.defaultModel = val;
+      continue;
+    }
+
+    if (currentId === "llm-pi-ai") {
+      if (inProviders && indent <= providersIndent) {
+        inProviders = false;
+        curProvId = "";
+        inOptions = false;
+        inModels = false;
+      }
+      if (!inProviders) {
+        if (/^providers\s*:/.test(trimmed)) {
+          inProviders = true;
+          providersIndent = indent;
+        }
+        continue;
+      }
+
+      if (curProvId && indent <= curProvIndent) {
+        curProvId = "";
+        inOptions = false;
+        inModels = false;
+      }
+      if (!curProvId) {
+        const pMatch = trimmed.match(/^(.+?)\s*:\s*(.*)$/);
+        if (pMatch && !trimmed.startsWith("-")) {
+          curProvId = unquoteYamlKey(pMatch[1]);
+          curProvIndent = indent;
+          if (curProvId && !result.providers[curProvId]) {
+            result.providers[curProvId] = { id: curProvId, models: [] };
+          }
+        }
+        continue;
+      }
+
+      const target = result.providers[curProvId];
+      if (!target) continue;
+
+      if (inModels && (indent < modelsIndent || (indent === modelsIndent && !trimmed.startsWith("-")))) {
+        inModels = false;
+      }
+      if (inOptions && indent <= optionsIndent) {
+        inOptions = false;
+      }
+
+      if (inModels) {
+        const mItem = trimmed.match(/^-\s+(?:id\s*:\s*(.+)|(.+))$/);
+        if (mItem) {
+          const mid = stripYamlScalar(mItem[1] || mItem[2]);
+          if (mid) target.models.push(mid);
+          continue;
+        }
+        const mField = trimmed.match(/^id\s*:\s*(.+)$/);
+        if (mField && indent > modelsIndent) {
+          const mid = stripYamlScalar(mField[1]);
+          if (mid) target.models.push(mid);
+        }
+        continue;
+      }
+
+      const kv = trimmed.match(/^([a-zA-Z0-9_-]+)\s*:\s*(.*)$/);
+      if (!kv) continue;
+      const k = kv[1];
+      const v = stripYamlScalar(kv[2]);
+      if (k === "models") {
+        inModels = true;
+        modelsIndent = indent;
+      } else if (k === "options") {
+        inOptions = true;
+        optionsIndent = indent;
+      } else if (inOptions) {
+        if ((k === "baseURL" || k === "baseUrl") && v && !target.baseUrl) target.baseUrl = v;
+        else if ((k === "apiKey" || k === "token") && v && !target.apiKey) target.apiKey = v;
+      } else {
+        if ((k === "displayName" || k === "name") && v) target.name = v;
+        else if (k === "apiKeyEnv" && v) target.apiKeyEnv = v;
+        else if ((k === "baseURL" || k === "baseUrl") && v) target.baseUrl = v;
+        else if ((k === "apiKey" || k === "token") && v) target.apiKey = v;
+        else if (k === "api" && v) target.api = v;
+      }
+    }
+  }
+  return result;
+}
+
+function parseDshOfficialSummaryResponse(payload) {
+  if (!payload || typeof payload !== "object") return null;
+  if (Number(payload.code) === 40003) {
+    return { quotaStatus: "error", errorCode: "auth_failed", httpStatus: 401 };
+  }
+  const biz =
+    payload.code === 0 && payload.data && Number(payload.data.biz_code) === 0 && payload.data.biz_data
+      ? payload.data.biz_data
+      : payload;
+  if (!biz || (!Array.isArray(biz.normal_wallets) && !Array.isArray(biz.bonus_wallets))) {
+    return null;
+  }
+  const totals = new Map();
+  for (const list of [biz.normal_wallets, biz.bonus_wallets]) {
+    if (!Array.isArray(list)) continue;
+    for (const w of list) {
+      if (!w || typeof w !== "object") continue;
+      const cur = String(w.currency || "CNY").toUpperCase();
+      const bal = Number(w.balance);
+      if (!Number.isFinite(bal)) continue;
+      totals.set(cur, (totals.get(cur) || 0) + bal);
+    }
+  }
+  if (totals.size === 0) return null;
+  const preferredCur =
+    (totals.has("CNY") && (totals.get("CNY") > 0 || !totals.has("USD")) ? "CNY" : "") ||
+    (totals.has("USD") ? "USD" : "") ||
+    Array.from(totals.keys())[0];
+  const amount = Math.round((totals.get(preferredCur) || 0) * 100) / 100;
+  return {
+    quotaStatus: "ok",
+    quotaText: formatMoney(amount, preferredCur),
+    balance: { amount, currency: preferredCur },
+  };
+}
+
+function parseCodexTomlProviders(tomlRaw) {
+  const res = { modelProvider: "", model: "", providers: {} };
+  let curSection = "";
+  for (const rawLine of String(tomlRaw || "").split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const sec = trimmed.match(/^\[([^\]]+)\]$/);
+    if (sec) {
+      curSection = sec[1].trim();
+      continue;
+    }
+    const kv = trimmed.match(/^([a-zA-Z0-9_-]+)\s*=\s*(.+)$/);
+    if (!kv) continue;
+    const k = kv[1];
+    const v = stripYamlScalar(kv[2]);
+    if (!curSection) {
+      if (k === "model_provider" && v) res.modelProvider = v;
+      if (k === "model" && v) res.model = v;
+    } else if (curSection.startsWith("model_providers.")) {
+      const pid = curSection.slice("model_providers.".length).trim();
+      if (!pid) continue;
+      if (!res.providers[pid]) res.providers[pid] = { id: pid };
+      if (k === "name" && v) res.providers[pid].name = v;
+      if (k === "base_url" && v) res.providers[pid].baseUrl = v;
+    }
+  }
+  return res;
+}
+
+export function readCcSwitchProviders({ homeDir = os.homedir() } = {}) {
+  const out = new Map();
+  const dbPath = path.join(homeDir, ".cc-switch", "cc-switch.db");
+  if (!existsSync(dbPath)) return out;
+  const sqlite = getSqliteSync();
+  if (!sqlite?.DatabaseSync) return out;
+  let db = null;
+  try {
+    db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+    const colsInfo = db.prepare("PRAGMA table_info(providers)").all();
+    const colSet = new Set(colsInfo.map((c) => String(c.name || "").toLowerCase()));
+    if (!colSet.has("id") || !colSet.has("app_type") || !colSet.has("settings_config")) {
+      return out;
+    }
+    const selectCols = [
+      "id",
+      "app_type",
+      colSet.has("name") ? "name" : "id AS name",
+      "settings_config",
+      colSet.has("website_url") ? "website_url" : "'' AS website_url",
+      colSet.has("is_current") ? "is_current" : "0 AS is_current",
+      colSet.has("meta") ? "meta" : "'' AS meta",
+    ];
+    const orderClause = colSet.has("sort_index")
+      ? "ORDER BY is_current DESC, sort_index ASC, rowid ASC"
+      : "ORDER BY is_current DESC, rowid ASC";
+    const rows = db.prepare(`SELECT ${selectCols.join(", ")} FROM providers ${orderClause}`).all();
+
+    for (const r of rows) {
+      const appType = String(r.app_type || "").trim().toLowerCase();
+      if (!appType || !["dsh", "claude", "codex", "opencode", "gemini"].includes(appType)) continue;
+      let cfg = null;
+      try {
+        cfg = JSON.parse(r.settings_config || "{}");
+      } catch {
+        cfg = {};
+      }
+      if (!cfg || typeof cfg !== "object") cfg = {};
+      let meta = {};
+      try {
+        meta = JSON.parse(r.meta || "{}");
+      } catch {
+        meta = {};
+      }
+      const id = String(r.id || "").trim();
+      const name = String(cfg.displayName || r.name || cfg.name || id).trim();
+      const websiteUrl = String(r.website_url || "").trim();
+      const isCurrent = Boolean(Number(r.is_current) === 1);
+
+      let baseUrl = "";
+      let plainKey = "";
+      let hasCredential = false;
+      let authKind = "none";
+      let apiKeyEnv = String(cfg.apiKeyEnv || "").trim();
+      let modelProvider = "";
+      const models = [];
+
+      if (appType === "claude") {
+        const eObj = cfg.env && typeof cfg.env === "object" ? cfg.env : {};
+        baseUrl = String(eObj.ANTHROPIC_BASE_URL || "").trim();
+        const rawKey = String(eObj.ANTHROPIC_AUTH_TOKEN || eObj.ANTHROPIC_API_KEY || "").trim();
+        if (rawKey) {
+          plainKey = rawKey;
+          hasCredential = true;
+          authKind = "api_key";
+        }
+        for (const mk of [
+          eObj.ANTHROPIC_MODEL,
+          eObj.ANTHROPIC_DEFAULT_OPUS_MODEL,
+          eObj.ANTHROPIC_DEFAULT_SONNET_MODEL,
+          eObj.ANTHROPIC_DEFAULT_HAIKU_MODEL,
+        ]) {
+          if (hasNonEmptyString(mk)) models.push(String(mk).trim());
+        }
+      } else if (appType === "codex") {
+        const authObj = cfg.auth && typeof cfg.auth === "object" ? cfg.auth : {};
+        const cred = extractCredentialFromAny(authObj);
+        hasCredential = cred.hasCredential;
+        plainKey = cred.plainKey;
+        authKind = cred.authKind;
+        const parsedToml = parseCodexTomlProviders(cfg.config || "");
+        modelProvider = parsedToml.modelProvider;
+        if (parsedToml.model) models.push(parsedToml.model);
+        const mpEntry = modelProvider ? parsedToml.providers[modelProvider] : Object.values(parsedToml.providers)[0];
+        if (mpEntry?.baseUrl) baseUrl = mpEntry.baseUrl;
+      } else if (appType === "gemini") {
+        const eObj = cfg.env && typeof cfg.env === "object" ? cfg.env : {};
+        baseUrl = String(eObj.GOOGLE_GEMINI_BASE_URL || eObj.GEMINI_BASE_URL || "").trim();
+        if (hasNonEmptyString(eObj.GEMINI_API_KEY)) {
+          plainKey = String(eObj.GEMINI_API_KEY).trim();
+          hasCredential = true;
+          authKind = "api_key";
+        }
+        if (hasNonEmptyString(eObj.GEMINI_MODEL)) models.push(String(eObj.GEMINI_MODEL).trim());
+      } else {
+        baseUrl = String(cfg.baseURL || cfg.baseUrl || cfg.options?.baseURL || cfg.options?.baseUrl || cfg.api || "").trim();
+        const cred = extractCredentialFromAny(cfg.options || cfg);
+        hasCredential = cred.hasCredential;
+        plainKey = cred.plainKey;
+        authKind = cred.authKind;
+        if (Array.isArray(cfg.models)) {
+          for (const m of cfg.models) {
+            const mid = typeof m === "string" ? m : m?.id || m?.name;
+            if (hasNonEmptyString(mid)) models.push(String(mid).trim());
+          }
+        } else if (cfg.models && typeof cfg.models === "object") {
+          for (const k of Object.keys(cfg.models)) {
+            if (hasNonEmptyString(k)) models.push(k);
+          }
+        }
+      }
+
+      if (!out.has(appType)) out.set(appType, []);
+      out.get(appType).push({
+        id,
+        name,
+        baseUrl,
+        host: extractSafeHost(baseUrl) || extractSafeHost(websiteUrl),
+        websiteUrl,
+        modelProvider: modelProvider || String(meta?.apiFormat || ""),
+        isCurrent,
+        apiKeyEnv,
+        plainKey,
+        hasCredential,
+        authKind,
+        models,
+      });
+    }
+  } catch {
+    return out;
+  } finally {
+    if (db) {
+      try {
+        db.close();
+      } catch {}
+    }
+  }
+  return out;
+}
+
+export async function collectDshQuota({
+  homeDir = os.homedir(),
+  env = process.env,
+  fetchFn = globalThis.fetch,
+  timeoutMs = DEFAULT_PROBE_TIMEOUT_MS,
+  ccSwitchProviders = [],
+  authIssue = null,
+} = {}) {
+  const dshHome = hasNonEmptyString(env?.DSH_HOME)
+    ? resolveUserPath(env.DSH_HOME, homeDir)
+    : path.join(homeDir, ".dsh");
+
+  const credsYamlPath = path.join(dshHome, ".credentials.yaml");
+  const dotEnvPath = path.join(dshHome, ".env");
+  const credsRaw = readTextSafe(credsYamlPath);
+  const dotEnvRaw = readTextSafe(dotEnvPath);
+  const creds = parseDshCredentialsYaml(credsRaw);
+  const dotEnv = parseDshDotEnv(dotEnvRaw);
+
+  const resolveRefSecret = (envName) => {
+    const clean = String(envName || "").trim();
+    if (!clean) return { key: "", authKind: "none" };
+    if (hasNonEmptyString(env?.[clean])) return { key: env[clean].trim(), authKind: "env" };
+    if (hasNonEmptyString(creds.refs?.[clean])) return { key: creds.refs[clean].trim(), authKind: "api_key" };
+    if (hasNonEmptyString(dotEnv[clean])) return { key: dotEnv[clean].trim(), authKind: "api_key" };
+    return { key: "", authKind: "none" };
+  };
+
+  let defaultProviderId = "";
+  let defaultModelId = "";
+  const tpMap = new Map();
+  let hasProfileFile = false;
+
+  const upsertTp = (id, patch) => {
+    const key = String(id || "").trim();
+    if (!key) return;
+    const prev = tpMap.get(key) || {
+      id: key,
+      name: key,
+      baseUrl: "",
+      host: "",
+      websiteUrl: "",
+      modelProvider: "",
+      apiKeyEnv: "",
+      plainKey: "",
+      hasCredential: false,
+      authKind: "none",
+      models: [],
+      isCurrent: false,
+    };
+    const mergedModels = [...prev.models, ...(Array.isArray(patch.models) ? patch.models : [])];
+    const baseUrl = prev.baseUrl || patch.baseUrl || "";
+    const host = prev.host || patch.host || extractSafeHost(baseUrl);
+    tpMap.set(key, {
+      ...prev,
+      ...patch,
+      name: patch.name && patch.name !== key ? patch.name : prev.name || patch.name || key,
+      baseUrl,
+      host,
+      apiKeyEnv: prev.apiKeyEnv || patch.apiKeyEnv || "",
+      plainKey: prev.plainKey || patch.plainKey || "",
+      hasCredential: Boolean(prev.hasCredential || patch.hasCredential),
+      authKind: prev.authKind !== "none" ? prev.authKind : patch.authKind || "none",
+      models: mergedModels,
+      isCurrent: Boolean(prev.isCurrent || patch.isCurrent),
+    });
+  };
+
+  for (const prof of ["desktop", "web", "headless"]) {
+    const patchPath = path.join(dshHome, "profiles", prof, "cordis.patch.yml");
+    const rawPatch = readTextSafe(patchPath);
+    if (!rawPatch) continue;
+    hasProfileFile = true;
+    const parsed = parseDshCordisPatch(rawPatch);
+    if (!defaultProviderId && parsed.defaultProvider) defaultProviderId = parsed.defaultProvider;
+    if (!defaultModelId && parsed.defaultModel) defaultModelId = parsed.defaultModel;
+    for (const [pid, pObj] of Object.entries(parsed.providers)) {
+      const refSecret = pObj.apiKeyEnv ? resolveRefSecret(pObj.apiKeyEnv) : { key: "", authKind: "none" };
+      const plainKey = pObj.apiKey || refSecret.key;
+      const authKind = pObj.apiKey ? "api_key" : refSecret.authKind;
+      upsertTp(pid, {
+        name: pObj.name || pid,
+        baseUrl: pObj.baseUrl || "",
+        apiKeyEnv: pObj.apiKeyEnv || "",
+        plainKey,
+        hasCredential: Boolean(plainKey),
+        authKind,
+        models: pObj.models || [],
+      });
+    }
+  }
+
+  for (const cp of Array.isArray(ccSwitchProviders) ? ccSwitchProviders : []) {
+    if (!cp?.id) continue;
+    const refSecret = cp.apiKeyEnv ? resolveRefSecret(cp.apiKeyEnv) : { key: "", authKind: "none" };
+    const plainKey = cp.plainKey || refSecret.key;
+    upsertTp(cp.id, {
+      name: cp.name || cp.id,
+      baseUrl: cp.baseUrl || "",
+      host: cp.host || "",
+      websiteUrl: cp.websiteUrl || "",
+      modelProvider: cp.modelProvider || "",
+      apiKeyEnv: cp.apiKeyEnv || "",
+      plainKey,
+      hasCredential: Boolean(cp.hasCredential || plainKey),
+      authKind: cp.plainKey ? cp.authKind || "api_key" : refSecret.authKind,
+      models: cp.models || [],
+      isCurrent: Boolean(cp.isCurrent),
+    });
+    if (cp.isCurrent && !defaultProviderId) defaultProviderId = cp.id;
+  }
+
+  const accountToken = creds.accountToken && !creds.accountToken.startsWith("dsh_mock_") ? creds.accountToken : "";
+  const accountIssuer = String(creds.accountIssuer || "https://platform.deepseek.com").replace(/\/+$/, "");
+  const officialApiSecret = resolveRefSecret("DEEPSEEK_API_KEY");
+
+  const accountProbePromise = accountToken
+    ? fetchJsonWithTimeout(`${accountIssuer}/api/v0/users/get_user_summary`, {
+        headers: {
+          "x-dsh-auth-token": accountToken,
+          accept: "application/json",
+        },
+        timeoutMs,
+        fetchFn,
+      }).then((res) => {
+        if (!res.ok) {
+          return {
+            quotaStatus: "error",
+            errorCode: res.errorCode,
+            httpStatus: res.status,
+            error: res.errorDetail || "",
+          };
+        }
+        const parsed = parseDshOfficialSummaryResponse(res.data);
+        return parsed || { quotaStatus: "not_exposed", quotaText: "" };
+      })
+    : Promise.resolve(null);
+
+  const officialApiProbePromise = officialApiSecret.key
+    ? probeKnownProviderQuota({
+        probeSpec: { kind: "deepseek", origin: "https://api.deepseek.com" },
+        apiKey: officialApiSecret.key,
+        fetchFn,
+        timeoutMs,
+      })
+    : Promise.resolve(null);
+
+  const tpEntries = Array.from(tpMap.values()).filter((tp) => !/^deepseek-official$/i.test(tp.id));
+  const tpProbedPromise = Promise.all(
+    tpEntries.map(async (tp) => {
+      let probeRes = { quotaStatus: "not_exposed", buckets: [], quotaText: "" };
+      if (tp.plainKey) {
+        const probeSpec = classifyProviderProbeKind({
+          providerId: tp.id,
+          host: tp.host,
+          baseUrl: tp.baseUrl,
+          name: tp.name,
+          websiteUrl: tp.websiteUrl,
+          modelProvider: tp.modelProvider,
+        });
+        if (probeSpec) {
+          probeRes = await probeKnownProviderQuota({
+            probeSpec,
+            apiKey: tp.plainKey,
+            includeSubscription: probeSpec.kind === "bigmodel_coding_plan",
+            fetchFn,
+            timeoutMs,
+          });
+        }
+      }
+      const mSummary = summarizeModelsList(tp.models);
+      const isDefault = Boolean((defaultProviderId && tp.id === defaultProviderId) || (!defaultProviderId && tp.isCurrent));
+      return {
+        id: tp.id,
+        name: tp.name,
+        sourceType: "third_party",
+        host: tp.host,
+        authKind: tp.authKind,
+        hasCredential: Boolean(tp.hasCredential),
+        enabled: true,
+        isDefault,
+        ...(isDefault && defaultModelId ? { defaultModel: defaultModelId } : {}),
+        models: mSummary.models,
+        modelCount: mSummary.modelCount,
+        quotaStatus: probeRes.quotaStatus || "not_exposed",
+        quotaText: probeRes.quotaText || "",
+        ...(probeRes.planType ? { planType: probeRes.planType } : {}),
+        ...(Array.isArray(probeRes.buckets) && probeRes.buckets.length > 0 ? { buckets: probeRes.buckets } : {}),
+        ...(probeRes.balance ? { balance: probeRes.balance } : {}),
+        ...(probeRes.errorCode ? { errorCode: probeRes.errorCode } : {}),
+        ...(probeRes.httpStatus ? { httpStatus: probeRes.httpStatus } : {}),
+        ...(probeRes.error ? { error: sanitizeQuotaText(probeRes.error) } : {}),
+      };
+    })
+  );
+
+  const [accountProbe, apiProbe, thirdPartyProbed] = await Promise.all([
+    accountProbePromise,
+    officialApiProbePromise,
+    tpProbedPromise,
+  ]);
+
+  const providers = [];
+  if (accountToken) {
+    providers.push({
+      id: "deepseek-account",
+      name: "DeepSeek Account",
+      sourceType: "official",
+      host: extractSafeHost(accountIssuer) || "platform.deepseek.com",
+      authKind: "oauth",
+      hasCredential: true,
+      enabled: true,
+      isDefault: Boolean(!defaultProviderId || defaultProviderId === "deepseek-account"),
+      models: [],
+      modelCount: 0,
+      quotaStatus: accountProbe?.quotaStatus || "not_exposed",
+      quotaText: accountProbe?.quotaText || "",
+      ...(accountProbe?.balance ? { balance: accountProbe.balance } : {}),
+      ...(accountProbe?.errorCode ? { errorCode: accountProbe.errorCode } : {}),
+      ...(accountProbe?.httpStatus ? { httpStatus: accountProbe.httpStatus } : {}),
+    });
+  }
+  if (officialApiSecret.key) {
+    providers.push({
+      id: "deepseek-official",
+      name: "DeepSeek API",
+      sourceType: "official",
+      host: "api.deepseek.com",
+      authKind: officialApiSecret.authKind,
+      hasCredential: true,
+      enabled: true,
+      isDefault: Boolean(defaultProviderId === "deepseek-official" || (!accountToken && !defaultProviderId)),
+      models: defaultProviderId === "deepseek-official" && defaultModelId ? [defaultModelId] : [],
+      modelCount: defaultProviderId === "deepseek-official" && defaultModelId ? 1 : 0,
+      quotaStatus: apiProbe?.quotaStatus || "not_exposed",
+      quotaText: apiProbe?.quotaText || "",
+      ...(apiProbe?.balance ? { balance: apiProbe.balance } : {}),
+      ...(apiProbe?.errorCode ? { errorCode: apiProbe.errorCode } : {}),
+      ...(apiProbe?.httpStatus ? { httpStatus: apiProbe.httpStatus } : {}),
+    });
+  }
+  for (const tp of thirdPartyProbed) {
+    providers.push(tp);
+  }
+
+  const officialLoggedIn = Boolean(accountToken || officialApiSecret.key);
+  const liveOfficial =
+    (accountProbe?.quotaStatus === "ok" && accountProbe) ||
+    (apiProbe?.quotaStatus === "ok" && apiProbe) ||
+    null;
+
+  let quotaStatus = "not_exposed";
+  let quotaSupported = false;
+  let officialError = "";
+
+  if (officialLoggedIn) {
+    quotaSupported = true;
+    if (liveOfficial) {
+      quotaStatus = "ok";
+    } else if (accountProbe?.quotaStatus === "error" || apiProbe?.quotaStatus === "error") {
+      quotaStatus = "unavailable";
+      const errObj = accountProbe?.quotaStatus === "error" ? accountProbe : apiProbe;
+      officialError =
+        errObj.errorCode === "timeout"
+          ? "timeout"
+          : errObj.httpStatus
+          ? `HTTP ${errObj.httpStatus}`
+          : errObj.error || "request_failed";
+    } else {
+      quotaStatus = "logged_in_unexposed";
+    }
+  } else if (thirdPartyProbed.length > 0) {
+    quotaStatus = "third_party_only";
+  } else if (authIssue === "not_logged_in") {
+    quotaStatus = "unauthenticated";
+  }
+
+  const activeProvider = pickActiveProvider(providers);
+  const hasAnyConfig = Boolean(
+    credsRaw || dotEnvRaw || hasProfileFile || officialLoggedIn || thirdPartyProbed.length > 0
+  );
+
+  return {
+    hasAnyConfig,
+    quotaSupported,
+    quotaStatus,
+    ...(officialError ? { error: officialError } : {}),
+    ...(liveOfficial?.balance ? { balance: liveOfficial.balance, credits: { balance: liveOfficial.quotaText } } : {}),
+    ...(activeProvider ? { activeProvider } : {}),
+    officialAuth: {
+      loggedIn: officialLoggedIn,
+      provider: accountToken ? "DeepSeek Account" : officialApiSecret.key ? "DeepSeek API" : "",
+      authKind: accountToken ? "oauth" : officialApiSecret.key ? officialApiSecret.authKind : "none",
+    },
+    ...(defaultModelId ? { defaultModel: defaultModelId } : {}),
+    buckets: [],
+    providers,
+  };
+}
+
+export async function collectClaudeQuota({
+  homeDir = os.homedir(),
+  env = process.env,
+  fetchFn = globalThis.fetch,
+  timeoutMs = DEFAULT_PROBE_TIMEOUT_MS,
+  ccSwitchProviders = [],
+  authIssue = null,
+} = {}) {
+  const claudeDir = path.join(homeDir, ".claude");
+  const settings = readJsonSafe(path.join(claudeDir, "settings.json"));
+  const creds = readJsonSafe(path.join(claudeDir, ".credentials.json"));
+  const settingsEnv = settings?.env && typeof settings.env === "object" ? settings.env : {};
+
+  const activeBaseUrl = String(env?.ANTHROPIC_BASE_URL || settingsEnv.ANTHROPIC_BASE_URL || "").trim();
+  const activeHost = extractSafeHost(activeBaseUrl);
+  const activeKey = String(
+    env?.ANTHROPIC_AUTH_TOKEN ||
+      env?.ANTHROPIC_API_KEY ||
+      settingsEnv.ANTHROPIC_AUTH_TOKEN ||
+      settingsEnv.ANTHROPIC_API_KEY ||
+      ""
+  ).trim();
+  const activeIsThirdParty = Boolean(activeHost && !/^(?:api\.)?anthropic\.com$/i.test(activeHost));
+
+  const hasOauthCreds = Boolean(creds && typeof creds === "object" && Object.keys(creds).length > 0);
+  const officialLoggedIn = Boolean(hasOauthCreds || (activeKey && !activeIsThirdParty));
+
+  const tpMap = new Map();
+  const ccList = Array.isArray(ccSwitchProviders) ? ccSwitchProviders : [];
+
+  for (const cp of ccList) {
+    if (!cp?.id) continue;
+    const isOfficialRow =
+      cp.id === "claude-official" || (!cp.baseUrl && !cp.hasCredential && /claude\s*official/i.test(cp.name || ""));
+    if (isOfficialRow) continue;
+    tpMap.set(cp.id, {
+      id: cp.id,
+      name: cp.name || cp.id,
+      baseUrl: cp.baseUrl || "",
+      host: cp.host || "",
+      websiteUrl: cp.websiteUrl || "",
+      modelProvider: cp.modelProvider || "",
+      plainKey: cp.plainKey || "",
+      hasCredential: Boolean(cp.hasCredential),
+      authKind: cp.authKind || "none",
+      models: cp.models || [],
+      isCurrent: Boolean(cp.isCurrent),
+    });
+  }
+
+  if (activeIsThirdParty) {
+    const matched = Array.from(tpMap.values()).find(
+      (p) => (p.baseUrl && p.baseUrl === activeBaseUrl) || (p.host && p.host === activeHost) || p.isCurrent
+    );
+    const activeModels = [
+      settingsEnv.ANTHROPIC_MODEL,
+      settingsEnv.ANTHROPIC_DEFAULT_OPUS_MODEL,
+      settingsEnv.ANTHROPIC_DEFAULT_SONNET_MODEL,
+      settingsEnv.ANTHROPIC_DEFAULT_HAIKU_MODEL,
+      settings?.model,
+    ].filter(hasNonEmptyString);
+    if (matched) {
+      matched.isCurrent = true;
+      if (activeKey && !matched.plainKey) {
+        matched.plainKey = activeKey;
+        matched.hasCredential = true;
+        matched.authKind = "api_key";
+      }
+      if (!matched.baseUrl) matched.baseUrl = activeBaseUrl;
+      if (!matched.host) matched.host = activeHost;
+      matched.models = [...matched.models, ...activeModels];
+    } else {
+      tpMap.set(`claude:${activeHost}`, {
+        id: `claude:${activeHost}`,
+        name: activeHost,
+        baseUrl: activeBaseUrl,
+        host: activeHost,
+        websiteUrl: "",
+        modelProvider: "",
+        plainKey: activeKey,
+        hasCredential: Boolean(activeKey),
+        authKind: activeKey ? "api_key" : "none",
+        models: activeModels,
+        isCurrent: true,
+      });
+    }
+  }
+
+  const thirdPartyProbed = await Promise.all(
+    Array.from(tpMap.values()).map(async (tp) => {
+      let probeRes = { quotaStatus: "not_exposed", buckets: [], quotaText: "" };
+      if (tp.plainKey) {
+        const probeSpec = classifyProviderProbeKind({
+          providerId: tp.id,
+          host: tp.host,
+          baseUrl: tp.baseUrl,
+          name: tp.name,
+          websiteUrl: tp.websiteUrl,
+          modelProvider: tp.modelProvider,
+        });
+        if (probeSpec) {
+          probeRes = await probeKnownProviderQuota({
+            probeSpec,
+            apiKey: tp.plainKey,
+            includeSubscription: probeSpec.kind === "bigmodel_coding_plan",
+            fetchFn,
+            timeoutMs,
+          });
+        }
+      }
+      const mSummary = summarizeModelsList(tp.models);
+      return {
+        id: tp.id,
+        name: tp.name,
+        sourceType: "third_party",
+        host: tp.host,
+        authKind: tp.authKind,
+        hasCredential: Boolean(tp.hasCredential),
+        enabled: true,
+        isDefault: Boolean(tp.isCurrent),
+        models: mSummary.models,
+        modelCount: mSummary.modelCount,
+        quotaStatus: probeRes.quotaStatus || "not_exposed",
+        quotaText: probeRes.quotaText || "",
+        ...(probeRes.planType ? { planType: probeRes.planType } : {}),
+        ...(Array.isArray(probeRes.buckets) && probeRes.buckets.length > 0 ? { buckets: probeRes.buckets } : {}),
+        ...(probeRes.balance ? { balance: probeRes.balance } : {}),
+        ...(probeRes.errorCode ? { errorCode: probeRes.errorCode } : {}),
+        ...(probeRes.httpStatus ? { httpStatus: probeRes.httpStatus } : {}),
+        ...(probeRes.error ? { error: sanitizeQuotaText(probeRes.error) } : {}),
+      };
+    })
+  );
+
+  const providers = [];
+  if (officialLoggedIn) {
+    providers.push({
+      id: "claude-official",
+      name: "Claude",
+      sourceType: "official",
+      host: "api.anthropic.com",
+      authKind: hasOauthCreds ? "oauth" : "api_key",
+      hasCredential: true,
+      enabled: true,
+      isDefault: !activeIsThirdParty,
+      models: [],
+      modelCount: 0,
+      quotaStatus: "not_exposed",
+      quotaText: "",
+    });
+  }
+  for (const tp of thirdPartyProbed) {
+    providers.push(tp);
+  }
+
+  let quotaStatus = "not_exposed";
+  if (officialLoggedIn) {
+    quotaStatus = "logged_in_unexposed";
+  } else if (thirdPartyProbed.length > 0) {
+    quotaStatus = "third_party_only";
+  } else if (authIssue === "not_logged_in") {
+    quotaStatus = "unauthenticated";
+  }
+
+  const activeProvider = pickActiveProvider(providers);
+  return {
+    quotaSupported: false,
+    quotaStatus,
+    ...(activeProvider ? { activeProvider } : {}),
+    officialAuth: {
+      loggedIn: officialLoggedIn,
+      provider: officialLoggedIn ? "Claude" : "",
+      authKind: hasOauthCreds ? "oauth" : officialLoggedIn ? "api_key" : "none",
+    },
+    buckets: [],
+    providers,
+  };
+}
+
+async function collectCodexThirdPartyProviders({
+  homeDir = os.homedir(),
+  env = process.env,
+  fetchFn = globalThis.fetch,
+  timeoutMs = DEFAULT_PROBE_TIMEOUT_MS,
+  ccSwitchProviders = [],
+} = {}) {
+  const tpMap = new Map();
+  for (const cp of Array.isArray(ccSwitchProviders) ? ccSwitchProviders : []) {
+    if (!cp?.id) continue;
+    const isOfficial =
+      cp.id === "codex-official" ||
+      (cp.id === "default" && !cp.baseUrl) ||
+      (/openai\.com|chatgpt\.com/i.test(cp.host || "") && !cp.modelProvider);
+    if (isOfficial || (!cp.baseUrl && !cp.plainKey)) continue;
+    tpMap.set(cp.id, {
+      id: cp.id,
+      name: cp.name || cp.id,
+      baseUrl: cp.baseUrl || "",
+      host: cp.host || "",
+      websiteUrl: cp.websiteUrl || "",
+      modelProvider: cp.modelProvider || "",
+      plainKey: cp.plainKey || "",
+      hasCredential: Boolean(cp.hasCredential),
+      authKind: cp.authKind || "none",
+      models: cp.models || [],
+      isCurrent: Boolean(cp.isCurrent),
+    });
+  }
+
+  const codexToml = parseCodexTomlProviders(readTextSafe(path.join(homeDir, ".codex", "config.toml")));
+  const codexAuth = readJsonSafe(path.join(homeDir, ".codex", "auth.json"));
+  const activeMpId = codexToml.modelProvider;
+  const activeMp = activeMpId ? codexToml.providers[activeMpId] : null;
+  if (activeMp?.baseUrl) {
+    const host = extractSafeHost(activeMp.baseUrl);
+    if (host && !/openai\.com/i.test(host)) {
+      const activeKey = String(env?.OPENAI_API_KEY || codexAuth?.OPENAI_API_KEY || "").trim();
+      const matched = Array.from(tpMap.values()).find(
+        (p) => (p.baseUrl && p.baseUrl === activeMp.baseUrl) || (p.host && p.host === host) || p.isCurrent
+      );
+      if (matched) {
+        matched.isCurrent = true;
+        if (!matched.plainKey && activeKey) {
+          matched.plainKey = activeKey;
+          matched.hasCredential = true;
+        }
+      } else {
+        tpMap.set(`codex:${activeMpId}`, {
+          id: `codex:${activeMpId}`,
+          name: activeMp.name || activeMpId,
+          baseUrl: activeMp.baseUrl,
+          host,
+          websiteUrl: "",
+          modelProvider: activeMpId,
+          plainKey: activeKey,
+          hasCredential: Boolean(activeKey),
+          authKind: activeKey ? "api_key" : "none",
+          models: codexToml.model ? [codexToml.model] : [],
+          isCurrent: true,
+        });
+      }
+    }
+  }
+
+  return await Promise.all(
+    Array.from(tpMap.values()).map(async (tp) => {
+      let probeRes = { quotaStatus: "not_exposed", buckets: [], quotaText: "" };
+      if (tp.plainKey) {
+        const probeSpec = classifyProviderProbeKind({
+          providerId: tp.id,
+          host: tp.host,
+          baseUrl: tp.baseUrl,
+          name: tp.name,
+          websiteUrl: tp.websiteUrl,
+          modelProvider: tp.modelProvider,
+        });
+        if (probeSpec) {
+          probeRes = await probeKnownProviderQuota({
+            probeSpec,
+            apiKey: tp.plainKey,
+            includeSubscription: probeSpec.kind === "bigmodel_coding_plan",
+            fetchFn,
+            timeoutMs,
+          });
+        }
+      }
+      const mSummary = summarizeModelsList(tp.models);
+      return {
+        id: tp.id,
+        name: tp.name,
+        sourceType: "third_party",
+        host: tp.host,
+        authKind: tp.authKind,
+        hasCredential: Boolean(tp.hasCredential),
+        enabled: true,
+        isDefault: Boolean(tp.isCurrent),
+        models: mSummary.models,
+        modelCount: mSummary.modelCount,
+        quotaStatus: probeRes.quotaStatus || "not_exposed",
+        quotaText: probeRes.quotaText || "",
+        ...(probeRes.planType ? { planType: probeRes.planType } : {}),
+        ...(Array.isArray(probeRes.buckets) && probeRes.buckets.length > 0 ? { buckets: probeRes.buckets } : {}),
+        ...(probeRes.balance ? { balance: probeRes.balance } : {}),
+        ...(probeRes.errorCode ? { errorCode: probeRes.errorCode } : {}),
+        ...(probeRes.httpStatus ? { httpStatus: probeRes.httpStatus } : {}),
+      };
+    })
+  );
+}
+
+export async function collectGeminiQuota({
+  homeDir = os.homedir(),
+  env = process.env,
+  fetchFn = globalThis.fetch,
+  timeoutMs = DEFAULT_PROBE_TIMEOUT_MS,
+  ccSwitchProviders = [],
+  authIssue = null,
+} = {}) {
+  const geminiDir = path.join(homeDir, ".gemini");
+  const oauth = readJsonSafe(path.join(geminiDir, "oauth_creds.json"));
+  const accounts = readJsonSafe(path.join(geminiDir, "google_accounts.json"));
+  const officialLoggedIn = Boolean(
+    hasNonEmptyString(env?.GEMINI_API_KEY) ||
+      hasNonEmptyString(env?.GOOGLE_API_KEY) ||
+      (oauth && (oauth.access_token || oauth.refresh_token || oauth.id_token)) ||
+      (accounts && hasNonEmptyString(accounts.active))
+  );
+
+  const tpList = (Array.isArray(ccSwitchProviders) ? ccSwitchProviders : []).filter(
+    (cp) => cp?.id && cp.id !== "gemini-official" && (cp.baseUrl || cp.hasCredential)
+  );
+  const thirdPartyProbed = await Promise.all(
+    tpList.map(async (tp) => {
+      let probeRes = { quotaStatus: "not_exposed", buckets: [], quotaText: "" };
+      if (tp.plainKey) {
+        const probeSpec = classifyProviderProbeKind({
+          providerId: tp.id,
+          host: tp.host,
+          baseUrl: tp.baseUrl,
+          name: tp.name,
+          websiteUrl: tp.websiteUrl,
+          modelProvider: tp.modelProvider,
+        });
+        if (probeSpec) {
+          probeRes = await probeKnownProviderQuota({
+            probeSpec,
+            apiKey: tp.plainKey,
+            includeSubscription: probeSpec.kind === "bigmodel_coding_plan",
+            fetchFn,
+            timeoutMs,
+          });
+        }
+      }
+      const mSummary = summarizeModelsList(tp.models);
+      return {
+        id: tp.id,
+        name: tp.name,
+        sourceType: "third_party",
+        host: tp.host,
+        authKind: tp.authKind,
+        hasCredential: Boolean(tp.hasCredential),
+        enabled: true,
+        isDefault: Boolean(tp.isCurrent),
+        models: mSummary.models,
+        modelCount: mSummary.modelCount,
+        quotaStatus: probeRes.quotaStatus || "not_exposed",
+        quotaText: probeRes.quotaText || "",
+        ...(probeRes.planType ? { planType: probeRes.planType } : {}),
+        ...(Array.isArray(probeRes.buckets) && probeRes.buckets.length > 0 ? { buckets: probeRes.buckets } : {}),
+        ...(probeRes.balance ? { balance: probeRes.balance } : {}),
+      };
+    })
+  );
+
+  let quotaStatus = "not_exposed";
+  if (officialLoggedIn) quotaStatus = "logged_in_unexposed";
+  else if (thirdPartyProbed.length > 0) quotaStatus = "third_party_only";
+  else if (authIssue === "not_logged_in") quotaStatus = "unauthenticated";
+
+  const activeProvider = pickActiveProvider(thirdPartyProbed);
+  return {
+    quotaSupported: false,
+    quotaStatus,
+    ...(activeProvider ? { activeProvider } : {}),
+    officialAuth: {
+      loggedIn: officialLoggedIn,
+      provider: officialLoggedIn ? "Google Gemini" : "",
+      authKind: oauth ? "oauth" : officialLoggedIn ? "api_key" : "none",
+    },
+    buckets: [],
+    providers: thirdPartyProbed,
+  };
 }
 
 function emptyUsageSummary(engine) {
@@ -1789,11 +3281,15 @@ function emptyUsageSummary(engine) {
 }
 
 function mergeUsageSummary(base, localUsage) {
-  if (!localUsage) return base;
+  const cleanBaseModel = isPlaceholderModelName(base?.latestModel) ? "" : base?.latestModel || "";
+  const cleanLocalModel = isPlaceholderModelName(localUsage?.latestModel) ? "" : localUsage?.latestModel || "";
+  if (!localUsage) {
+    return cleanBaseModel === (base?.latestModel || "") ? base : { ...base, latestModel: cleanBaseModel };
+  }
   return {
     ...base,
     sessionCount: Math.max(Number(base.sessionCount || 0), Number(localUsage.sessionCount || 0)),
-    latestModel: base.latestModel || localUsage.latestModel || "",
+    latestModel: cleanBaseModel || cleanLocalModel || "",
     latestContextTokens: Number(base.latestContextTokens || 0) || Number(localUsage.latestContextTokens || 0),
     totalTokensObserved:
       Number(base.totalTokensObserved || 0) > 0
@@ -1822,6 +3318,23 @@ function formatTierEntry(label, bucket) {
   };
 }
 
+function pickActiveProvider(providers) {
+  const list = Array.isArray(providers) ? providers : [];
+  const defaultBucket = list.find((p) => p.isDefault && p.quotaStatus === "ok" && Array.isArray(p.buckets) && p.buckets.length > 0);
+  if (defaultBucket) return defaultBucket;
+  const defaultLive = list.find((p) => p.isDefault && p.quotaStatus === "ok" && p.quotaText);
+  if (defaultLive) return defaultLive;
+  const bucketLive = list.filter((p) => p.quotaStatus === "ok" && Array.isArray(p.buckets) && p.buckets.length > 0);
+  if (bucketLive.length === 1) return bucketLive[0];
+  const thirdPartyBucketLive = bucketLive.filter((p) => p.sourceType === "third_party");
+  if (thirdPartyBucketLive.length === 1) return thirdPartyBucketLive[0];
+  const textLive = list.filter((p) => p.quotaStatus === "ok" && p.quotaText);
+  if (textLive.length === 1) return textLive[0];
+  const thirdPartyTextLive = textLive.filter((p) => p.sourceType === "third_party");
+  if (thirdPartyTextLive.length === 1) return thirdPartyTextLive[0];
+  return null;
+}
+
 export function formatCompactEngineQuota(item, { probe = null, generatedAt = "" } = {}) {
   const effectiveProbe = probe || null;
   const rawStatus = String(item?.quotaStatus || "");
@@ -1841,11 +3354,16 @@ export function formatCompactEngineQuota(item, { probe = null, generatedAt = "" 
       for (const b of Array.isArray(grp?.buckets) ? grp.buckets : []) {
         const bName = String(b?.name || b?.label || "").trim();
         const bWin = String(b?.window || "").trim();
+        const isGeneric =
+          !bName ||
+          /^(?:weekly|five[- ]?hour|5[- ]?hour|hourly|daily|monthly)\s+limit(?:\s+remaining)?$/i.test(bName) ||
+          /^(?:quota|pool|remaining|window)$/i.test(bName) ||
+          (bWin && bName.toLowerCase() === bWin.toLowerCase());
         let lbl = "pool";
-        if (grpTitle && bName && bName !== grpTitle) {
-          lbl = bWin ? `${bName} (${bWin})` : bName;
-        } else if (grpTitle && bWin && grpTitle !== bWin) {
-          lbl = `${grpTitle} (${bWin})`;
+        if (grpTitle && isGeneric) {
+          lbl = bWin ? `${grpTitle} · ${bWin}` : grpTitle;
+        } else if (grpTitle && bName && bName !== grpTitle) {
+          lbl = bWin ? `${grpTitle} · ${bName} (${bWin})` : `${grpTitle} · ${bName}`;
         } else {
           lbl = bName || grpTitle || bWin || String(b?.id || "pool");
         }
@@ -1878,9 +3396,10 @@ export function formatCompactEngineQuota(item, { probe = null, generatedAt = "" 
   });
 
   const u = item?.usageSummary || {};
+  const cleanLatestModel = isPlaceholderModelName(u.latestModel) ? "" : sanitizeQuotaText(u.latestModel, 80);
   const observed = {
     sessionCount: Number(u.sessionCount || 0),
-    ...(u.latestModel ? { latestModel: sanitizeQuotaText(u.latestModel, 80) } : {}),
+    ...(cleanLatestModel ? { latestModel: cleanLatestModel } : {}),
     ...(Number(u.latestContextTokens) > 0 ? { latestContextTokens: Number(u.latestContextTokens) } : {}),
     ...(Number(u.totalTokensObserved) > 0 ? { totalTokensObserved: Number(u.totalTokensObserved) } : {}),
   };
@@ -1889,6 +3408,19 @@ export function formatCompactEngineQuota(item, { probe = null, generatedAt = "" 
     status,
     updatedAt: String(generatedAt || item?.updatedAt || ""),
     ...(item?.planType ? { planType: sanitizeQuotaText(item.planType, 48) } : {}),
+    ...(item?.credits?.balance !== undefined && item?.credits?.balance !== null
+      ? { balance: sanitizeQuotaText(String(item.credits.balance), 32) }
+      : {}),
+    ...(item?.activeProvider
+      ? {
+          activeProvider: {
+            id: sanitizeQuotaText(item.activeProvider.id || "", 64),
+            name: sanitizeQuotaText(item.activeProvider.name || "", 64),
+            sourceType: item.activeProvider.sourceType === "official" ? "official" : "third_party",
+            ...(item.activeProvider.quotaText ? { quotaText: sanitizeQuotaText(item.activeProvider.quotaText, 48) } : {}),
+          },
+        }
+      : {}),
     tiers,
     providers,
     observed,
@@ -1934,10 +3466,19 @@ export function createQuotaService({
     const agProbe = probeMap.get("antigravity");
     const zcodeProbe = probeMap.get("zcode");
     const opencodeProbe = probeMap.get("opencode");
+    const dshProbe = probeMap.get("dsh");
+    const claudeProbe = probeMap.get("claude");
+    const codexProbe = probeMap.get("codex");
+    const geminiProbe = probeMap.get("gemini");
     const engineFetchTimeoutMs = Math.min(DEFAULT_PROBE_TIMEOUT_MS, Math.max(50, perEngineTimeoutMs));
+    const ccSwitchMap = readCcSwitchProviders({ homeDir });
 
     const agNeedProbe = Boolean(agProbe?.installed || agProbe?.available);
-    const [agWrapped, zcodeWrapped, opencodeWrapped] = await Promise.all([
+    const claudeNeedProbe = Boolean(claudeProbe?.installed || claudeProbe?.available || usageSummaryMap.get("claude")?.sessionCount > 0);
+    const codexNeedProbe = Boolean(codexProbe?.installed || codexProbe?.available || usageSummaryMap.get("codex")?.sessionCount > 0);
+    const geminiNeedProbe = Boolean(geminiProbe?.installed || geminiProbe?.available || usageSummaryMap.get("gemini")?.sessionCount > 0);
+
+    const [agWrapped, zcodeWrapped, opencodeWrapped, dshWrapped, claudeWrapped, codexTpWrapped, geminiWrapped] = await Promise.all([
       agNeedProbe
         ? runWithTimeout(
             () =>
@@ -1947,6 +3488,7 @@ export function createQuotaService({
                 env,
                 timeoutMs: perEngineTimeoutMs,
                 execFileFn,
+                fetchFn,
               }),
             perEngineTimeoutMs,
             { quotaStatus: "unavailable", groups: [], error: "timeout" }
@@ -1983,6 +3525,7 @@ export function createQuotaService({
             env,
             fetchFn,
             timeoutMs: engineFetchTimeoutMs,
+            ccSwitchProviders: ccSwitchMap.get("opencode") || [],
           }),
         perEngineTimeoutMs,
         {
@@ -1994,11 +3537,89 @@ export function createQuotaService({
           providers: [],
         }
       ),
+      runWithTimeout(
+        () =>
+          collectDshQuota({
+            homeDir,
+            env,
+            fetchFn,
+            timeoutMs: engineFetchTimeoutMs,
+            ccSwitchProviders: ccSwitchMap.get("dsh") || [],
+            authIssue: dshProbe?.issue || null,
+          }),
+        perEngineTimeoutMs,
+        {
+          hasAnyConfig: false,
+          quotaSupported: false,
+          quotaStatus: "unavailable",
+          error: "timeout",
+          buckets: [],
+          providers: [],
+        }
+      ),
+      claudeNeedProbe
+        ? runWithTimeout(
+            () =>
+              collectClaudeQuota({
+                homeDir,
+                env,
+                fetchFn,
+                timeoutMs: engineFetchTimeoutMs,
+                ccSwitchProviders: ccSwitchMap.get("claude") || [],
+                authIssue: claudeProbe?.issue || null,
+              }),
+            perEngineTimeoutMs,
+            {
+              quotaSupported: false,
+              quotaStatus: claudeProbe?.issue === "not_logged_in" ? "unauthenticated" : "not_exposed",
+              buckets: [],
+              providers: [],
+            }
+          )
+        : Promise.resolve({ value: null }),
+      codexNeedProbe
+        ? runWithTimeout(
+            () =>
+              collectCodexThirdPartyProviders({
+                homeDir,
+                env,
+                fetchFn,
+                timeoutMs: engineFetchTimeoutMs,
+                ccSwitchProviders: ccSwitchMap.get("codex") || [],
+              }),
+            perEngineTimeoutMs,
+            []
+          )
+        : Promise.resolve({ value: [] }),
+      geminiNeedProbe
+        ? runWithTimeout(
+            () =>
+              collectGeminiQuota({
+                homeDir,
+                env,
+                fetchFn,
+                timeoutMs: engineFetchTimeoutMs,
+                ccSwitchProviders: ccSwitchMap.get("gemini") || [],
+                authIssue: geminiProbe?.issue || null,
+              }),
+            perEngineTimeoutMs,
+            {
+              quotaSupported: false,
+              quotaStatus: geminiProbe?.issue === "not_logged_in" ? "unauthenticated" : "not_exposed",
+              buckets: [],
+              providers: [],
+            }
+          )
+        : Promise.resolve({ value: null }),
     ]);
 
     const agRes = agWrapped.value || { quotaStatus: "unavailable", groups: [], error: "timeout" };
     const zcodeQuota = zcodeWrapped.value || null;
     const opencodeQuota = opencodeWrapped.value || null;
+    const dshQuota = dshWrapped.value || null;
+    const claudeQuota = claudeWrapped.value || null;
+    const codexThirdParty = Array.isArray(codexTpWrapped.value) ? codexTpWrapped.value : [];
+    const geminiQuota = geminiWrapped.value || null;
 
     const codexRateData = readLatestCodexRateLimits(homeDir, 8);
     const codexSnapUsage = codexUsageProvider ? codexUsageProvider() : null;
@@ -2047,11 +3668,12 @@ export function createQuotaService({
         if (p?.installed || p?.available || (u && u.sessionCount > 0)) return true;
         if (eng === "zcode" && zcodeQuota?.hasAnyConfig && zcodeProbe !== undefined) return true;
         if (eng === "opencode" && opencodeQuota?.hasAnyConfig && opencodeProbe !== undefined) return true;
+        if (eng === "dsh" && dshQuota?.hasAnyConfig && dshProbe !== undefined) return true;
         return false;
       })
       .map((eng) => {
         const p = probeMap.get(eng);
-        const u = usageSummaryMap.get(eng) || emptyUsageSummary(eng);
+        const u = mergeUsageSummary(usageSummaryMap.get(eng) || emptyUsageSummary(eng), null);
         const authIssue = p?.issue || null;
 
         if (eng === "antigravity") {
@@ -2062,6 +3684,7 @@ export function createQuotaService({
             ...(authIssue ? { authIssue } : {}),
             quotaSupported: true,
             quotaStatus: agRes.quotaStatus || "unavailable",
+            ...(agRes.planType ? { planType: agRes.planType } : {}),
             ...(agRes.error ? { error: agRes.error } : {}),
             groups: Array.isArray(agRes.groups) ? agRes.groups : [],
             usageSummary: u,
@@ -2069,9 +3692,12 @@ export function createQuotaService({
         }
 
         if (eng === "codex") {
+          const codexActiveProvider = codexBuckets.length === 0 ? pickActiveProvider(codexThirdParty) : null;
           const codexStatus =
             codexBuckets.length > 0
               ? "ok"
+              : codexThirdParty.length > 0 && (authIssue === "not_logged_in" || codexActiveProvider)
+              ? "third_party_only"
               : authIssue === "not_logged_in"
               ? "unauthenticated"
               : "unavailable";
@@ -2084,7 +3710,61 @@ export function createQuotaService({
             quotaStatus: codexStatus,
             planType: effectiveCodexRl?.planType || "",
             credits: effectiveCodexRl?.credits || null,
+            ...(codexActiveProvider ? { activeProvider: codexActiveProvider } : {}),
             buckets: codexBuckets,
+            ...(codexThirdParty.length > 0 ? { providers: codexThirdParty } : {}),
+            usageSummary: u,
+          };
+        }
+
+        if (eng === "dsh" && dshQuota) {
+          return {
+            engine: "dsh",
+            installed: Boolean(p?.installed),
+            available: Boolean(p?.available),
+            ...(authIssue ? { authIssue } : {}),
+            quotaSupported: Boolean(dshQuota.quotaSupported),
+            quotaStatus: dshQuota.quotaStatus || "not_exposed",
+            ...(dshQuota.error ? { error: dshQuota.error } : {}),
+            ...(dshQuota.balance ? { balance: dshQuota.balance } : {}),
+            ...(dshQuota.credits ? { credits: dshQuota.credits } : {}),
+            ...(dshQuota.activeProvider ? { activeProvider: dshQuota.activeProvider } : {}),
+            ...(dshQuota.defaultModel ? { defaultModel: dshQuota.defaultModel } : {}),
+            officialAuth: dshQuota.officialAuth,
+            buckets: dshQuota.buckets || [],
+            providers: dshQuota.providers || [],
+            usageSummary: u,
+          };
+        }
+
+        if (eng === "claude" && claudeQuota) {
+          return {
+            engine: "claude",
+            installed: Boolean(p?.installed),
+            available: Boolean(p?.available),
+            ...(authIssue ? { authIssue } : {}),
+            quotaSupported: Boolean(claudeQuota.quotaSupported),
+            quotaStatus: claudeQuota.quotaStatus || "not_exposed",
+            ...(claudeQuota.activeProvider ? { activeProvider: claudeQuota.activeProvider } : {}),
+            officialAuth: claudeQuota.officialAuth,
+            buckets: claudeQuota.buckets || [],
+            providers: claudeQuota.providers || [],
+            usageSummary: u,
+          };
+        }
+
+        if (eng === "gemini" && geminiQuota) {
+          return {
+            engine: "gemini",
+            installed: Boolean(p?.installed),
+            available: Boolean(p?.available),
+            ...(authIssue ? { authIssue } : {}),
+            quotaSupported: Boolean(geminiQuota.quotaSupported),
+            quotaStatus: geminiQuota.quotaStatus || "not_exposed",
+            ...(geminiQuota.activeProvider ? { activeProvider: geminiQuota.activeProvider } : {}),
+            officialAuth: geminiQuota.officialAuth,
+            buckets: geminiQuota.buckets || [],
+            providers: geminiQuota.providers || [],
             usageSummary: u,
           };
         }
@@ -2099,6 +3779,7 @@ export function createQuotaService({
             quotaStatus: zcodeQuota.quotaStatus || "unavailable",
             ...(zcodeQuota.error ? { error: zcodeQuota.error } : {}),
             ...(zcodeQuota.planType ? { planType: zcodeQuota.planType } : {}),
+            ...(zcodeQuota.activeProvider ? { activeProvider: zcodeQuota.activeProvider } : {}),
             officialAuth: zcodeQuota.officialAuth,
             buckets: zcodeQuota.buckets || [],
             providers: zcodeQuota.providers || [],
@@ -2115,6 +3796,7 @@ export function createQuotaService({
             quotaSupported: Boolean(opencodeQuota.quotaSupported),
             quotaStatus: opencodeQuota.quotaStatus || "unavailable",
             ...(opencodeQuota.defaultModel ? { defaultModel: opencodeQuota.defaultModel } : {}),
+            ...(opencodeQuota.activeProvider ? { activeProvider: opencodeQuota.activeProvider } : {}),
             officialAuth: opencodeQuota.officialAuth,
             buckets: opencodeQuota.buckets || [],
             providers: opencodeQuota.providers || [],

@@ -3,6 +3,7 @@ import path from "node:path";
 
 import { sanitizeSensitiveText } from "../../agents/store.js";
 import { listArmedEngineSessions, readArmedEngineSession } from "../../agents/zcode-inbox.js";
+import { isPlaceholderModelName } from "../copy.js";
 import {
   enrichToolStepWithOutput,
   extractCollabHintsFromCall,
@@ -90,7 +91,9 @@ function processClaudeLine(line, state, isTailOrFull = true) {
       }
     }
   } else if (obj.type === "assistant" && obj.message) {
-    if (obj.message.model) state.model = String(obj.message.model);
+    if (obj.message.model && !isPlaceholderModelName(obj.message.model)) {
+      state.model = String(obj.message.model);
+    }
     const u = obj.message.usage;
     if (u && typeof u === "object") {
       const inTok =
@@ -177,7 +180,8 @@ function finalizeClaudeState(state, { mtimeMs, size = 0, foldedTimeline } = {}) 
     state.existingMeta?.title ||
     (state.cwd ? `${path.basename(state.cwd)} · ${state.sessionId.slice(0, 8)}` : `Claude ${state.sessionId.slice(0, 8)}`);
 
-  const effModel = state.model || state.existingMeta?.usage?.model || "";
+  const rawModel = state.model || state.existingMeta?.usage?.model || "";
+  const effModel = isPlaceholderModelName(rawModel) ? "" : rawModel;
   const effCtx = state.contextTokens || state.existingMeta?.usage?.contextTokens || 0;
   const effOut = state.outputTokens || state.existingMeta?.usage?.outputTokens || 0;
 

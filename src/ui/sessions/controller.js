@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { getEngineModelCatalog, getEngineModelCatalogSync, normalizeEffortToken } from "../../agents/model-catalog.js";
+import { isPlaceholderModelName } from "../copy.js";
 import { isPidAlive, killProcessTree } from "../../agents/process-utils.js";
 import { normalizeProjectPathKey } from "../../agents/projects.js";
 import { createQuotaService } from "../engine-quota.js";
@@ -649,7 +650,9 @@ export function createSessionController({ config, agentHub, homeDir = os.homedir
         acc.sessionCount += 1;
         if (s.usage) {
           acc.sessionsWithUsage += 1;
-          if (!acc.latestModel && s.usage.model) acc.latestModel = s.usage.model;
+          if (!acc.latestModel && s.usage.model && !isPlaceholderModelName(s.usage.model)) {
+            acc.latestModel = s.usage.model;
+          }
           if (!acc.latestContextTokens && s.usage.contextTokens) acc.latestContextTokens = s.usage.contextTokens;
           if (!acc.contextWindow && s.usage.contextWindow) acc.contextWindow = s.usage.contextWindow;
           acc.totalTokensObserved += Number(s.usage.totalTokens || s.usage.contextTokens || 0);
