@@ -4,7 +4,20 @@ import { createInterface } from "node:readline";
 import { TUNNEL_PROVIDERS } from "./tunnel.js";
 
 const flags = ["resume", "daemon", "foreground", "full-control", "read-only", "local-only", "help"];
-const strings = ["port", "lang", "root", "tunnel", "cf-token", "cf-hostname", "frp-server", "frp-port", "frp-token", "frp-domain"];
+const strings = [
+  "port",
+  "lang",
+  "root",
+  "tunnel",
+  "cf-token",
+  "cf-hostname",
+  "frp-server",
+  "frp-port",
+  "frp-token",
+  "frp-domain",
+  "ts-authkey",
+  "ts-hostname",
+];
 export const translate = lang => (en, zh, ja = en) => lang === "zh" ? zh : lang === "ja" ? ja : en;
 function detectLang(locale) {
   if (/^zh(?:[_@.-]|$)/i.test(locale)) return "zh";
@@ -36,6 +49,8 @@ export function options(args, env = process.env) {
   if (values["frp-port"]) overrides.frpPort = Number(values["frp-port"]);
   if (values["frp-token"]) overrides.frpToken = values["frp-token"];
   if (values["frp-domain"]) overrides.frpDomain = values["frp-domain"];
+  if (values["ts-authkey"]) overrides.tsAuthKey = values["ts-authkey"];
+  if (values["ts-hostname"]) overrides.tsHostname = values["ts-hostname"];
   if (values.port !== undefined) {
     const port = Number(values.port);
     if (!/^\d+$/.test(values.port) || port < 1 || port > 65535) throw Error("--port 1..65535");
@@ -64,10 +79,12 @@ export function helpText(t) {
     "  --root PATH                 " + t("Working directory", "工作目录", "作業ディレクトリ"),
     "  --read-only | --full-control",
     "  --tunnel MODE               " + t(
-      "auto|local|tunnl_gg|localhost_run|cloudflare_quick|cloudflare_auth|frp_custom",
-      "通道: auto|local|tunnl_gg|localhost_run|cloudflare_quick|cloudflare_auth|frp_custom",
-      "トンネル: auto|local|tunnl_gg|localhost_run|cloudflare_quick|cloudflare_auth|frp_custom"
+      "auto|local|tunnl_gg|localhost_run|cloudflare_quick|cloudflare_auth|frp_custom|tailscale_funnel",
+      "通道: auto|local|tunnl_gg|localhost_run|cloudflare_quick|cloudflare_auth|frp_custom|tailscale_funnel",
+      "トンネル: auto|local|tunnl_gg|localhost_run|cloudflare_quick|cloudflare_auth|frp_custom|tailscale_funnel"
     ),
+    "  --ts-authkey KEY            " + t("Tailscale auth key (optional)", "Tailscale 授权密钥（选填）", "Tailscale 認証キー（任意）"),
+    "  --ts-hostname NAME          " + t("Tailscale node hostname (optional)", "Tailscale 节点名称（选填）", "Tailscale ホスト名（任意）"),
     "  --port N                    " + t("Listening port", "监听端口", "待ち受けポート"),
     "  --local-only                " + t("Local loopback only (alias for --tunnel local)", "仅本机回环运行（--tunnel local 别名）", "ローカルのみ起動（--tunnel local の別名）"),
     "  --daemon | --foreground",
@@ -123,12 +140,13 @@ export async function menu(config, t, input = process.stdin, output = process.st
         t("CF quick tunnel", "CF 临时隧道", "CF クイックトンネル"),
         t("CF account auth", "CF 账号授权", "CF アカウント認証"),
         t("Custom FRP", "自定义 FRP", "カスタム FRP"),
+        t("Tailscale Funnel (free fixed URL)", "Tailscale Funnel（免费固定域名）", "Tailscale Funnel（無料固定URL）"),
       ],
       1,
     ],
     run: [t("Run", "运行", "実行モード"), [t("Background", "后台常驻", "バックグラウンド常駐") + def, t("Foreground", "前台运行", "フォアグラウンド実行")], 1],
   };
-  const tunnelValues = ["auto", "local", "tunnl_gg", "localhost_run", "cloudflare_quick", "cloudflare_auth", "frp_custom"];
+  const tunnelValues = ["auto", "local", "tunnl_gg", "localhost_run", "cloudflare_quick", "cloudflare_auth", "frp_custom", "tailscale_funnel"];
   const disk = path.parse(process.cwd()).root;
   let stage = "main", mode, root, rootChoice, tunnel = "auto";
   const extra = {};
@@ -182,13 +200,37 @@ export async function menu(config, t, input = process.stdin, output = process.st
         }
         continue;
       }
+      if (stage === "ts_cfg") {
+        const authKey = await askLine(
+          t(
+            "TS_AUTHKEY (optional, Enter for browser login, 0 to back): ",
+            "TS_AUTHKEY（选填，回车走浏览器登录，0 返回）: ",
+            "TS_AUTHKEY（任意、Enterでブラウザ認証、0で戻る）: "
+          )
+        );
+        if (authKey === null) return null;
+        if (authKey === "0") { stage = "tunnel"; continue; }
+        const host = await askLine(
+          t(
+            "Device hostname (optional, Enter for auto, 0 to back): ",
+            "设备名（选填，回车自动生成，0 返回）: ",
+            "デバイス名（任意、Enterで自動生成、0で戻る）: "
+          )
+        );
+        if (host === null) return null;
+        if (host === "0") { stage = "tunnel"; continue; }
+        if (authKey) extra.tsAuthKey = authKey;
+        if (host) extra.tsHostname = host;
+        stage = "run";
+        continue;
+      }
       const [heading, items, fallback] = stages[stage];
       output.write(heading + "\n" + items.map((item, i) => "  " + (i + 1) + ". " + item).join("\n") +
         "\n  0. " + (stage === "main" ? t("Exit", "退出", "終了") : back) + "\n" + t("Choose", "选择", "選択") + " [" + fallback + "]: ");
       const { value, done } = await lines.next();
       if (done) return null;
       const answer = value.trim() || String(fallback);
-      if (!/^\d$/.test(answer) || Number(answer) > items.length) continue;
+      if (!/^\d+$/.test(answer) || Number(answer) > items.length) continue;
       const n = Number(answer);
       if (n === 0) {
         if (stage === "main") return null;
@@ -208,6 +250,7 @@ export async function menu(config, t, input = process.stdin, output = process.st
         tunnel = tunnelValues[n - 1];
         if (tunnel === "cloudflare_auth") stage = "cf_auth";
         else if (tunnel === "frp_custom") stage = "frp_cfg";
+        else if (tunnel === "tailscale_funnel") stage = "ts_cfg";
         else stage = "run";
       } else return { ...config, ...extra, mode, root, daemon: n === 1, tunnel };
     }

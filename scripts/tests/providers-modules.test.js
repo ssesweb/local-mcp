@@ -25,6 +25,7 @@ import {
   isUuid,
   resolveCwdPath,
 } from "../../src/agents/providers/bin-resolve.js";
+import { CuaDriverClient } from "../../src/tools/desktop-cua.js";
 import {
   createCliProcessCanceller,
   createCliProcessInspector,
@@ -270,6 +271,97 @@ test("bin-resolve macOS quarantine inspection, error construction, and CUA fallb
     checkQuarantine: () => ({ quarantined: false }),
   });
   assert.deepEqual(ok, { blocked: false, cuaResult: null });
+
+  // 0081 / 0083 flags remain quarantined; 00c1 / 03c1 (QTN_FLAG_USER_APPROVED = 0x0040) are approved
+  for (const blockedVal of ["0081;65f00000;Chrome;UUID", "0083;65f00000;Safari;UUID", "0181;65f00000;Safari;UUID"]) {
+    assert.equal(isMacQuarantineUserApproved(blockedVal), false);
+    const qRes = inspectMacAppQuarantine("/Applications/Antigravity.app/Contents/Resources/bin/agy", {
+      platform: "darwin",
+      execFileSyncFn: (_cmd, args) => {
+        if (args[2] === "/Applications/Antigravity.app") return `${blockedVal}\n`;
+        throw new Error("missing");
+      },
+    });
+    assert.equal(qRes.quarantined, true);
+    assert.equal(qRes.appBundlePath, "/Applications/Antigravity.app");
+  }
+
+  for (const approvedVal of ["00c1;65f00000;Finder;UUID", "03c1;65f00000;Chrome;UUID"]) {
+    assert.equal(isMacQuarantineUserApproved(approvedVal), true);
+    const appOk = inspectMacAppQuarantine("/Applications/Antigravity.app/Contents/Resources/bin/agy", {
+      platform: "darwin",
+      execFileSyncFn: (_cmd, args) => {
+        if (args[2] === "/Applications/Antigravity.app") return `${approvedVal}\n`;
+        throw new Error("missing");
+      },
+    });
+    assert.equal(appOk.quarantined, false);
+    assert.equal(appOk.appBundlePath, "/Applications/Antigravity.app");
+
+    // Approved .app bundle passes even if a nested binary still retains unapproved 0081 flag
+    const appOkWithStaleChild = inspectMacAppQuarantine("/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh", {
+      platform: "darwin",
+      execFileSyncFn: (_cmd, args) => {
+        if (args[2] === "/Applications/DeepSeek Harness.app") return `${approvedVal}\n`;
+        return "0081;65f00000;Safari;UUID\n";
+      },
+    });
+    assert.equal(appOkWithStaleChild.quarantined, false);
+  }
+
+  // Symlink resolving into .app bundle is detected instead of bypassed
+  const symlinkMap = new Map([
+    ["/usr/local/bin/agy", "/Applications/Antigravity.app/Contents/Resources/bin/agy"],
+  ]);
+  const mockRealpath = (p) => symlinkMap.get(p) || p;
+  assert.equal(
+    extractMacAppBundlePath("/usr/local/bin/agy", { realpathSyncFn: mockRealpath }),
+    "/Applications/Antigravity.app"
+  );
+  const symlinkBlocked = inspectMacAppQuarantine("/usr/local/bin/agy", {
+    platform: "darwin",
+    realpathSyncFn: mockRealpath,
+    execFileSyncFn: (_cmd, args) => {
+      if (args[2] === "/Applications/Antigravity.app") return "0083;65f00000;Chrome;UUID\n";
+      throw new Error("missing");
+    },
+  });
+  assert.equal(symlinkBlocked.quarantined, true);
+  assert.equal(symlinkBlocked.appBundlePath, "/Applications/Antigravity.app");
+
+  const symlinkApproved = inspectMacAppQuarantine("/usr/local/bin/agy", {
+    platform: "darwin",
+    realpathSyncFn: mockRealpath,
+    execFileSyncFn: (_cmd, args) => {
+      if (args[2] === "/Applications/Antigravity.app") return "03c1;65f00000;Chrome;UUID\n";
+      throw new Error("missing");
+    },
+  });
+  assert.equal(symlinkApproved.quarantined, false);
+  assert.equal(symlinkApproved.appBundlePath, "/Applications/Antigravity.app");
+
+  // CuaDriverClient refuses to spawn quarantined CuaDriver.app and surfaces structured xattr remediation
+  let cuaSpawned = 0;
+  const quarantinedCuaClient = new CuaDriverClient({
+    resolveBinary: () => "/Applications/CuaDriver.app/Contents/MacOS/cua-driver",
+    checkQuarantine: (bin) =>
+      inspectMacAppQuarantine(bin, {
+        platform: "darwin",
+        execFileSyncFn: () => "0081;65f00000;Safari;UUID\n",
+      }),
+    spawnFn: () => {
+      cuaSpawned += 1;
+      throw new Error("unexpected spawn");
+    },
+  });
+  await assert.rejects(
+    () => quarantinedCuaClient.ensureStarted(),
+    (e) =>
+      e.issue === "quarantined" &&
+      e.engine === "cua-driver" &&
+      /xattr -r -d com\.apple\.quarantine \/Applications\/CuaDriver\.app/.test(e.nextStep || "")
+  );
+  assert.equal(cuaSpawned, 0);
 });
 
 test("cli-runner executes commands, parses streaming stdout/stderr, handles non-zero exits, aborts, and timeouts", async () => {

@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
+import { createMacQuarantineError, inspectMacAppQuarantine } from "../agents/providers/bin-resolve.js";
 import { childEnvironment } from "../core/config.js";
 import { CONTROL_SECURITY_SCHEMES, okResult, toolMeta } from "../core/protocol.js";
 
@@ -79,8 +80,8 @@ export function resolveCuaDriverBinary({ binDir = process.env.LOCAL_MCP_BIN_DIR 
   return "";
 }
 
-class CuaDriverClient {
-  constructor() {
+export class CuaDriverClient {
+  constructor({ resolveBinary, checkQuarantine, spawnFn } = {}) {
     this.child = null;
     this.rl = null;
     this.readyPromise = null;
@@ -88,6 +89,9 @@ class CuaDriverClient {
     this.pending = new Map();
     this.binaryPath = "";
     this.idleTimer = null;
+    this._resolveBinary = typeof resolveBinary === "function" ? resolveBinary : resolveCuaDriverBinary;
+    this._checkQuarantine = typeof checkQuarantine === "function" ? checkQuarantine : inspectMacAppQuarantine;
+    this._spawnFn = typeof spawnFn === "function" ? spawnFn : spawn;
 
     const cleanup = () => this.dispose();
     process.once("exit", cleanup);
@@ -128,11 +132,19 @@ class CuaDriverClient {
     if (this.readyPromise && this.child && !this.child.killed) {
       return await this.readyPromise;
     }
-    const bin = resolveCuaDriverBinary();
+    const bin = this._resolveBinary();
     if (!bin) {
       throw new Error(
         "Cua Driver binary not found. Reinstall the latest LocalMCP desktop package or install cua-driver to PATH."
       );
+    }
+    const quarantine = this._checkQuarantine(bin);
+    if (quarantine?.quarantined) {
+      throw createMacQuarantineError({
+        engine: "cua-driver",
+        bin,
+        appBundlePath: quarantine.appBundlePath,
+      });
     }
     this.binaryPath = bin;
     const env = {
@@ -141,7 +153,7 @@ class CuaDriverClient {
       CUA_DRIVER_EMBEDDED: "1",
     };
 
-    const child = spawn(bin, ["mcp", "--direct"], {
+    const child = this._spawnFn(bin, ["mcp", "--direct"], {
       cwd: path.dirname(bin),
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,

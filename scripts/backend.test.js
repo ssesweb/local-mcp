@@ -3,11 +3,11 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 import assert from "node:assert/strict";
 import { randomUUID, createHash, createHmac } from "node:crypto";
-import { once } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { get as httpGet, createServer as createHttpServer } from "node:http";
 import { existsSync, writeFileSync } from "node:fs";
 import { chmod, cp, mkdtemp, mkdir, readdir, readFile, realpath, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
-import { Readable } from "node:stream";
+import { PassThrough, Readable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import os from "node:os";
 import path from "node:path";
@@ -34,6 +34,7 @@ import {
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import frp from "../desktop/frp-helper.cjs";
+import tsfunnel from "../desktop/tsfunnel-helper.cjs";
 import { migrateLegacyUserData } from "../desktop/migration.cjs";
 import hotUpdater from "../desktop/hot-updater.cjs";
 import { createAgentHub } from "../src/agents/hub.js";
@@ -1788,7 +1789,7 @@ test("RuntimeManager constructor safely cleans legacy hot-update junctions and d
     await manager.dispose();
   }
 
-  // Verify App.jsx does not reference undefined uiLocale={uiLocale} and all 5 settings blocks + 3 about blocks carry shrink-0
+  // Verify App.jsx does not reference undefined uiLocale={uiLocale} and all 6 settings blocks + 3 about blocks carry shrink-0
   const appJsx = await readFile(path.join(root, "desktop", "renderer-src", "App.jsx"), "utf8");
   assert.equal(appJsx.includes("uiLocale={uiLocale}"), false);
   assert.equal(appJsx.includes("uiLocale={resolvedLang}"), true);
@@ -1797,7 +1798,7 @@ test("RuntimeManager constructor safely cleans legacy hot-update junctions and d
   assert.ok(configStart > 0 && aboutStart > configStart);
   const settingsSlice = appJsx.slice(configStart, aboutStart);
   const settingsPanels = settingsSlice.match(/className="hg-panel[^"]*"/g) || [];
-  assert.equal(settingsPanels.length, 5);
+  assert.equal(settingsPanels.length, 6);
   for (const panel of settingsPanels) {
     assert.ok(panel.includes("shrink-0"), `Settings panel missing shrink-0: ${panel}`);
   }
@@ -14355,6 +14356,299 @@ test("cloudflare_auth fast reconnect skips list/create/route, invalidates delete
     if (manager3) await manager3.dispose();
   }
 });
+
+test("frp-helper clears macOS quarantine xattr and Windows Zone.Identifier safely", async t => {
+  const dir = await temporary(t);
+  const sample = path.join(dir, "frpc-bin");
+  await writeFile(sample, "binary", "utf8");
+
+  assert.doesNotThrow(() => frp.clearWindowsZoneIdentifier(sample, "win32"));
+  assert.doesNotThrow(() => frp.clearWindowsZoneIdentifier(sample, "linux"));
+
+  const calls = [];
+  frp.clearMacQuarantine(
+    sample,
+    (cmd, args, opts) => {
+      calls.push({ cmd, args, opts });
+    },
+    "darwin"
+  );
+  assert.deepEqual(calls.map((c) => [c.cmd, c.args]), [
+    ["/usr/bin/xattr", ["-d", "com.apple.quarantine", sample]],
+  ]);
+
+  assert.doesNotThrow(() =>
+    frp.clearMacQuarantine(
+      sample,
+      () => {
+        throw new Error("No such xattr: com.apple.quarantine");
+      },
+      "darwin"
+    )
+  );
+});
+
+test("tsfunnel-helper resolves assets, downloads with SHA-256 verification, rejects mismatch and removes binary", async t => {
+  const dir = await temporary(t);
+  const dataDir = path.join(dir, "data");
+  const stateDir = path.join(dir, "tsfunnel-state");
+  await mkdir(dataDir, { recursive: true });
+
+  const macAsset = tsfunnel.getTsfunnelReleaseAssetInfo({
+    platform: "darwin",
+    arch: "arm64",
+    baseUrl: "https://example.test/releases/latest/download",
+  });
+  assert.equal(macAsset.filename, "localmcp-tsfunnel-mac-arm64");
+  assert.equal(macAsset.exeName, "localmcp-tsfunnel");
+
+  assert.equal(
+    tsfunnel.buildDefaultTsfunnelHostname({ deviceId: "win_A1b2_c3d4!" }),
+    "localmcp-win-a1b2-c3d4"
+  );
+
+  const payload = Buffer.alloc(2048, 0x54);
+  const expectedHash = createHash("sha256").update(payload).digest("hex");
+  const winAsset = tsfunnel.getTsfunnelReleaseAssetInfo({
+    platform: "win32",
+    arch: "x64",
+    baseUrl: "http://127.0.0.1",
+  });
+  let serveBadChecksum = false;
+
+  const server = createHttpServer((req, res) => {
+    if (req.url === `/${winAsset.filename}` || req.url === `/${macAsset.filename}`) {
+      res.writeHead(200, {
+        "content-type": "application/octet-stream",
+        "content-length": String(payload.length),
+      });
+      res.end(payload);
+      return;
+    }
+    if (req.url === "/SHA256SUMS.txt") {
+      const digest = serveBadChecksum ? "0".repeat(64) : expectedHash;
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end(`${digest}  ${winAsset.filename}\n${digest}  ${macAsset.filename}\n`);
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  serveBadChecksum = true;
+  await assert.rejects(
+    tsfunnel.ensureTsfunnelBinary({
+      dataDir,
+      baseUrl,
+      platform: "win32",
+      arch: "x64",
+    }),
+    /SHA-256/
+  );
+  assert.equal(
+    tsfunnel.resolveTsfunnelBinary({ dataDir, platform: "win32" }),
+    ""
+  );
+
+  serveBadChecksum = false;
+  const stages = [];
+  const xattrCalls = [];
+  const installedMac = await tsfunnel.ensureTsfunnelBinary({
+    dataDir,
+    baseUrl,
+    platform: "darwin",
+    arch: "arm64",
+    onProgress: (p) => stages.push(p.stage),
+    execFileSyncFn: (cmd, args) => {
+      xattrCalls.push([cmd, args]);
+    },
+  });
+  assert.ok(existsSync(installedMac));
+  assert.ok(stages.includes("downloading") && stages.includes("verifying") && stages.includes("ready"));
+  assert.deepEqual(xattrCalls, [
+    ["/usr/bin/xattr", ["-d", "com.apple.quarantine", installedMac]],
+  ]);
+
+  const overrideBin = path.join(dir, "custom-tsfunnel");
+  await writeFile(overrideBin, "override", "utf8");
+  const envStatus = tsfunnel.getTsfunnelStatus({
+    dataDir,
+    stateDir,
+    platform: "darwin",
+    env: { LOCAL_MCP_TSFUNNEL_BIN: overrideBin },
+  });
+  assert.equal(envStatus.installed, true);
+  assert.equal(envStatus.source, "env");
+  assert.equal(envStatus.path, overrideBin);
+
+  await mkdir(stateDir, { recursive: true });
+  await writeFile(path.join(stateDir, "tailscaled.state"), "state-bytes", "utf8");
+  assert.equal(tsfunnel.hasTsfunnelAuthState(stateDir), true);
+
+  const removed = tsfunnel.removeTsfunnelBinary({
+    dataDir,
+    platform: "darwin",
+    removeState: true,
+    stateDir,
+  });
+  assert.equal(removed.removed, true);
+  assert.equal(existsSync(installedMac), false);
+  assert.equal(existsSync(stateDir), false);
+});
+
+test("RuntimeManager tailscale_funnel routes smart auto order, guided events and non-destructive warmup recheck", async t => {
+  const dir = await temporary(t);
+  const stateDir = path.join(dir, "tsfunnel-state");
+  const fakeBin = path.join(dir, process.platform === "win32" ? "localmcp-tsfunnel.exe" : "localmcp-tsfunnel");
+  await writeFile(fakeBin, "fake-tsfunnel", "utf8");
+
+  let mockChild = null;
+  let spawnCount = 0;
+  let spawnedEnv = null;
+  let probeIdx = 0;
+  let recheckTriggered = false;
+
+  const manager = new RuntimeManager(root, {
+    dataDir: dir,
+    tsfunnelStateDir: stateDir,
+    tsfunnelBin: fakeBin,
+    tsfunnelWarmupTimeoutMs: 120,
+    tsfunnelWarmupPollMs: 20,
+    tsfunnelStartupTimeoutMs: 5000,
+    tsfunnelProbeFn: async () => {
+      probeIdx += 1;
+      if (recheckTriggered) {
+        return { ok: true, status: 200 };
+      }
+      if (probeIdx === 1) {
+        const err = new Error("fetch failed");
+        err.cause = Object.assign(new Error("getaddrinfo ENOTFOUND localmcp-test.tailnet.ts.net"), { code: "ENOTFOUND" });
+        throw err;
+      }
+      const err = new Error("fetch failed");
+      err.cause = new Error("tls handshake failure");
+      throw err;
+    },
+    spawnFn: (_bin, _args, opts) => {
+      spawnCount += 1;
+      spawnedEnv = opts?.env || {};
+      const child = new EventEmitter();
+      child.pid = 99000 + spawnCount;
+      child.exitCode = null;
+      child.signalCode = null;
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => {
+        if (child.exitCode === null) {
+          child.exitCode = 0;
+          child.stdout.end();
+          child.stderr.end();
+          child.emit("exit", 0, null);
+        }
+        return true;
+      };
+      mockChild = child;
+      setImmediate(() => {
+        child.stdout.write(`${JSON.stringify({ event: "auth_url", url: "https://login.tailscale.com/a/abc123" })}\n`);
+      });
+      return child;
+    },
+  });
+  t.after(async () => {
+    await manager.dispose();
+  });
+  manager.nodeBinary = process.execPath;
+
+  // Off by default until installed + enabled + (stateExists || authKey)
+  assert.deepEqual(manager.getAutoProviderOrder(false), ["localhost_run", "cloudflare_quick", "tunnl_gg"]);
+  manager.saveSettings({ tailscaleEnabled: true });
+  assert.deepEqual(manager.getAutoProviderOrder(false), ["localhost_run", "cloudflare_quick", "tunnl_gg"]);
+
+  await mkdir(stateDir, { recursive: true });
+  const stateFile = path.join(stateDir, "tailscaled.state");
+  await writeFile(stateFile, "saved-node-state", "utf8");
+  assert.deepEqual(manager.getAutoProviderOrder(false), [
+    "tailscale_funnel",
+    "localhost_run",
+    "cloudflare_quick",
+    "tunnl_gg",
+  ]);
+
+  manager.saveSettings({
+    connectionMode: "tunnel",
+    tunnelProvider: "tailscale_funnel",
+    tailscaleHostname: "Custom Box!",
+    tailscaleAuthKey: "tskey-auth-test",
+  });
+  assert.equal(manager.getEffectiveTsfunnelHostname(), "custom-box");
+
+  const observedSteps = [];
+  manager.on("state", (snap) => {
+    const step = snap?.tailscaleFunnel?.step;
+    if (step && observedSteps[observedSteps.length - 1] !== step) {
+      observedSteps.push(step);
+    }
+  });
+
+  manager.generation += 1;
+  const gen = manager.generation;
+  const originPromise = manager.spawnTailscaleFunnelTunnel(gen, 18799, {
+    interactiveGuide: true,
+    warmupTimeoutMs: 120,
+    pollIntervalMs: 20,
+  });
+
+  const waitUntil = async (pred, timeoutMs = 3000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (pred()) return;
+      await delay(15);
+    }
+    throw new Error("Timed out waiting for expected Tailscale state");
+  };
+
+  await waitUntil(() => manager.tailscaleState.step === "auth_login");
+  assert.equal(manager.tailscaleState.authUrl, "https://login.tailscale.com/a/abc123");
+  assert.equal(manager.tailscaleState.guidanceActive, true);
+  assert.equal(spawnedEnv?.TS_AUTHKEY, "tskey-auth-test");
+
+  mockChild.stdout.write(`${JSON.stringify({ event: "error", code: "https_disabled", message: "https must be enabled" })}\n`);
+  await waitUntil(() => manager.tailscaleState.step === "enable_https");
+
+  mockChild.stdout.write(`${JSON.stringify({ event: "error", code: "funnel_disabled", message: "funnel disabled" })}\n`);
+  await waitUntil(() => manager.tailscaleState.step === "enable_funnel");
+
+  mockChild.stdout.write(
+    `${JSON.stringify({ event: "connected", fqdn: "custom-box.tailnet.ts.net.", tailscaleIPs: ["100.64.0.9"] })}\n`
+  );
+  mockChild.stdout.write(
+    `${JSON.stringify({ event: "ready", url: "https://custom-box.tailnet.ts.net", funnel: true })}\n`
+  );
+
+  await waitUntil(() => manager.tailscaleState.step === "cert_pending");
+  assert.equal(existsSync(stateFile), true, "cert_pending must preserve tailscaled.state");
+  assert.equal(await readFile(stateFile, "utf8"), "saved-node-state");
+
+  recheckTriggered = true;
+  manager.recheckTailscaleFunnel();
+  const origin = await originPromise;
+  assert.equal(origin, "https://custom-box.tailnet.ts.net");
+  assert.equal(manager.tailscaleState.step, "ready");
+  assert.equal(manager.settings.tailscaleLastFqdn, "custom-box.tailnet.ts.net");
+  assert.ok(observedSteps.includes("auth_login"));
+  assert.ok(observedSteps.includes("enable_https"));
+  assert.ok(observedSteps.includes("enable_funnel"));
+  assert.ok(observedSteps.includes("dns_provisioning"));
+  assert.ok(observedSteps.includes("cert_provisioning"));
+  assert.ok(observedSteps.includes("cert_pending"));
+  assert.ok(observedSteps.includes("ready"));
+
+  await manager.stopSession();
+  assert.equal(manager.tailscaleState.guidanceActive, false);
+});
+
 
 
 

@@ -7,6 +7,7 @@ import net from "node:net";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
+import dotenv from "dotenv";
 import { TUNNEL_PROVIDERS, startTunnel } from "./tunnel.js";
 import { isQuickTunnelMode } from "../core/config.js";
 import { renderQrTerminal } from "../ui/qr.js";
@@ -88,12 +89,22 @@ export async function start(config, lang, t) {
   if (config.daemon && !process.send) {
     const child = spawn(process.execPath, [entry, "--lang", lang], { cwd: process.cwd(), detached: true, windowsHide: true,
         stdio: ["ignore", "ignore", "ignore", "ipc"] });
-    const waitMs = config.tunnel === "local" ? 30000 : 60000;
+    const waitMs = config.tunnel === "local" ? 30000 : config.tunnel === "tailscale_funnel" ? 180000 : 60000;
     await new Promise((resolve, reject) => {
       const timer = setTimeout(() => { child.kill(); reject(Error(t("Startup timed out", "启动超时", "起動がタイムアウトしました"))); }, waitMs);
       child.once("error", error => { clearTimeout(timer); reject(error); });
       child.once("exit", () => { clearTimeout(timer); reject(Error(t("Startup failed, see ", "启动失败，查看 ", "起動に失敗しました。ログを確認してください: ") + file("cli.log"))); });
-      child.once("message", msg => { clearTimeout(timer); console.log(msg.url); child.disconnect(); child.unref(); resolve(); });
+      child.on("message", msg => {
+        if (msg?.info) {
+          console.error(msg.info);
+          return;
+        }
+        clearTimeout(timer);
+        console.log(msg.url);
+        child.disconnect();
+        child.unref();
+        resolve();
+      });
       child.send(config);
     });
     return;
@@ -132,7 +143,29 @@ async function runServer(config) {
   let activeProvider = "local";
   try {
     if (!isLocal) {
-      tunnelHandle = await startTunnel(config, config.port, home);
+      let cliDotEnv = {};
+      try {
+        const envPath = file(".env");
+        if (fs.existsSync(envPath)) {
+          cliDotEnv = dotenv.parse(fs.readFileSync(envPath, "utf8"));
+        }
+      } catch {}
+      const tunnelConfig = {
+        ...config,
+        deviceId: serverConfig.state.deviceId || "",
+        tsAuthKey: config.tsAuthKey || process.env.TS_AUTHKEY || cliDotEnv.TS_AUTHKEY || "",
+        tsHostname:
+          config.tsHostname ||
+          process.env.LOCAL_MCP_TSFUNNEL_HOSTNAME ||
+          cliDotEnv.LOCAL_MCP_TSFUNNEL_HOSTNAME ||
+          "",
+        tsStateReady: fs.existsSync(path.join(home, "tsfunnel-state", "tailscaled.state")),
+        onStatus: (msg) => {
+          if (process.send) process.send({ info: msg });
+          else console.error(msg);
+        },
+      };
+      tunnelHandle = await startTunnel(tunnelConfig, config.port, home);
       activeProvider = tunnelHandle.provider;
       url = `${tunnelHandle.origin}/mcp?secret-key=${encodeURIComponent(key)}`;
       serverConfig.state.publicMcpUrl = url;

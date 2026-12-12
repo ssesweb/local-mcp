@@ -278,6 +278,27 @@ function assertSafeTarEntries(tarCmd, archivePath) {
   }
 }
 
+function clearMacQuarantine(filePath, execFileSyncFn = execFileSync, platform = process.platform) {
+  if (platform !== "darwin" || !filePath) return;
+  try {
+    execFileSyncFn("/usr/bin/xattr", ["-d", "com.apple.quarantine", filePath], {
+      timeout: 3000,
+      stdio: ["ignore", "ignore", "ignore"],
+    });
+  } catch {
+    // Ignore when com.apple.quarantine is absent.
+  }
+}
+
+function clearWindowsZoneIdentifier(filePath, platform = process.platform) {
+  if (platform !== "win32" || !filePath) return;
+  try {
+    fs.rmSync(`${filePath}:Zone.Identifier`, { force: true });
+  } catch {
+    // Ignore missing Zone.Identifier stream or unsupported filesystem.
+  }
+}
+
 function extractFrpcFromArchive(archivePath, destBinPath) {
   const tempExtract = path.join(path.dirname(destBinPath), `_frp_extract_${Date.now()}`);
   fs.mkdirSync(tempExtract, { recursive: true });
@@ -312,6 +333,9 @@ function extractFrpcFromArchive(archivePath, destBinPath) {
     fs.copyFileSync(found, destBinPath);
     if (process.platform !== "win32") {
       fs.chmodSync(destBinPath, 0o755);
+      clearMacQuarantine(destBinPath);
+    } else {
+      clearWindowsZoneIdentifier(destBinPath);
     }
     return destBinPath;
   } catch {
@@ -418,6 +442,8 @@ async function ensureFrpcBinary({ binDir = "", dataDir = "", onProgress } = {}) 
   }
   const buf = Buffer.from(await resp.arrayBuffer());
   fs.writeFileSync(archivePath, buf);
+  clearWindowsZoneIdentifier(archivePath);
+  clearMacQuarantine(archivePath);
   try {
     await verifyFrpcArchiveSha256(archivePath, asset.filename, FRP_VERSION);
     const extracted = extractFrpcFromArchive(archivePath, destBinPath);
@@ -433,6 +459,8 @@ async function ensureFrpcBinary({ binDir = "", dataDir = "", onProgress } = {}) 
 module.exports = {
   FRP_VERSION,
   buildFrpcToml,
+  clearMacQuarantine,
+  clearWindowsZoneIdentifier,
   ensureFrpcBinary,
   isFrpConfigReady,
   normalizePublicOrigin,

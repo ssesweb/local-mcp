@@ -151,7 +151,7 @@ test("audit and daemon files rotate at five MiB and replace the previous backup"
   assert.equal(fs.readdirSync(dir).length, 4);
 });
 
-test("all seven tunnel modes and SSH-less smart routing order", async () => {
+test("all eight tunnel modes and SSH-less smart routing order", async () => {
   const {
     TUNNEL_PROVIDERS,
     resolveAutoOrder,
@@ -167,12 +167,18 @@ test("all seven tunnel modes and SSH-less smart routing order", async () => {
     "cloudflare_quick",
     "cloudflare_auth",
     "frp_custom",
+    "tailscale_funnel",
   ]);
   for (const mode of TUNNEL_PROVIDERS) {
     assert.equal(options(["--tunnel", mode]).overrides.tunnel, mode);
   }
+  assert.deepEqual(
+    options(["--tunnel", "tailscale_funnel", "--ts-authkey", "tskey-auth-abc", "--ts-hostname", "my-mac"]).overrides,
+    { tunnel: "tailscale_funnel", tsAuthKey: "tskey-auth-abc", tsHostname: "my-mac" },
+  );
   assert.throws(() => options(["--tunnel", "invalid_tunnel"]));
   assert.deepEqual(resolveAutoOrder({}, false, false), ["cloudflare_quick"]);
+  assert.deepEqual(resolveAutoOrder({ tsEnabled: true }, false, false), ["tailscale_funnel", "cloudflare_quick"]);
   assert.deepEqual(resolveAutoOrder({}, true, false), ["localhost_run", "cloudflare_quick", "tunnl_gg"]);
   assert.deepEqual(resolveAutoOrder({}, true, true), ["localhost_run", "cloudflare_quick"]);
   assert.deepEqual(
@@ -197,6 +203,32 @@ test("all seven tunnel modes and SSH-less smart routing order", async () => {
   assert.equal("Docs: https://www.localhost.run".match(LOCALHOST_RUN_URL_RE), null);
   assert.equal("abc123.lhr.life tunneled: https://abc123.lhr.life".match(LOCALHOST_RUN_URL_RE)?.[0], "https://abc123.lhr.life");
   assert.equal("edge.abc123.lhr.life tunneled: https://edge.abc123.lhr.life".match(LOCALHOST_RUN_URL_RE)?.[0], "https://edge.abc123.lhr.life");
+});
+
+test("interactive menu configures tailscale_funnel with optional TS_AUTHKEY and hostname", async () => {
+  const { menu, translate } = await import("../src/cli/options.js");
+  const { PassThrough } = await import("node:stream");
+
+  const input1 = new PassThrough();
+  const out1 = [];
+  input1.end("2\n3\n1\n8\n\n\n1\n");
+  const skipped = await menu({}, translate("en"), input1, { write: c => out1.push(c) });
+  assert.equal(skipped.tunnel, "tailscale_funnel");
+  assert.equal(skipped.mode, "full");
+  assert.equal(skipped.daemon, true);
+  assert.equal(skipped.tsAuthKey, undefined);
+  assert.equal(skipped.tsHostname, undefined);
+  assert.match(out1.join(""), /Tailscale Funnel/);
+  assert.match(out1.join(""), /TS_AUTHKEY/);
+
+  const input2 = new PassThrough();
+  const out2 = [];
+  input2.end("2\n3\n1\n8\n0\n8\ntskey-auth-999\ndev-node\n2\n");
+  const custom = await menu({}, translate("zh"), input2, { write: c => out2.push(c) });
+  assert.equal(custom.tunnel, "tailscale_funnel");
+  assert.equal(custom.daemon, false);
+  assert.equal(custom.tsAuthKey, "tskey-auth-999");
+  assert.equal(custom.tsHostname, "dev-node");
 });
 
 test("Node >= 24 gate rejects Node < 24 and node:sqlite works cleanly across system Node and Electron", async t => {

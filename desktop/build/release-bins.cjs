@@ -5,10 +5,16 @@ const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const { FRP_VERSION, resolveFrpcBinary } = require("../frp-helper.cjs");
+const {
+  TSFUNNEL_RELEASE_TAG,
+  getTsfunnelReleaseAssetInfo,
+  verifyTsfunnelFileSha256,
+} = require("../tsfunnel-helper.cjs");
 
 const CLOUDFLARED_VERSION = process.env.CLOUDFLARED_VERSION || "2026.11.2";
 const CUA_DRIVER_VERSION = process.env.CUA_DRIVER_VERSION || "0.73.1";
 const EVERYTHING_VERSION = process.env.EVERYTHING_VERSION || "1.4.1.1032";
+const TSFUNNEL_VERSION = process.env.TSFUNNEL_VERSION || TSFUNNEL_RELEASE_TAG;
 const MIN_BINARY_BYTES = 1024 * 1024;
 
 const EVERYTHING_LICENSE_TEXT = `Everything ${EVERYTHING_VERSION}
@@ -493,6 +499,58 @@ async function ensureEverythingBinary({
   return { exePath, licensePath };
 }
 
+async function ensureReleaseTsfunnelBinary({
+  rootDir,
+  platform = process.platform,
+  arch = process.arch,
+} = {}) {
+  if (
+    process.env.LOCAL_MCP_TSFUNNEL_BIN &&
+    isValidBinary(process.env.LOCAL_MCP_TSFUNNEL_BIN, platform, arch)
+  ) {
+    return process.env.LOCAL_MCP_TSFUNNEL_BIN;
+  }
+
+  const asset = getTsfunnelReleaseAssetInfo({
+    platform,
+    arch,
+    baseUrl:
+      process.env.LOCAL_MCP_TSFUNNEL_BASE_URL ||
+      `https://github.com/ssesweb/local-mcp/releases/download/${TSFUNNEL_VERSION}`,
+  });
+  const cacheDir = path.join(
+    rootDir,
+    ".mcp-artifacts",
+    "release-bin",
+    `tsfunnel-${TSFUNNEL_VERSION}-${platform}-${arch}`
+  );
+  fs.mkdirSync(cacheDir, { recursive: true });
+  const binPath = path.join(cacheDir, asset.exeName);
+  if (isValidBinary(binPath, platform, arch)) {
+    return binPath;
+  }
+
+  const tempPath = `${binPath}.tmp-${process.pid}-${Date.now()}`;
+  console.log(`[release-bins] Downloading pinned localmcp-tsfunnel (${TSFUNNEL_VERSION} ${platform}/${arch})...`);
+  try {
+    await downloadWithRetry(asset.url, tempPath, { attempts: 3, timeoutMs: 120000 });
+    await verifyTsfunnelFileSha256(tempPath, asset.filename, {
+      checksumsUrl: asset.checksumsUrl,
+      expectedSha256: String(process.env.LOCAL_MCP_TSFUNNEL_SHA256 || "").trim(),
+    });
+    if (!isValidBinary(tempPath, platform, arch)) {
+      throw new Error(`Invalid localmcp-tsfunnel binary header at ${tempPath}`);
+    }
+    fs.renameSync(tempPath, binPath);
+    if (platform !== "win32") {
+      fs.chmodSync(binPath, 0o755);
+    }
+    return binPath;
+  } finally {
+    fs.rmSync(tempPath, { force: true });
+  }
+}
+
 /**
  * Return pinned runtime binary versions stamped into bundled package.json and app-delta manifest.
  */
@@ -501,6 +559,7 @@ function getPackagedBinVersions() {
     cloudflared: String(CLOUDFLARED_VERSION || ""),
     cuaDriver: String(CUA_DRIVER_VERSION || ""),
     everything: String(EVERYTHING_VERSION || ""),
+    tsfunnel: String(TSFUNNEL_VERSION || ""),
   };
 }
 
@@ -562,6 +621,7 @@ module.exports = {
   CUA_DRIVER_VERSION,
   EVERYTHING_VERSION,
   FRP_VERSION,
+  TSFUNNEL_VERSION,
   getPackagedBinVersions,
   resolvePackagedElectronVersion,
   buildBundledPackageManifest,
@@ -570,6 +630,7 @@ module.exports = {
   ensureCuaDriverBinaries,
   ensureEverythingBinary,
   ensureReleaseFrpcBinary,
+  ensureReleaseTsfunnelBinary,
   getCloudflaredAssetInfo,
   getCuaDriverAssetInfo,
   getEverythingAssetInfo,

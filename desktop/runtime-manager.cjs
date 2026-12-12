@@ -22,6 +22,17 @@ const {
   resolveFrpcBinary,
 } = require("./frp-helper.cjs");
 const {
+  TSFUNNEL_ADMIN_URLS,
+  buildDefaultTsfunnelHostname,
+  ensureTsfunnelBinary,
+  getDefaultTsfunnelStateDir,
+  getTsfunnelStatus,
+  hasTsfunnelAuthState,
+  removeTsfunnelBinary,
+  resolveTsfunnelBinary,
+  sanitizeHostnameLabel,
+} = require("./tsfunnel-helper.cjs");
+const {
   cleanupLegacyHotUpdateArtifacts,
   compareSemver: compareSemverStrict,
   computeRuntimeAbi,
@@ -614,6 +625,17 @@ class RuntimeManager extends EventEmitter {
     this.settingsBackupPath = `${this.settingsPath}.bak`;
     this.updateCachePath = path.join(this.artifactDir, "update-state.json");
     this.tunnelStatePath = path.join(this.artifactDir, "tunnel-state.json");
+    this.tsfunnelStateDir = options.tsfunnelStateDir || getDefaultTsfunnelStateDir({ homedir: this.homedir });
+    this.tsfunnelBinOverride = options.tsfunnelBin || "";
+    this.tsfunnelSpawnFn = typeof options.spawnFn === "function" ? options.spawnFn : spawn;
+    this.tsfunnelProbeFn = typeof options.tsfunnelProbeFn === "function" ? options.tsfunnelProbeFn : null;
+    this.tsfunnelWarmupTimeoutMs =
+      Number(options.tsfunnelWarmupTimeoutMs) > 0 ? Number(options.tsfunnelWarmupTimeoutMs) : 75000;
+    this.tsfunnelWarmupPollMs =
+      Number(options.tsfunnelWarmupPollMs) > 0 ? Number(options.tsfunnelWarmupPollMs) : 3000;
+    this.tsfunnelStartupTimeoutMs =
+      Number(options.tsfunnelStartupTimeoutMs) > 0 ? Number(options.tsfunnelStartupTimeoutMs) : 30000;
+    this._deviceId = this.readCachedDeviceIdSync();
     this.mainLogPath = path.join(this.logDir, "desktop-main.log");
     this.serverLogPath = path.join(this.logDir, "quick-server.log");
     this.tunnelLogPath = path.join(this.logDir, "quick-tunnel.log");
@@ -671,6 +693,29 @@ class RuntimeManager extends EventEmitter {
     this.trackedTunnelChildren = new Set();
     this.cfAuthChild = null;
     this.cfAuthLoginUrl = "";
+    this.tailscaleState = {
+      step: "idle",
+      authUrl: "",
+      fqdn: "",
+      tailscaleIPs: [],
+      errorCode: "",
+      errorMessage: "",
+      probeAttempt: 0,
+      lastProbeAt: "",
+      guidanceActive: false,
+      coldStartNote: false,
+    };
+    this.tailscaleDownloadState = {
+      downloading: false,
+      progress: 0,
+      downloadedBytes: 0,
+      totalBytes: 0,
+      stage: "",
+      message: "",
+      error: "",
+    };
+    this._tailscaleDownloadPromise = null;
+    this._tailscaleRecheckWaiters = new Set();
     this.sseRequest = null;
     this.sseResponse = null;
     this.sseReadline = null;
@@ -3214,6 +3259,10 @@ class RuntimeManager extends EventEmitter {
       frpCustomDomain: "",
       frpSubdomain: "",
       frpPublicUrl: "",
+      tailscaleEnabled: false,
+      tailscaleHostname: "",
+      tailscaleAuthKey: "",
+      tailscaleLastFqdn: "",
       autoConnect: false,
       autoUpdate: true,
       updatePolicy: DEFAULT_UPDATE_POLICY,
@@ -3350,6 +3399,91 @@ class RuntimeManager extends EventEmitter {
     return crypto.randomUUID();
   }
 
+  readCachedDeviceIdSync() {
+    try {
+      const p = path.join(this.artifactDir, "device-id.json");
+      if (!fs.existsSync(p)) return "";
+      const parsed = JSON.parse(fs.readFileSync(p, "utf8"));
+      return String(parsed?.deviceId || "").trim();
+    } catch {
+      return "";
+    }
+  }
+
+  getDefaultTsfunnelHostname() {
+    const devId = this._deviceId || this.readCachedDeviceIdSync();
+    return buildDefaultTsfunnelHostname({ deviceId: devId, hostname: os.hostname() });
+  }
+
+  getEffectiveTsfunnelHostname() {
+    const fallback = this.getDefaultTsfunnelHostname();
+    const custom = String(this.settings?.tailscaleHostname || "").trim();
+    return custom ? sanitizeHostnameLabel(custom, fallback) : fallback;
+  }
+
+  getTsfunnelEnv() {
+    return this.tsfunnelBinOverride
+      ? { ...process.env, LOCAL_MCP_TSFUNNEL_BIN: this.tsfunnelBinOverride }
+      : process.env;
+  }
+
+  getTailscaleFunnelStatus() {
+    const tsStatus = getTsfunnelStatus({
+      binDir: this.binDir,
+      dataDir: this.dataDir,
+      homedir: this.homedir,
+      stateDir: this.tsfunnelStateDir,
+      env: this.getTsfunnelEnv(),
+    });
+    const fqdn = String(this.tailscaleState?.fqdn || this.settings?.tailscaleLastFqdn || "").trim();
+    return {
+      installed: Boolean(tsStatus.installed),
+      binarySource: tsStatus.source || "",
+      binaryPath: tsStatus.path || "",
+      managedPath: tsStatus.managedPath || "",
+      managedInstalled: Boolean(tsStatus.managedInstalled),
+      sizeBytes: tsStatus.sizeBytes || 0,
+      enabled: Boolean(this.settings?.tailscaleEnabled),
+      authorized: Boolean(tsStatus.stateExists || this.settings?.tailscaleLastFqdn),
+      stateExists: Boolean(tsStatus.stateExists),
+      stateDir: tsStatus.stateDir,
+      hostname: this.getEffectiveTsfunnelHostname(),
+      defaultHostname: this.getDefaultTsfunnelHostname(),
+      fqdn,
+      publicOrigin: fqdn ? `https://${fqdn}` : "",
+      tailscaleIPs: Array.isArray(this.tailscaleState?.tailscaleIPs)
+        ? [...this.tailscaleState.tailscaleIPs]
+        : [],
+      downloading: Boolean(this.tailscaleDownloadState?.downloading),
+      downloadProgress: Number(this.tailscaleDownloadState?.progress) || 0,
+      downloadedBytes: Number(this.tailscaleDownloadState?.downloadedBytes) || 0,
+      totalBytes: Number(this.tailscaleDownloadState?.totalBytes) || 0,
+      downloadStage: this.tailscaleDownloadState?.stage || "",
+      downloadMessage: this.tailscaleDownloadState?.message || "",
+      downloadError: this.tailscaleDownloadState?.error || "",
+      step: this.tailscaleState?.step || "idle",
+      authUrl: this.tailscaleState?.authUrl || "",
+      httpsAdminUrl: TSFUNNEL_ADMIN_URLS.dns,
+      funnelAdminUrl: TSFUNNEL_ADMIN_URLS.funnel,
+      machinesAdminUrl: TSFUNNEL_ADMIN_URLS.machines,
+      errorCode: this.tailscaleState?.errorCode || "",
+      errorMessage: this.tailscaleState?.errorMessage || "",
+      probeAttempt: Number(this.tailscaleState?.probeAttempt) || 0,
+      lastProbeAt: this.tailscaleState?.lastProbeAt || "",
+      guidanceActive: Boolean(this.tailscaleState?.guidanceActive),
+      coldStartNote: Boolean(this.tailscaleState?.coldStartNote),
+    };
+  }
+
+  isTailscaleFunnelAutoReady() {
+    const status = this.getTailscaleFunnelStatus();
+    return Boolean(
+      this.settings?.tailscaleEnabled &&
+        status.installed &&
+        (status.stateExists || String(this.settings?.tailscaleAuthKey || process.env.TS_AUTHKEY || "").trim())
+    );
+  }
+
   getDefaultDeviceName() {
     const rawHost = String(os.hostname() || "")
       .trim()
@@ -3425,6 +3559,9 @@ class RuntimeManager extends EventEmitter {
       "frpUser",
       "frpCustomDomain",
       "frpSubdomain",
+      "tailscaleHostname",
+      "tailscaleAuthKey",
+      "tailscaleLastFqdn",
     ]) {
       if (has(key) && diskObj[key] !== undefined && diskObj[key] !== null) {
         next[key] = String(diskObj[key]).trim();
@@ -3484,6 +3621,7 @@ class RuntimeManager extends EventEmitter {
       next.defaultShell = normalizeDefaultShell(diskObj.defaultShell);
     }
     for (const boolKey of [
+      "tailscaleEnabled",
       "autoConnect",
       "autoUpdate",
       "notifyAgentOnUpdate",
@@ -3719,6 +3857,19 @@ class RuntimeManager extends EventEmitter {
     }
     if (rest.notifyAgentOnUpdate !== undefined) {
       rest.notifyAgentOnUpdate = Boolean(rest.notifyAgentOnUpdate);
+    }
+    if (rest.tailscaleEnabled !== undefined) {
+      rest.tailscaleEnabled = Boolean(rest.tailscaleEnabled);
+    }
+    if (rest.tailscaleHostname !== undefined) {
+      const cleanTsHost = String(rest.tailscaleHostname || "").trim();
+      rest.tailscaleHostname = cleanTsHost ? sanitizeHostnameLabel(cleanTsHost, "") : "";
+    }
+    if (rest.tailscaleAuthKey !== undefined) {
+      rest.tailscaleAuthKey = String(rest.tailscaleAuthKey || "").trim();
+    }
+    if (rest.tailscaleLastFqdn !== undefined) {
+      rest.tailscaleLastFqdn = String(rest.tailscaleLastFqdn || "").trim();
     }
 
     const prevPolicy = normalizeUpdatePolicy(this.settings.updatePolicy, this.settings.autoUpdate);
@@ -4221,6 +4372,11 @@ class RuntimeManager extends EventEmitter {
         frpPublicUrl: this.settings.frpPublicUrl || "",
         frpConfigured: isFrpConfigReady(this.settings),
         frpBinaryReady: Boolean(resolveFrpcBinary({ binDir: this.binDir, dataDir: this.dataDir })),
+        tailscaleEnabled: Boolean(this.settings.tailscaleEnabled),
+        tailscaleHostname: this.settings.tailscaleHostname || "",
+        tailscaleAuthKey: this.settings.tailscaleAuthKey || "",
+        tailscaleDefaultHostname: this.getDefaultTsfunnelHostname(),
+        tailscaleLastFqdn: this.settings.tailscaleLastFqdn || "",
         autoConnect: Boolean(this.settings.autoConnect),
         autoUpdate: unified.autoUpdate,
         updatePolicy: unified.policy,
@@ -4239,6 +4395,7 @@ class RuntimeManager extends EventEmitter {
         trayLightweightNotified: Boolean(this.settings.trayLightweightNotified),
         customSecretKey: this.settings.persistedSecretKey || "",
       },
+      tailscaleFunnel: this.getTailscaleFunnelStatus(),
     };
   }
 
@@ -4252,6 +4409,13 @@ class RuntimeManager extends EventEmitter {
     if (!this._uiCopyMod) {
       this._uiCopyMod = await this.importAppModule("src", "ui", "copy.js").catch(() => null);
     }
+    try {
+      const devMod = await this.importAppModule("src", "core", "device-id.js");
+      const devRes = devMod?.resolveOrCreateDeviceId?.({ artifactDir: this.artifactDir });
+      if (devRes?.deviceId) {
+        this._deviceId = String(devRes.deviceId).trim();
+      }
+    } catch {}
     const nextLaunchCount = (Number(this.settings.launchCount) || 0) + 1;
     this.saveSettings({
       launchCount: nextLaunchCount,
@@ -4469,6 +4633,18 @@ class RuntimeManager extends EventEmitter {
       this.phase = "connected";
       this.phaseDetail = "";
       this.connectedAt = new Date().toISOString();
+      if (this.activeProvider === "tailscale_funnel") {
+        this.tailscaleState = {
+          ...this.tailscaleState,
+          step: "ready",
+          authUrl: "",
+          errorCode: "",
+          errorMessage: "",
+          guidanceActive: false,
+        };
+      } else {
+        this.resetTailscaleStateForUi();
+      }
       if (!this.settings.everConnected) {
         this.saveSettings({ everConnected: true });
       }
@@ -4483,6 +4659,7 @@ class RuntimeManager extends EventEmitter {
       if (this.generation === gen) {
         const msg = err instanceof Error ? err.message : String(err);
         await this.cleanupChildrenOnly();
+        this.resetTailscaleStateForUi();
         this.phase = "error";
         this.phaseDetail = "";
         this.errorMessage = msg;
@@ -4521,6 +4698,7 @@ class RuntimeManager extends EventEmitter {
     this.tunnelWatchdogLastCheckAt = 0;
     this.tunnelWatchdogLastReason = "";
     this.tunnelWatchdogLastResult = "";
+    this.resetTailscaleStateForUi();
     this.writeAppLog("info", "Quick tunnel session stopped");
     this.emitState();
     return this.getSnapshot();
@@ -4583,7 +4761,7 @@ class RuntimeManager extends EventEmitter {
           "if (-not $cfg) { exit 0 }",
           "$cfgSlash = $cfg.Replace('\\', '/')",
           "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {",
-          "  $_.CommandLine -and $_.Name -match '^(cloudflared|frpc|node|electron)(\\.exe)?$' -and (",
+          "  $_.CommandLine -and $_.Name -match '^(cloudflared|frpc|localmcp-tsfunnel|node|electron)(\\.exe)?$' -and (",
           "    $_.CommandLine.IndexOf($cfg, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or",
           "    $_.CommandLine.IndexOf($cfgSlash, [StringComparison]::OrdinalIgnoreCase) -ge 0",
           "  )",
@@ -4621,7 +4799,7 @@ class RuntimeManager extends EventEmitter {
             Number.isFinite(pid) &&
             pid > 0 &&
             !excludePids.has(pid) &&
-            /\b(cloudflared|frpc|node|electron)\b/i.test(cmd)
+            /\b(cloudflared|frpc|localmcp-tsfunnel|node|electron)\b/i.test(cmd)
           ) {
             pidsToKill.push(pid);
           }
@@ -4645,6 +4823,7 @@ class RuntimeManager extends EventEmitter {
     this.reconnectAttempt = 0;
     this.reconnectWaitSec = 0;
     this.stopBackendSse();
+    this._wakeTailscaleRecheckWaiters();
     const backend = this.backendChild;
     this.backendChild = null;
     await Promise.all([
@@ -5445,6 +5624,9 @@ class RuntimeManager extends EventEmitter {
     if (this.hasCloudflareCert() && String(this.settings.cfAuthHostname || "").trim()) {
       order.push("cloudflare_auth");
     }
+    if (this.isTailscaleFunnelAutoReady()) {
+      order.push("tailscale_funnel");
+    }
     if (isFrpConfigReady(this.settings)) {
       order.push("frp_custom");
     }
@@ -5463,6 +5645,7 @@ class RuntimeManager extends EventEmitter {
       cloudflare_quick: "CF 临时隧道",
       cloudflare_auth: "CF 账号授权",
       frp_custom: "自定义 FRP",
+      tailscale_funnel: "Tailscale Funnel",
     };
     return map[id] || id;
   }
@@ -5682,7 +5865,7 @@ class RuntimeManager extends EventEmitter {
     return this.writeTunnelRuntimeState(next);
   }
 
-  async _connectSingleTunnelProvider(candidate, gen, port, secret, verifyDetail = "正在验证公网端到端握手") {
+  async _connectSingleTunnelProvider(candidate, gen, port, secret, verifyDetail = "正在验证公网端到端握手", providerOptions = {}) {
     const isCf = candidate === "cloudflare_auth" || candidate === "cloudflare_quick" || candidate === "cloudflare";
     const autoProbeMs = Math.max(
       100,
@@ -5704,6 +5887,7 @@ class RuntimeManager extends EventEmitter {
         : undefined;
       try {
         const origin = await this.spawnTunnelByProvider(candidate, gen, port, {
+          ...providerOptions,
           protocol,
           ...(registerTimeoutMs ? { registerTimeoutMs } : {}),
           onChild: (c) => {
@@ -5827,7 +6011,14 @@ class RuntimeManager extends EventEmitter {
       this.phaseDetail = `智能路由 · 尝试 ${label} (${idx + 1}/${candidates.length})`;
       this.emitState();
       try {
-        const origin = await this._connectSingleTunnelProvider(candidate, gen, port, secret, `智能路由 · 验证 ${label}`);
+        const origin = await this._connectSingleTunnelProvider(
+          candidate,
+          gen,
+          port,
+          secret,
+          `智能路由 · 验证 ${label}`,
+          candidate === "tailscale_funnel" ? { interactiveGuide: false, warmupTimeoutMs: 25000 } : {}
+        );
         if (this.generation !== gen) {
           await this.killTunnelOnly();
           return "";
@@ -5851,6 +6042,9 @@ class RuntimeManager extends EventEmitter {
     }
     if (provider === "cloudflare_auth") {
       return await this.spawnCloudflareAuthTunnel(gen, port, options);
+    }
+    if (provider === "tailscale_funnel") {
+      return await this.spawnTailscaleFunnelTunnel(gen, port, options);
     }
     if (provider === "frp_custom") {
       return await this.spawnFrpCustomTunnel(gen, port);
@@ -5958,6 +6152,579 @@ class RuntimeManager extends EventEmitter {
         }
       });
     });
+  }
+
+  _wakeTailscaleRecheckWaiters() {
+    if (!this._tailscaleRecheckWaiters) return;
+    for (const resolveFn of Array.from(this._tailscaleRecheckWaiters)) {
+      this._tailscaleRecheckWaiters.delete(resolveFn);
+      try {
+        resolveFn();
+      } catch {}
+    }
+  }
+
+  resetTailscaleStateForUi() {
+    this._wakeTailscaleRecheckWaiters();
+    this.tailscaleState = {
+      step: "idle",
+      authUrl: "",
+      fqdn: String(this.tailscaleState?.fqdn || this.settings?.tailscaleLastFqdn || "").trim(),
+      tailscaleIPs: Array.isArray(this.tailscaleState?.tailscaleIPs)
+        ? [...this.tailscaleState.tailscaleIPs]
+        : [],
+      errorCode: "",
+      errorMessage: "",
+      probeAttempt: 0,
+      lastProbeAt: "",
+      guidanceActive: false,
+      coldStartNote: Boolean(this.tailscaleState?.coldStartNote),
+    };
+  }
+
+  recheckTailscaleFunnel() {
+    if (this.tailscaleState?.step === "cert_pending") {
+      this.tailscaleState = {
+        ...this.tailscaleState,
+        step: "cert_provisioning",
+        errorCode: "",
+        errorMessage: "",
+      };
+      this.phaseDetail = "正在自动签发 HTTPS 证书，首次约 15–30 秒…";
+    }
+    this._wakeTailscaleRecheckWaiters();
+    this.emitState();
+    return { ok: true, snapshot: this.getSnapshot() };
+  }
+
+  async installTailscaleFunnelExtension(options = {}) {
+    if (this._tailscaleDownloadPromise) {
+      return await this._tailscaleDownloadPromise;
+    }
+    const runInstall = async () => {
+      this.tailscaleDownloadState = {
+        downloading: true,
+        progress: 0,
+        downloadedBytes: 0,
+        totalBytes: 0,
+        stage: "downloading",
+        message: "正在准备下载 Tailscale Funnel 扩展包",
+        error: "",
+      };
+      this.emitState();
+      try {
+        const binPath = await ensureTsfunnelBinary({
+          binDir: this.binDir,
+          dataDir: this.dataDir,
+          env: this.getTsfunnelEnv(),
+          baseUrl: options.baseUrl,
+          downloadUrl: options.downloadUrl,
+          checksumsUrl: options.checksumsUrl,
+          expectedSha256: options.expectedSha256,
+          fetchFn: options.fetchFn,
+          onProgress: (prog = {}) => {
+            this.tailscaleDownloadState = {
+              downloading: prog.stage !== "ready",
+              progress: Number(prog.percent) || 0,
+              downloadedBytes: Number(prog.downloadedBytes) || 0,
+              totalBytes: Number(prog.totalBytes) || 0,
+              stage: String(prog.stage || "downloading"),
+              message: String(prog.message || ""),
+              error: "",
+            };
+            this.emitState();
+          },
+        });
+        this.tailscaleDownloadState = {
+          downloading: false,
+          progress: 100,
+          downloadedBytes: this.tailscaleDownloadState.downloadedBytes,
+          totalBytes: this.tailscaleDownloadState.totalBytes,
+          stage: "ready",
+          message: "Tailscale Funnel 扩展包已就绪",
+          error: "",
+        };
+        this.saveSettings({ tailscaleEnabled: true });
+        this.emitState();
+        return { ok: true, path: binPath, ...this.getTailscaleFunnelStatus(), snapshot: this.getSnapshot() };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.tailscaleDownloadState = {
+          downloading: false,
+          progress: 0,
+          downloadedBytes: 0,
+          totalBytes: 0,
+          stage: "error",
+          message: "",
+          error: msg,
+        };
+        this.emitState();
+        throw err;
+      }
+    };
+
+    const p = runInstall().finally(() => {
+      if (this._tailscaleDownloadPromise === p) {
+        this._tailscaleDownloadPromise = null;
+      }
+    });
+    this._tailscaleDownloadPromise = p;
+    return await p;
+  }
+
+  async removeTailscaleFunnelExtension({ removeState = false } = {}) {
+    if (
+      (this.activeProvider === "tailscale_funnel" || this.settings.tunnelProvider === "tailscale_funnel") &&
+      this.phase !== "idle"
+    ) {
+      await this.stopSession();
+    }
+    const res = removeTsfunnelBinary({
+      dataDir: this.dataDir,
+      removeState: Boolean(removeState),
+      stateDir: this.tsfunnelStateDir,
+    });
+    const patch = { tailscaleEnabled: false };
+    if (this.settings.tunnelProvider === "tailscale_funnel") {
+      patch.tunnelProvider = "auto";
+    }
+    if (removeState) {
+      patch.tailscaleLastFqdn = "";
+    }
+    this.saveSettings(patch);
+    this.resetTailscaleStateForUi();
+    if (removeState) {
+      this.tailscaleState.fqdn = "";
+      this.tailscaleState.tailscaleIPs = [];
+      this.tailscaleState.coldStartNote = false;
+    }
+    this.emitState();
+    return { ...res, ...this.getTailscaleFunnelStatus(), snapshot: this.getSnapshot() };
+  }
+
+  classifyTailscaleWarmupError(err) {
+    const parts = [
+      err?.code,
+      err?.cause?.code,
+      err?.message,
+      err?.cause?.message,
+    ]
+      .filter(Boolean)
+      .map((s) => String(s));
+    const joined = parts.join(" ");
+    if (
+      /\b(ENOTFOUND|EAI_AGAIN|ESERVFAIL|NXDOMAIN)\b/i.test(joined) ||
+      /getaddrinfo|could not resolve|dns/i.test(joined)
+    ) {
+      return "dns_provisioning";
+    }
+    return "cert_provisioning";
+  }
+
+  async warmUpTailscaleFunnelPublicEndpoint(gen, origin, child, options = {}) {
+    const interactiveGuide = options.interactiveGuide !== false;
+    const pollMs = Math.max(10, Number(options.pollIntervalMs) || this.tsfunnelWarmupPollMs || 3000);
+    const initialWindowMs = Math.max(
+      pollMs,
+      Number(options.warmupTimeoutMs) || this.tsfunnelWarmupTimeoutMs || 75000
+    );
+    const probeFn =
+      typeof options.probeFn === "function"
+        ? options.probeFn
+        : typeof this.tsfunnelProbeFn === "function"
+        ? this.tsfunnelProbeFn
+        : async (targetUrl, { signal } = {}) => {
+            const resp = await fetch(targetUrl, {
+              method: "GET",
+              redirect: "manual",
+              signal,
+            });
+            await resp.body?.cancel?.().catch(() => {});
+            return { ok: resp.status >= 200 && resp.status < 300, status: resp.status };
+          };
+
+    const waitNextPollOrRecheck = (delayMs) =>
+      new Promise((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          this._tailscaleRecheckWaiters.delete(finish);
+          resolve();
+        };
+        this._tailscaleRecheckWaiters.add(finish);
+        const timer = setTimeout(finish, delayMs);
+        timer.unref?.();
+      });
+
+    const waitManualRecheck = () =>
+      new Promise((resolve) => {
+        const finish = () => {
+          this._tailscaleRecheckWaiters.delete(finish);
+          resolve();
+        };
+        this._tailscaleRecheckWaiters.add(finish);
+      });
+
+    const isChildDead = () =>
+      !child || child.exitCode !== null || child.signalCode !== null;
+
+    let windowDeadline = Date.now() + initialWindowMs;
+    let attempt = 0;
+
+    while (this.generation === gen && !this.disposed) {
+      if (isChildDead()) {
+        throw new Error("Tailscale Funnel 进程在公网域名预热期间退出");
+      }
+
+      attempt += 1;
+      let probeOk = false;
+      let nextStep = "cert_provisioning";
+      let lastDetail = "";
+
+      try {
+        const res = await probeFn(`${origin}/health`, {
+          signal: AbortSignal.timeout(5000),
+          attempt,
+        });
+        if (res && (res.ok || (Number(res.status) >= 200 && Number(res.status) < 300))) {
+          probeOk = true;
+        } else {
+          lastDetail = res?.status ? `HTTP ${res.status}` : "probe not ready";
+          nextStep = "cert_provisioning";
+        }
+      } catch (err) {
+        lastDetail = err?.cause?.message || err?.message || "probe error";
+        nextStep = this.classifyTailscaleWarmupError(err);
+      }
+
+      if (this.generation !== gen || this.disposed) return false;
+      if (probeOk) {
+        this.tailscaleState = {
+          ...this.tailscaleState,
+          step: "ready",
+          authUrl: "",
+          errorCode: "",
+          errorMessage: "",
+          probeAttempt: attempt,
+          lastProbeAt: new Date().toISOString(),
+          coldStartNote: attempt > 1 || Boolean(this.tailscaleState?.coldStartNote),
+        };
+        this.emitState();
+        return true;
+      }
+
+      if (Date.now() >= windowDeadline) {
+        if (!interactiveGuide) {
+          throw new Error(`Tailscale Funnel 公网域名或 HTTPS 证书尚未就绪 (${lastDetail || nextStep})`);
+        }
+        this.tailscaleState = {
+          ...this.tailscaleState,
+          step: "cert_pending",
+          authUrl: "",
+          errorCode: "cert_pending",
+          errorMessage: lastDetail,
+          probeAttempt: attempt,
+          lastProbeAt: new Date().toISOString(),
+          guidanceActive: true,
+          coldStartNote: true,
+        };
+        this.phaseDetail = "域名/证书仍在生效中";
+        this.emitState();
+        await waitManualRecheck();
+        if (this.generation !== gen || this.disposed) return false;
+        windowDeadline = Date.now() + Math.min(initialWindowMs, 35000);
+        continue;
+      }
+
+      this.tailscaleState = {
+        ...this.tailscaleState,
+        step: nextStep,
+        authUrl: "",
+        errorCode: "",
+        errorMessage: "",
+        probeAttempt: attempt,
+        lastProbeAt: new Date().toISOString(),
+        guidanceActive: Boolean(interactiveGuide),
+        coldStartNote: true,
+      };
+      this.phaseDetail =
+        nextStep === "dns_provisioning"
+          ? "正在签发公网域名…"
+          : "正在自动签发 HTTPS 证书，首次约 15–30 秒…";
+      this.emitState();
+
+      await waitNextPollOrRecheck(pollMs);
+    }
+    return false;
+  }
+
+  async spawnTailscaleFunnelTunnel(gen, port, options = {}) {
+    const interactiveGuide = options.interactiveGuide !== false;
+    let tsBin = resolveTsfunnelBinary({
+      binDir: this.binDir,
+      dataDir: this.dataDir,
+      env: this.getTsfunnelEnv(),
+    });
+    if (!tsBin) {
+      if (!interactiveGuide) {
+        throw new Error("未安装 Tailscale Funnel 扩展包");
+      }
+      this.phaseDetail = "正在下载 Tailscale Funnel 扩展包";
+      this.emitState();
+      const installed = await this.installTailscaleFunnelExtension();
+      tsBin = installed.path;
+    }
+    if (this.generation !== gen) return "";
+
+    fs.mkdirSync(this.tsfunnelStateDir, { recursive: true });
+    await this.reapStaleConfigProcesses(this.tsfunnelStateDir).catch(() => {});
+    if (this.generation !== gen) return "";
+
+    const hostname = this.getEffectiveTsfunnelHostname();
+    this.tailscaleState = {
+      step: "idle",
+      authUrl: "",
+      fqdn: String(this.settings?.tailscaleLastFqdn || "").trim(),
+      tailscaleIPs: [],
+      errorCode: "",
+      errorMessage: "",
+      probeAttempt: 0,
+      lastProbeAt: "",
+      guidanceActive: false,
+      coldStartNote: false,
+    };
+    this.phaseDetail = "正在连接 Tailscale 网络";
+    this.emitState();
+
+    const spawned = await new Promise((resolve, reject) => {
+      let settled = false;
+      let child = null;
+      let startupTimer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          void this._terminateChildInstance(child);
+          reject(new Error("Tailscale Funnel 启动超时，请检查网络连接"));
+        }
+      }, this.tsfunnelStartupTimeoutMs);
+
+      const clearStartupTimer = () => {
+        if (startupTimer) {
+          clearTimeout(startupTimer);
+          startupTimer = null;
+        }
+      };
+
+      const args = [
+        "--hostname",
+        hostname,
+        "--state-dir",
+        this.tsfunnelStateDir,
+        "--target",
+        `http://127.0.0.1:${port}`,
+        "--retry-interval",
+        "3s",
+      ];
+
+      const tsEnv = buildCleanTunnelEnv();
+      const tsAuthKey = String(this.settings?.tailscaleAuthKey || process.env.TS_AUTHKEY || "").trim();
+      if (tsAuthKey) {
+        tsEnv.TS_AUTHKEY = tsAuthKey;
+      }
+
+      child = this.tsfunnelSpawnFn(tsBin, args, {
+        cwd: this.dataDir,
+        env: tsEnv,
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      });
+      this._registerTunnelChild(child);
+      options.onChild?.(child);
+
+      let lastErrMsg = "";
+
+      const handleEvent = (ev) => {
+        if (!ev || typeof ev !== "object" || this.generation !== gen) return;
+        if (ev.event === "auth_url" && ev.url) {
+          clearStartupTimer();
+          if (!interactiveGuide) {
+            if (!settled) {
+              settled = true;
+              void this._terminateChildInstance(child);
+              reject(new Error("Tailscale 尚未完成登录授权"));
+            }
+            return;
+          }
+          this.tailscaleState = {
+            ...this.tailscaleState,
+            step: "auth_login",
+            authUrl: String(ev.url).trim(),
+            errorCode: "",
+            errorMessage: "",
+            guidanceActive: true,
+          };
+          this.phaseDetail = "请在浏览器登录 Tailscale 账号";
+          this.emitState();
+          return;
+        }
+
+        if (ev.event === "connected") {
+          const fqdn = String(ev.fqdn || "").trim().replace(/\.$/, "");
+          const ips = Array.isArray(ev.tailscaleIPs) ? ev.tailscaleIPs : [];
+          this.tailscaleState = {
+            ...this.tailscaleState,
+            fqdn: fqdn || this.tailscaleState.fqdn,
+            tailscaleIPs: ips,
+            authUrl: "",
+          };
+          if (fqdn && fqdn !== this.settings.tailscaleLastFqdn) {
+            this.saveSettings({ tailscaleLastFqdn: fqdn, tailscaleEnabled: true });
+          }
+          this.phaseDetail = "正在检测 Tailscale HTTPS 与 Funnel 状态";
+          this.emitState();
+          return;
+        }
+
+        if (ev.event === "error") {
+          const code = String(ev.code || "other").trim();
+          const msg = String(ev.message || "").trim();
+          if (msg) lastErrMsg = msg;
+          if (code === "https_disabled" || code === "funnel_disabled") {
+            clearStartupTimer();
+            if (!interactiveGuide) {
+              if (!settled) {
+                settled = true;
+                void this._terminateChildInstance(child);
+                reject(new Error(msg || `Tailscale Funnel 未就绪 (${code})`));
+              }
+              return;
+            }
+            const step = code === "https_disabled" ? "enable_https" : "enable_funnel";
+            this.tailscaleState = {
+              ...this.tailscaleState,
+              step,
+              authUrl: "",
+              errorCode: code,
+              errorMessage: msg,
+              probeAttempt: (Number(this.tailscaleState?.probeAttempt) || 0) + 1,
+              lastProbeAt: new Date().toISOString(),
+              guidanceActive: true,
+            };
+            this.phaseDetail =
+              code === "https_disabled"
+                ? "请在 Tailscale 控制台开启 MagicDNS 与 HTTPS"
+                : "请在 Tailscale 控制台开启 Funnel 权限";
+            this.emitState();
+            return;
+          }
+          if (!settled) {
+            settled = true;
+            clearStartupTimer();
+            void this._terminateChildInstance(child);
+            reject(new Error(msg || "Tailscale Funnel 启动失败"));
+          }
+          return;
+        }
+
+        if (ev.event === "ready" && ev.url) {
+          clearStartupTimer();
+          let origin = "";
+          let fqdn = "";
+          try {
+            const parsed = new URL(String(ev.url).trim());
+            origin = parsed.origin;
+            fqdn = parsed.hostname;
+          } catch {}
+          if (!origin) return;
+          child._tunnelRegistered = true;
+          this.tailscaleState = {
+            ...this.tailscaleState,
+            fqdn: fqdn || this.tailscaleState.fqdn,
+            authUrl: "",
+            errorCode: "",
+            errorMessage: "",
+          };
+          if (fqdn) {
+            this.saveSettings({ tailscaleLastFqdn: fqdn, tailscaleEnabled: true });
+          }
+          if (!settled) {
+            settled = true;
+            resolve({ origin, child });
+          }
+        }
+      };
+
+      let prevLoggedSignature = "";
+      this.pipeChildLogs("tunnel", gen, child, this.tunnelLogPath, (line) => {
+        const trimmed = String(line || "").trim();
+        if (!trimmed) return;
+        if (trimmed.startsWith("{")) {
+          try {
+            const ev = JSON.parse(trimmed);
+            if (ev && typeof ev === "object" && ev.event) {
+              const sig = `${ev.event}:${ev.code || ""}:${ev.url || ""}`;
+              if (sig !== prevLoggedSignature) {
+                prevLoggedSignature = sig;
+              }
+              handleEvent(ev);
+              return;
+            }
+          } catch {}
+        }
+        if (/error|failed|denied|timeout/i.test(trimmed)) {
+          lastErrMsg = trimmed;
+        }
+      });
+
+      child.once("error", (err) => {
+        if (!settled) {
+          settled = true;
+          clearStartupTimer();
+          reject(new Error(`启动 localmcp-tsfunnel 失败: ${err.message}`));
+        }
+      });
+
+      child.once("exit", (code) => {
+        const wasCurrent = this.tunnelChild === child;
+        this.trackedTunnelChildren?.delete(child);
+        if (wasCurrent) {
+          this.tunnelChild = null;
+        }
+        this._wakeTailscaleRecheckWaiters();
+        if (this.generation !== gen) return;
+        if (!settled) {
+          settled = true;
+          clearStartupTimer();
+          reject(
+            new Error(
+              lastErrMsg
+                ? `Tailscale Funnel 退出: ${lastErrMsg.slice(0, 120)}`
+                : `Tailscale Funnel 意外退出 (code=${code ?? 1})`
+            )
+          );
+        } else if (wasCurrent && this.phase === "connected") {
+          this.scheduleTunnelReconnect(gen, "tailscale_funnel", "Tailscale Funnel 隧道已断开");
+        }
+      });
+    });
+
+    if (this.generation !== gen) {
+      await this.killTunnelOnly();
+      return "";
+    }
+
+    await this.warmUpTailscaleFunnelPublicEndpoint(gen, spawned.origin, spawned.child, {
+      interactiveGuide,
+      warmupTimeoutMs: options.warmupTimeoutMs,
+      pollIntervalMs: options.pollIntervalMs,
+      probeFn: options.probeFn,
+    });
+    if (this.generation !== gen) {
+      await this.killTunnelOnly();
+      return "";
+    }
+    return spawned.origin;
   }
 
   _getConnectCopy() {
@@ -6678,9 +7445,9 @@ class RuntimeManager extends EventEmitter {
         allowUnlockScreenTrigger: true,
       };
     }
-    if (normalized === "frp_custom") {
+    if (normalized === "frp_custom" || normalized === "tailscale_funnel") {
       return {
-        provider: "frp_custom",
+        provider: normalized,
         tier: "fixed",
         intervalMs: this.tunnelWatchdogIntervalMs,
         fastRetryDelaysMs: [...this.tunnelWatchdogFastRetryDelaysMs],

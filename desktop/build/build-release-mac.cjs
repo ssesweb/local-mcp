@@ -8,6 +8,7 @@ const {
   copyPackagedMetaFiles,
   ensureCloudflaredBinary,
   ensureCuaDriverBinaries,
+  ensureReleaseTsfunnelBinary,
 } = require("./release-bins.cjs");
 const { createMacDmgBackgroundPng, createMacDmgInstallHelperHtml } = require("./dmg-guide-gen.cjs");
 
@@ -94,6 +95,7 @@ async function main() {
       "desktop/runtime-manager.cjs",
       "desktop/tunnel-subdomain.cjs",
       "desktop/frp-helper.cjs",
+      "desktop/tsfunnel-helper.cjs",
       "desktop/icon-gen.cjs",
     ]) {
       copyFileChecked(path.join(ROOT_DIR, rel), path.join(stageDir, rel));
@@ -121,6 +123,10 @@ async function main() {
     const cfSrc = await ensureCloudflaredBinary({ rootDir: ROOT_DIR, platform: "darwin", arch: "arm64" });
     copyFileChecked(cfSrc, path.join(binDir, "cloudflared"));
     fs.chmodSync(path.join(binDir, "cloudflared"), 0o755);
+
+    const tsfSrc = await ensureReleaseTsfunnelBinary({ rootDir: ROOT_DIR, platform: "darwin", arch: "arm64" });
+    copyFileChecked(tsfSrc, path.join(binDir, "localmcp-tsfunnel"));
+    fs.chmodSync(path.join(binDir, "localmcp-tsfunnel"), 0o755);
 
     const cuaBins = await ensureCuaDriverBinaries({ rootDir: ROOT_DIR, platform: "darwin", arch: "arm64" });
     for (const item of cuaBins) {
@@ -153,7 +159,7 @@ async function main() {
         output: RELEASE_DIR,
       },
       electronLanguages: ["en", "zh_CN", "zh_TW", "ja"],
-      extraResources: [{ from: binDir, to: "bin", filter: ["cloudflared", "cua-driver"] }],
+      extraResources: [{ from: binDir, to: "bin", filter: ["cloudflared", "cua-driver", "localmcp-tsfunnel"] }],
       dmg: {
         title: `${ASCII_NAME} v${PKG_VERSION}`,
         background: dmgBgPng,

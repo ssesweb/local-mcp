@@ -1554,7 +1554,10 @@ async function doOpenDir(){
       close: "关闭",
     };
     const curProv = snap.activeProvider || snap.settings?.tunnelProvider || "";
-    const isFixed = curProv === "cloudflare_auth" || curProv === "frp_custom";
+    const isFixed =
+      curProv === "cloudflare_auth" ||
+      curProv === "frp_custom" ||
+      curProv === "tailscale_funnel";
     const opts = {
       type: "warning",
       buttons: [cs.confirmBtn, cs.close],
@@ -2228,6 +2231,16 @@ async function doOpenDir(){
           }
           return { ok: false };
         }
+        case "getTailscaleFunnelStatus":
+          return this.runtime.getTailscaleFunnelStatus();
+        case "installTailscaleFunnel":
+          return await this.runtime.installTailscaleFunnelExtension(payload || {});
+        case "removeTailscaleFunnel":
+          return await this.runtime.removeTailscaleFunnelExtension(payload || {});
+        case "recheckTailscaleFunnel":
+          return this.runtime.recheckTailscaleFunnel();
+        case "cancelTailscaleFunnelSetup":
+          return await this.runtime.stopSession();
         case "copyConnectorUrl": {
           const full = this.runtime.getConnectorUrl({ masked: false });
           if (!full) throw new Error("当前尚未建立连接");

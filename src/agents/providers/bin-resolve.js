@@ -257,10 +257,35 @@ const MAC_STANDALONE_CLI_HINTS = Object.freeze({
   zcode: "先手动打开 ZCode.app 或使用 zcode_inbox 通道",
 });
 
-export function extractMacAppBundlePath(targetPath) {
+const QTN_FLAG_USER_APPROVED = 0x0040;
+
+/**
+ * Return true when a macOS com.apple.quarantine attribute carries QTN_FLAG_USER_APPROVED (0x0040).
+ */
+export function isMacQuarantineUserApproved(attrValue) {
+  const raw = String(attrValue ?? "").trim();
+  if (!raw) return false;
+  const hexToken = raw.split(";")[0].trim();
+  if (!/^[0-9a-f]+$/i.test(hexToken)) return false;
+  const flags = Number.parseInt(hexToken, 16);
+  return Number.isFinite(flags) && (flags & QTN_FLAG_USER_APPROVED) !== 0;
+}
+
+function safeRealpath(targetPath, realpathSyncFn = realpathSync) {
   const raw = String(targetPath || "").trim();
   if (!raw) return "";
-  const normalized = raw.replace(/\\/g, "/");
+  try {
+    const resolved = realpathSyncFn.native ? realpathSyncFn.native(raw) : realpathSyncFn(raw);
+    return String(resolved || "").trim() || raw;
+  } catch {
+    return raw;
+  }
+}
+
+export function extractMacAppBundlePath(targetPath, { realpathSyncFn = realpathSync } = {}) {
+  const resolved = safeRealpath(targetPath, realpathSyncFn);
+  if (!resolved) return "";
+  const normalized = resolved.replace(/\\/g, "/");
   const idx = normalized.toLowerCase().indexOf(".app/");
   if (idx > 0) {
     return normalized.slice(0, idx + 4);
@@ -271,32 +296,22 @@ export function extractMacAppBundlePath(targetPath) {
   return "";
 }
 
-const QTN_FLAG_USER_APPROVED = 0x0040;
-
-/**
- * Return true when a macOS com.apple.quarantine attribute carries QTN_FLAG_USER_APPROVED (0x0040).
- */
-export function isMacQuarantineUserApproved(attrValue) {
-  const raw = String(attrValue || "").trim();
-  if (!raw) return false;
-  const hexToken = raw.split(";")[0].trim();
-  if (!/^[0-9a-f]+$/i.test(hexToken)) return false;
-  const flags = parseInt(hexToken, 16);
-  return Number.isFinite(flags) && (flags & QTN_FLAG_USER_APPROVED) !== 0;
-}
-
 export function inspectMacAppQuarantine(
   binPath,
-  { platform = PLATFORM, execFileSyncFn = execFileSync } = {}
+  { platform = PLATFORM, execFileSyncFn = execFileSync, realpathSyncFn = realpathSync } = {}
 ) {
   if (platform !== "darwin" || !binPath) {
     return { quarantined: false, appBundlePath: "", matchedPath: "", attrValue: "" };
   }
-  const appBundlePath = extractMacAppBundlePath(binPath);
+  const rawBin = String(binPath || "").trim();
+  const resolvedBin = safeRealpath(rawBin, realpathSyncFn);
+  const appBundlePath =
+    extractMacAppBundlePath(resolvedBin, { realpathSyncFn }) ||
+    extractMacAppBundlePath(rawBin, { realpathSyncFn });
   if (!appBundlePath) {
     return { quarantined: false, appBundlePath: "", matchedPath: "", attrValue: "" };
   }
-  const targets = Array.from(new Set([appBundlePath, String(binPath).trim()].filter(Boolean)));
+  const targets = Array.from(new Set([appBundlePath, resolvedBin, rawBin].filter(Boolean)));
   let approvedAttrValue = "";
   for (const target of targets) {
     try {
@@ -306,17 +321,20 @@ export function inspectMacAppQuarantine(
         stdio: ["ignore", "pipe", "pipe"],
       });
       const attrValue = String(out ?? "").trim();
-      if (attrValue) {
-        if (!isMacQuarantineUserApproved(attrValue)) {
-          return {
-            quarantined: true,
-            appBundlePath,
-            matchedPath: target,
-            attrValue,
-          };
-        }
+      if (!attrValue) continue;
+      if (isMacQuarantineUserApproved(attrValue)) {
         approvedAttrValue = approvedAttrValue || attrValue;
+        if (target === appBundlePath) {
+          return { quarantined: false, appBundlePath, matchedPath: "", attrValue: approvedAttrValue };
+        }
+        continue;
       }
+      return {
+        quarantined: true,
+        appBundlePath,
+        matchedPath: target,
+        attrValue,
+      };
     } catch {
       // No com.apple.quarantine xattr on this path; check next target.
     }
