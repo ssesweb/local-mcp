@@ -1348,6 +1348,15 @@ const ZH_COPY = Object.freeze({
       title: "本地端口已自动切换",
       body: "原本地端口 {previousPort} 已被其他程序占用，已自动切换至 {nextPort}；若在本地 AI 客户端配置过固定本地地址，请同步更新。",
     },
+    localPortChangedInstanceNotice: {
+      title: "本地端口已为当前实例重新分配",
+      body: "端口 {previousPort} 正被另一活跃 LocalMCP 实例占用，已自动分配空闲端口 {nextPort}，互不干扰。",
+    },
+    tunnelConflictNotice: {
+      title: "固定隧道已被占用，已安全降级",
+      bodyQuick: "固定隧道 {target} 正被本机另一实例占用（PID {pid}），已保留原连接并将当前实例切换为独立临时隧道。",
+      bodyLocal: "固定隧道 {target} 正被本机另一实例占用（PID {pid}），已保留原连接并将当前实例安全降级为仅本机模式。",
+    },
     updateSystemNotice: {
       startingTitle: "正在后台静默更新至 v{ver}",
       startingBody: "正在进行快速原子切换并自动重启（约 2 秒）。",
@@ -2684,6 +2693,15 @@ const EN_COPY = Object.freeze({
       title: "Local Port Switched Automatically",
       body: "Local port {previousPort} is occupied by another program and has been switched to {nextPort}. Update any fixed local URL configured in your local AI clients.",
     },
+    localPortChangedInstanceNotice: {
+      title: "Isolated Local Port Assigned",
+      body: "Port {previousPort} is used by another active LocalMCP instance; switched cleanly to free port {nextPort}.",
+    },
+    tunnelConflictNotice: {
+      title: "Fixed Tunnel In Use — Switched Safely",
+      bodyQuick: "Fixed tunnel {target} is held by another local instance (PID {pid}). Kept it intact and switched to an isolated temporary tunnel.",
+      bodyLocal: "Fixed tunnel {target} is held by another local instance (PID {pid}). Kept it intact and safely downgraded to local loopback mode.",
+    },
     updateSystemNotice: {
       startingTitle: "Updating to v{ver}",
       startingBody: "Performing fast atomic swap and automatic relaunch (~2s).",
@@ -4019,6 +4037,15 @@ const JA_COPY = Object.freeze({
     localPortChangedNotice: {
       title: "ローカルポートを自動切り替えしました",
       body: "元のローカルポート {previousPort} が他のアプリに使用中のため {nextPort} に切り替えました。ローカル AI クライアントに固定 URL を設定している場合はあわせて更新してください。",
+    },
+    localPortChangedInstanceNotice: {
+      title: "別ポートを自動割り当てしました",
+      body: "ポート {previousPort} は別の稼働中 LocalMCP インスタンスが使用中のため、空きポート {nextPort} に分離しました。",
+    },
+    tunnelConflictNotice: {
+      title: "固定トンネル使用中のため安全に切替",
+      bodyQuick: "固定トンネル {target} は別インスタンス (PID {pid}) が使用中のため、既存接続を保護し独立した一時トンネルへ切り替えました。",
+      bodyLocal: "固定トンネル {target} は別インスタンス (PID {pid}) が使用中のため、既存接続を保護しローカルモードへダウングレードしました。",
     },
     updateSystemNotice: {
       startingTitle: "v{ver} へバックグラウンド更新中",

@@ -2799,7 +2799,7 @@ export default function App() {
     );
   }
 
-  const local = state.settings.connectionMode === "local";
+  const local = state.effectiveLocalMode ?? (state.settings.connectionMode === "local");
   const uiKey = state.platform === "darwin" ? "ALLOW_APPLESCRIPT" : "ALLOW_GUI";
   const curProvider =
     state.settings.tunnelProvider === "cloudflare"
@@ -3067,7 +3067,7 @@ export default function App() {
           .replace("{strike}", String(watchdogFailures))
           .replace("{max}", String(watchdogMaxStrikes))
       : state.phase === "connected"
-      ? dCopy.connect.hintConnected
+      ? state.tunnelConflict?.message || dCopy.connect.hintConnected
       : state.phase === "connecting"
       ? reconnectInfo
         ? dCopy.connect.reconnecting

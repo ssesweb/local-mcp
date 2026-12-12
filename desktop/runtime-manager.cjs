@@ -55,6 +55,15 @@ const {
   resolveEffectiveLiteMode,
 } = require("./perf-profile.cjs");
 const {
+  acquireTunnelLease,
+  buildFixedTunnelResourceKeys,
+  inspectPortConflict,
+  pickAvailablePort,
+  registerActiveInstancePort,
+  resolveCoordDir,
+  unregisterActiveInstancePort,
+} = require("../src/core/instance-coordination.cjs");
+const {
   TUNNEL_SUBDOMAIN_MAX_LENGTH,
   MAX_TUNNEL_SUBDOMAIN_PREFIX_LENGTH,
   sanitizeDnsLabel,
@@ -189,6 +198,7 @@ function isCloudflareAuthInvalidCacheError(text) {
 }
 
 function isCloudflareControlPlaneOrNonProtocolError(err, msg) {
+  if (err?.isTunnelLeaseConflict) return true;
   if (err?.cfControlPlaneError) return true;
   if (err?.cfEnteredTunnelRun === false) return true;
   if (err?.cfTunnelRegistered) return true;
@@ -514,6 +524,15 @@ class RuntimeManager extends EventEmitter {
     super();
     this.rootDir = rootDir;
     this.homedir = options.homedir || os.homedir();
+    this.instanceId = String(options.instanceId || process.env.LOCALMCP_INSTANCE_ID || "").trim();
+    this.isIsolatedInstance = Boolean(
+      options.isIsolatedInstance || (this.instanceId && this.instanceId !== "default")
+    );
+    this.coordDir = options.coordDir || resolveCoordDir({ homedir: this.homedir });
+    this.allowQuickFallbackOnConflict = options.allowQuickFallbackOnConflict !== false;
+    this.activeTunnelLease = null;
+    this.tunnelConflictNotice = null;
+    this.sessionForcedLocal = false;
     this.bundledAppDir = options.bundledAppDir || process.env.LOCAL_MCP_BUNDLED_APP_DIR || rootDir;
     this.dataDir = options.dataDir || rootDir;
     this.binDir = options.binDir || "";
@@ -625,7 +644,11 @@ class RuntimeManager extends EventEmitter {
     this.settingsBackupPath = `${this.settingsPath}.bak`;
     this.updateCachePath = path.join(this.artifactDir, "update-state.json");
     this.tunnelStatePath = path.join(this.artifactDir, "tunnel-state.json");
-    this.tsfunnelStateDir = options.tsfunnelStateDir || getDefaultTsfunnelStateDir({ homedir: this.homedir });
+    this.tsfunnelStateDir =
+      options.tsfunnelStateDir ||
+      (this.isIsolatedInstance
+        ? path.join(this.artifactDir, "tsfunnel-state")
+        : getDefaultTsfunnelStateDir({ homedir: this.homedir }));
     this.tsfunnelBinOverride = options.tsfunnelBin || "";
     this.tsfunnelSpawnFn = typeof options.spawnFn === "function" ? options.spawnFn : spawn;
     this.tsfunnelProbeFn = typeof options.tsfunnelProbeFn === "function" ? options.tsfunnelProbeFn : null;
@@ -4172,11 +4195,15 @@ class RuntimeManager extends EventEmitter {
     };
   }
 
+  isSessionLocalMode() {
+    return this.settings.connectionMode === "local" || Boolean(this.sessionForcedLocal);
+  }
+
   getConnectorUrl({ masked = false } = {}) {
     if (this.phase !== "connected" || !this.publicOrigin || !this.sessionSecret) {
       return "";
     }
-    if (this.settings.connectionMode === "local") return this.publicOrigin + "/mcp";
+    if (this.isSessionLocalMode()) return this.publicOrigin + "/mcp";
     const key = masked ? "••••••••" : this.sessionSecret;
     return `${this.publicOrigin}/mcp?secret-key=${key}`;
   }
@@ -4185,7 +4212,7 @@ class RuntimeManager extends EventEmitter {
     if (this.phase !== "connected" || !this.publicOrigin || !this.sessionSecret) {
       return "";
     }
-    if (this.settings.connectionMode === "local") return `${this.publicOrigin}/remote/chat`;
+    if (this.isSessionLocalMode()) return `${this.publicOrigin}/remote/chat`;
     const key = masked ? "••••••••" : encodeURIComponent(this.sessionSecret);
     return `${this.publicOrigin}/remote/chat#k=${key}`;
   }
@@ -4278,6 +4305,11 @@ class RuntimeManager extends EventEmitter {
       arch: process.arch,
       mode: this.mode,
       dataDir: this.dataDir,
+      instanceId: this.instanceId,
+      isIsolatedInstance: this.isIsolatedInstance,
+      deviceId: this._deviceId || "",
+      effectiveLocalMode: this.isSessionLocalMode(),
+      tunnelConflict: this.tunnelConflictNotice || null,
       phase: this.phase,
       phaseDetail: this.phaseDetail,
       errorMessage: this.errorMessage,
@@ -4411,7 +4443,10 @@ class RuntimeManager extends EventEmitter {
     }
     try {
       const devMod = await this.importAppModule("src", "core", "device-id.js");
-      const devRes = devMod?.resolveOrCreateDeviceId?.({ artifactDir: this.artifactDir });
+      const devRes = devMod?.resolveOrCreateDeviceId?.({
+        artifactDir: this.artifactDir,
+        instanceId: this.instanceId,
+      });
       if (devRes?.deviceId) {
         this._deviceId = String(devRes.deviceId).trim();
       }
@@ -4438,50 +4473,29 @@ class RuntimeManager extends EventEmitter {
   }
 
   async isPortBindable(port, host = "127.0.0.1") {
-    return await new Promise((resolve) => {
-      const srv = net.createServer();
-      srv.unref?.();
-      srv.once("error", (err) => {
-        resolve({ ok: false, code: err?.code || "ERR" });
-      });
-      srv.listen(port, host, () => {
-        srv.close(() => resolve({ ok: true }));
-      });
+    return await inspectPortConflict({
+      port,
+      host,
+      coordDir: this.coordDir,
+      selfPid: process.pid,
+      selfDataDir: this.dataDir,
+      extraPidFiles: [path.join(this.homedir, ".local-mcp", "cli.pid.json")],
     });
   }
 
   async pickFreePort({ min = STICKY_PORT_MIN, max = STICKY_PORT_MAX, excludePort = null } = {}) {
-    const span = max - min + 1;
-    const seen = new Set();
-    for (let i = 0; i < 48; i += 1) {
-      const candidate = min + crypto.randomInt(0, span);
-      if (seen.has(candidate) || isExcludedStickyPort(candidate) || candidate === excludePort) {
-        continue;
-      }
-      seen.add(candidate);
-      const probe = await this.isPortBindable(candidate, "127.0.0.1");
-      if (probe.ok) {
-        return candidate;
-      }
-    }
-    for (let candidate = min; candidate <= max; candidate += 1) {
-      if (seen.has(candidate) || isExcludedStickyPort(candidate) || candidate === excludePort) {
-        continue;
-      }
-      const probe = await this.isPortBindable(candidate, "127.0.0.1");
-      if (probe.ok) {
-        return candidate;
-      }
-    }
-    return await new Promise((resolve, reject) => {
-      const srv = net.createServer();
-      srv.once("error", reject);
-      srv.listen(0, "127.0.0.1", () => {
-        const addr = srv.address();
-        const port = typeof addr === "object" && addr ? addr.port : 28795;
-        srv.close(() => resolve(port));
-      });
+    const res = await pickAvailablePort({
+      preferredPort: null,
+      excludePorts: excludePort ? [excludePort] : [],
+      min,
+      max,
+      host: "127.0.0.1",
+      coordDir: this.coordDir,
+      selfPid: process.pid,
+      selfDataDir: this.dataDir,
+      extraPidFiles: [path.join(this.homedir, ".local-mcp", "cli.pid.json")],
     });
+    return res.port;
   }
 
   async resolveStickyLocalPort() {
@@ -4494,14 +4508,20 @@ class RuntimeManager extends EventEmitter {
       const nextPort = await this.pickFreePort({ excludePort: previousPort });
       this.saveSettings({ preferredLocalPort: nextPort });
       if (probe.code === "EADDRINUSE" || probe.code === "EACCES") {
+        const ownerTag =
+          probe.ownerKind === "localmcp-instance"
+            ? `active LocalMCP instance (pid=${probe.ownerInfo?.pid || "?"}, mode=${probe.ownerInfo?.mode || "?"})`
+            : "external process";
         this.writeAppLog(
           "warn",
-          `Preferred local port ${previousPort} unavailable (${probe.code}); switched to ${nextPort}`
+          `Preferred local port ${previousPort} occupied by ${ownerTag} (${probe.code}); switched to ${nextPort}`
         );
         this.emit("local-port-changed", {
           previousPort,
           nextPort,
           reason: probe.code,
+          ownerKind: probe.ownerKind || "external",
+          ownerInfo: probe.ownerInfo || null,
         });
       }
       return nextPort;
@@ -4514,9 +4534,10 @@ class RuntimeManager extends EventEmitter {
 
   writeSessionEnvFile(port, secret, options = {}) {
     const p = this.settings.permissions;
+    const effectiveLocal = this.isSessionLocalMode();
     const tunnelMode = String(
       options.tunnelMode ||
-        (this.settings.connectionMode === "local"
+        (effectiveLocal
           ? "local"
           : this.activeProvider ||
             (this.settings.tunnelProvider && this.settings.tunnelProvider !== "auto"
@@ -4526,13 +4547,14 @@ class RuntimeManager extends EventEmitter {
     const frpProxyType = String(this.settings.frpProxyType || "http").trim().toLowerCase() || "http";
     const publicMcpUrl = String(
       options.publicMcpUrl ??
-        (this.settings.connectionMode !== "local" && this.publicOrigin ? `${this.publicOrigin}/mcp` : "")
+        (!effectiveLocal && this.publicOrigin ? `${this.publicOrigin}/mcp` : "")
     ).trim();
     const lines = [
       `PORT=${port}`,
       "HOST=127.0.0.1",
       "MCP_PATH=/mcp",
-      "CONNECTION_MODE=" + this.settings.connectionMode,
+      "CONNECTION_MODE=" + (effectiveLocal ? "local" : this.settings.connectionMode),
+      ...(this.instanceId ? [`LOCALMCP_INSTANCE_ID=${this.instanceId}`] : []),
       `PRIMARY_SKILL_DIR=${JSON.stringify(this.settings.primarySkillDir || "")}`,
       `DISABLED_SKILLS=${JSON.stringify((this.settings.disabledSkills || []).join(","))}`,
       `PINNED_SKILLS=${JSON.stringify((this.settings.pinnedSkills || []).join(","))}`,
@@ -4583,6 +4605,8 @@ class RuntimeManager extends EventEmitter {
     this.stopTunnelWatchdog();
     this.reconnectAttempt = 0;
     this.reconnectWaitSec = 0;
+    this.tunnelConflictNotice = null;
+    this.sessionForcedLocal = false;
     this.generation += 1;
     const gen = this.generation;
     this.phase = "connecting";
@@ -4596,7 +4620,7 @@ class RuntimeManager extends EventEmitter {
     this.emitState();
 
     try {
-      const port = await this.resolveStickyLocalPort();
+      let port = await this.resolveStickyLocalPort();
       const secret = this.settings.rotateKeyEachSession
         ? this.generateShortSecret()
         : this.settings.persistedSecretKey && this.settings.persistedSecretKey.length >= 8
@@ -4610,8 +4634,48 @@ class RuntimeManager extends EventEmitter {
       await fsp.writeFile(this.serverLogPath, "", "utf8").catch(() => {});
       await fsp.writeFile(this.tunnelLogPath, "", "utf8").catch(() => {});
 
-      await this.spawnBackend(gen, port);
+      for (let bindTry = 0; bindTry < 4; bindTry += 1) {
+        try {
+          await this.spawnBackend(gen, port);
+          break;
+        } catch (bindErr) {
+          const errMsg = String(bindErr?.message || "");
+          if (!/EADDRINUSE/i.test(errMsg) || bindTry === 3 || this.generation !== gen || this.disposed) {
+            throw bindErr;
+          }
+          const conflict = await inspectPortConflict({
+            port,
+            host: "127.0.0.1",
+            coordDir: this.coordDir,
+            selfPid: process.pid,
+            selfDataDir: this.dataDir,
+          }).catch(() => ({ ownerKind: "external", ownerInfo: null }));
+          const nextPort = await this.pickFreePort({ excludePort: port });
+          this.saveSettings({ preferredLocalPort: nextPort });
+          this.emit("local-port-changed", {
+            previousPort: port,
+            nextPort,
+            reason: "EADDRINUSE",
+            ownerKind: conflict?.ownerKind || "external",
+            ownerInfo: conflict?.ownerInfo || null,
+          });
+          port = nextPort;
+          this.sessionPort = port;
+          this.writeSessionEnvFile(port, secret);
+        }
+      }
       if (this.generation !== gen) return this.getSnapshot();
+      registerActiveInstancePort({
+        coordDir: this.coordDir,
+        instanceKey: this.dataDir,
+        pid: process.pid,
+        backendPid: this.backendChild?.pid || 0,
+        mode: "desktop",
+        instanceId: this.instanceId,
+        deviceId: this._deviceId || "",
+        dataDir: this.dataDir,
+        port,
+      });
       this.ensureBackendSse(port, secret);
 
       const provider = this.settings.tunnelProvider || "auto";
@@ -4626,8 +4690,21 @@ class RuntimeManager extends EventEmitter {
 
       this.publicOrigin = origin;
       this.writeSessionEnvFile(port, secret, {
-        tunnelMode: this.settings.connectionMode === "local" ? "local" : this.activeProvider || "cloudflare_quick",
-        publicMcpUrl: this.settings.connectionMode === "local" || !origin ? "" : `${origin}/mcp`,
+        tunnelMode: this.isSessionLocalMode() ? "local" : this.activeProvider || "cloudflare_quick",
+        publicMcpUrl: this.isSessionLocalMode() || !origin ? "" : `${origin}/mcp`,
+      });
+      registerActiveInstancePort({
+        coordDir: this.coordDir,
+        instanceKey: this.dataDir,
+        pid: process.pid,
+        backendPid: this.backendChild?.pid || 0,
+        mode: "desktop",
+        instanceId: this.instanceId,
+        deviceId: this._deviceId || "",
+        dataDir: this.dataDir,
+        port,
+        publicOrigin: this.isSessionLocalMode() ? "" : origin,
+        provider: this.isSessionLocalMode() ? "local" : this.activeProvider || "",
       });
       await this.notifyBackendReload(port, secret);
       this.phase = "connected";
@@ -4649,7 +4726,7 @@ class RuntimeManager extends EventEmitter {
         this.saveSettings({ everConnected: true });
       }
       this.ensureBackendSse(port, secret);
-      if (this.settings.connectionMode !== "local") {
+      if (!this.isSessionLocalMode()) {
         this.startTunnelWatchdog(gen);
       }
       this.writeAppLog("info", `Session ready on ${origin} (${this.activeProvider})`);
@@ -4693,6 +4770,8 @@ class RuntimeManager extends EventEmitter {
     this.connectedAt = null;
     this.publicOrigin = "";
     this.activeProvider = "";
+    this.tunnelConflictNotice = null;
+    this.sessionForcedLocal = false;
     this.sessionPort = null;
     this.sessionSecret = "";
     this.tunnelWatchdogLastCheckAt = 0;
@@ -4830,6 +4909,11 @@ class RuntimeManager extends EventEmitter {
       this.killTunnelOnly(),
       this._terminateChildInstance(backend),
     ]);
+    unregisterActiveInstancePort({
+      coordDir: this.coordDir,
+      instanceKey: this.dataDir,
+      pid: process.pid,
+    });
   }
 
   async notifyBackendReload(port, secret) {
@@ -4881,8 +4965,8 @@ class RuntimeManager extends EventEmitter {
     }
     if (this.publicOrigin && this.sessionSecret) {
       this.writeSessionEnvFile(port, this.sessionSecret, {
-        tunnelMode: this.settings.connectionMode === "local" ? "local" : this.activeProvider || "cloudflare_quick",
-        publicMcpUrl: this.settings.connectionMode === "local" ? "" : `${this.publicOrigin}/mcp`,
+        tunnelMode: this.isSessionLocalMode() ? "local" : this.activeProvider || "cloudflare_quick",
+        publicMcpUrl: this.isSessionLocalMode() ? "" : `${this.publicOrigin}/mcp`,
       });
     }
     const useElectronAsNode =
@@ -4895,7 +4979,8 @@ class RuntimeManager extends EventEmitter {
       PORT: String(port),
       HOST: "127.0.0.1",
       MCP_PATH: "/mcp",
-      CONNECTION_MODE: this.settings.connectionMode,
+      CONNECTION_MODE: this.isSessionLocalMode() ? "local" : this.settings.connectionMode,
+      ...(this.instanceId ? { LOCALMCP_INSTANCE_ID: this.instanceId } : {}),
       FRP_PROXY_TYPE: String(this.settings.frpProxyType || "http").trim().toLowerCase() || "http",
       PRIMARY_SKILL_DIR: this.settings.primarySkillDir || "",
       DISABLED_SKILLS: (this.settings.disabledSkills || []).join(","),
@@ -5608,6 +5693,64 @@ class RuntimeManager extends EventEmitter {
     return { found: true, ...parsed, sourceName: path.basename(filePath) };
   }
 
+  releaseActiveTunnelLease() {
+    if (this.activeTunnelLease) {
+      try {
+        this.activeTunnelLease.release();
+      } catch {}
+      this.activeTunnelLease = null;
+    }
+  }
+
+  acquireFixedTunnelLease(provider, params = {}, port = 0) {
+    this.releaseActiveTunnelLease();
+    const meta = buildFixedTunnelResourceKeys({ provider, ...params });
+    if (!meta.keys.length) return null;
+    const res = acquireTunnelLease({
+      coordDir: this.coordDir,
+      provider,
+      displayTarget: meta.displayTarget,
+      keys: meta.keys,
+      owner: {
+        pid: process.pid,
+        instanceId: this.instanceId || "desktop:default",
+        deviceId: this._deviceId || "",
+        dataDir: this.dataDir,
+        port,
+        mode: "desktop",
+      },
+    });
+    if (!res.ok) {
+      throw res.error;
+    }
+    this.activeTunnelLease = res.lease;
+    return res.lease;
+  }
+
+  buildTunnelConflictNotice(conflictErr, downgradedTo) {
+    const provider = String(conflictErr?.provider || "");
+    const displayTarget = String(conflictErr?.displayTarget || provider || "");
+    const holderPid = Number(conflictErr?.conflict?.ownerPid) || 0;
+    const holderInstanceId = String(conflictErr?.conflict?.ownerInstanceId || "");
+    const copy = this.getLocalizedCopy?.() || this._uiCopyMod?.getUiCopy?.(this.settings?.language || "auto");
+    const tpl = copy?.desktop?.tunnelConflictNotice || {
+      bodyQuick: "固定隧道 {target} 正被本机另一实例占用（PID {pid}），已保留原连接并将当前实例切换为独立临时隧道。",
+      bodyLocal: "固定隧道 {target} 正被本机另一实例占用（PID {pid}），已保留原连接并将当前实例安全降级为仅本机模式。",
+    };
+    const rawBody = downgradedTo === "local" ? tpl.bodyLocal : tpl.bodyQuick;
+    const message = String(rawBody || "")
+      .replace(/\{target\}/g, displayTarget)
+      .replace(/\{pid\}/g, String(holderPid || "?"));
+    return {
+      provider,
+      displayTarget,
+      holderPid,
+      holderInstanceId,
+      downgradedTo,
+      message,
+    };
+  }
+
   async killTunnelOnly() {
     const targets = Array.from(
       new Set([...(this.trackedTunnelChildren || []), this.tunnelChild].filter(Boolean))
@@ -5617,6 +5760,7 @@ class RuntimeManager extends EventEmitter {
     if (targets.length > 0) {
       await Promise.all(targets.map((child) => this._terminateChildInstance(child)));
     }
+    this.releaseActiveTunnelLease();
   }
 
   getAutoProviderOrder(tunActive = hasActiveTunInterface()) {
@@ -5994,13 +6138,59 @@ class RuntimeManager extends EventEmitter {
   }
 
   async connectAndVerifyTunnel(provider, gen, port, secret) {
+    const handleConflictFallback = async (conflictErr) => {
+      this.writeAppLog("warn", `Fixed tunnel lease conflict: ${conflictErr.message}`);
+      await this.killTunnelOnly();
+      if (this.generation !== gen) return "";
+      if (this.allowQuickFallbackOnConflict) {
+        const cfBin = this.resolveCloudflaredBinary?.() || "";
+        const hasCfBin = Boolean(cfBin && (path.isAbsolute(cfBin) ? fs.existsSync(cfBin) : true));
+        if (hasCfBin) {
+          this.phaseDetail = "固定隧道已被占用 · 正在切换为独立临时隧道";
+          this.emitState();
+          try {
+            const origin = await this._connectSingleTunnelProvider(
+              "cloudflare_quick",
+              gen,
+              port,
+              secret,
+              "正在验证独立临时隧道握手",
+              { fastAutoProbe: true }
+            );
+            this.activeProvider = "cloudflare_quick";
+            const notice = this.buildTunnelConflictNotice(conflictErr, "cloudflare_quick");
+            this.tunnelConflictNotice = notice;
+            this.emit("tunnel-conflict-downgrade", notice);
+            return origin;
+          } catch (qErr) {
+            this.writeAppLog("warn", `Quick tunnel fallback after conflict failed: ${qErr?.message || qErr}`);
+            await this.killTunnelOnly();
+          }
+        }
+      }
+      this.sessionForcedLocal = true;
+      this.activeProvider = "local";
+      const notice = this.buildTunnelConflictNotice(conflictErr, "local");
+      this.tunnelConflictNotice = notice;
+      this.emit("tunnel-conflict-downgrade", notice);
+      return `http://127.0.0.1:${port}`;
+    };
+
     if (provider !== "auto") {
       this.activeProvider = provider;
-      return await this._connectSingleTunnelProvider(provider, gen, port, secret, "正在验证公网端到端握手");
+      try {
+        return await this._connectSingleTunnelProvider(provider, gen, port, secret, "正在验证公网端到端握手");
+      } catch (err) {
+        if (err?.isTunnelLeaseConflict && this.generation === gen) {
+          return await handleConflictFallback(err);
+        }
+        throw err;
+      }
     }
 
     const candidates = this.getAutoProviderOrder();
     let lastError = "";
+    let lastConflictErr = null;
     for (let idx = 0; idx < candidates.length; idx += 1) {
       const candidate = candidates[idx];
       if (this.generation !== gen) {
@@ -6025,12 +6215,28 @@ class RuntimeManager extends EventEmitter {
         }
         this.activeProvider = candidate;
         this.writeAppLog("info", `Smart route selected ${candidate} -> ${origin}`);
+        if (lastConflictErr) {
+          const notice = this.buildTunnelConflictNotice(lastConflictErr, candidate);
+          this.tunnelConflictNotice = notice;
+          this.emit("tunnel-conflict-downgrade", notice);
+        }
         return origin;
       } catch (err) {
         lastError = err instanceof Error ? err.message : String(err);
+        if (err?.isTunnelLeaseConflict) {
+          lastConflictErr = err;
+        }
         this.writeAppLog("warn", `Smart route candidate ${candidate} failed: ${lastError}`);
         await this.killTunnelOnly();
       }
+    }
+    if (lastConflictErr && this.generation === gen) {
+      this.sessionForcedLocal = true;
+      this.activeProvider = "local";
+      const notice = this.buildTunnelConflictNotice(lastConflictErr, "local");
+      this.tunnelConflictNotice = notice;
+      this.emit("tunnel-conflict-downgrade", notice);
+      return `http://127.0.0.1:${port}`;
     }
     throw new Error(`智能路由全部通道不可用: ${lastError || "请检查网络"}`);
   }
@@ -6066,6 +6272,16 @@ class RuntimeManager extends EventEmitter {
 
     const proxyName = `mcp-local-control-${crypto.randomBytes(2).toString("hex")}`;
     const toml = buildFrpcToml(this.settings, port, proxyName);
+
+    const frpLease = this.acquireFixedTunnelLease("frp_custom", {
+      frpServerAddr: this.settings.frpServerAddr,
+      frpServerPort: this.settings.frpServerPort,
+      frpProxyType: this.settings.frpProxyType,
+      frpRemotePort: this.settings.frpRemotePort,
+      frpCustomDomain: this.settings.frpCustomDomain,
+      frpSubdomain: this.settings.frpSubdomain,
+      frpPublicUrl: publicOrigin,
+    }, port);
 
     const frpcBin = await ensureFrpcBinary({
       binDir: this.binDir,
@@ -6104,6 +6320,7 @@ class RuntimeManager extends EventEmitter {
         windowsHide: true,
       });
       this._registerTunnelChild(child);
+      frpLease?.renew?.({ childPid: child.pid, port });
 
       let lastErrLine = "";
       this.pipeChildLogs("tunnel", gen, child, this.tunnelLogPath, (line) => {
@@ -6462,6 +6679,11 @@ class RuntimeManager extends EventEmitter {
 
   async spawnTailscaleFunnelTunnel(gen, port, options = {}) {
     const interactiveGuide = options.interactiveGuide !== false;
+    const hostname = this.getEffectiveTsfunnelHostname();
+    const tsLease = this.acquireFixedTunnelLease("tailscale_funnel", {
+      tsHostname: hostname,
+      tsStateDir: this.tsfunnelStateDir,
+    }, port);
     let tsBin = resolveTsfunnelBinary({
       binDir: this.binDir,
       dataDir: this.dataDir,
@@ -6482,7 +6704,6 @@ class RuntimeManager extends EventEmitter {
     await this.reapStaleConfigProcesses(this.tsfunnelStateDir).catch(() => {});
     if (this.generation !== gen) return "";
 
-    const hostname = this.getEffectiveTsfunnelHostname();
     this.tailscaleState = {
       step: "idle",
       authUrl: "",
@@ -6540,6 +6761,7 @@ class RuntimeManager extends EventEmitter {
         windowsHide: true,
       });
       this._registerTunnelChild(child);
+      tsLease?.renew?.({ childPid: child.pid, port });
       options.onChild?.(child);
 
       let lastErrMsg = "";
@@ -6895,6 +7117,13 @@ class RuntimeManager extends EventEmitter {
       return wrapped;
     };
 
+    const hostname = String(this.settings.cfAuthHostname || "").trim();
+    let tunnelName = String(this.settings.cfAuthTunnelName || "mcp-local-control").trim() || "mcp-local-control";
+    let cfLease = this.acquireFixedTunnelLease("cloudflare_auth", {
+      hostname,
+      cfTunnelName: tunnelName,
+    }, port);
+
     if (!this.hasCloudflareCert()) {
       this.phaseDetail = "请在浏览器中点击授权 (仅此一次)";
       this.emitState();
@@ -6905,7 +7134,6 @@ class RuntimeManager extends EventEmitter {
       }
       if (this.generation !== gen) return "";
     }
-    const hostname = String(this.settings.cfAuthHostname || "").trim();
     if (!hostname) {
       throw markControlPlaneError(new Error("请在设置中填写一次绑定域名"));
     }
@@ -6914,7 +7142,6 @@ class RuntimeManager extends EventEmitter {
     const cfDir = this.cfConfigDir || path.join(os.homedir(), ".cloudflared");
     const isActiveTunnel = (t) => Boolean(t?.id) && (!t.deleted_at || String(t.deleted_at).startsWith("0001-01-01"));
     const hasLocalCred = (id) => Boolean(id) && this.isValidCloudflareCredentialsFile(path.join(cfDir, `${id}.json`), id);
-    let tunnelName = String(this.settings.cfAuthTunnelName || "mcp-local-control").trim() || "mcp-local-control";
     const cfEnv = buildCleanTunnelEnv();
 
     let tunnelId = "";
@@ -7054,6 +7281,11 @@ class RuntimeManager extends EventEmitter {
     if (!this.isValidCloudflareCredentialsFile(credFile, tunnelId)) {
       throw markControlPlaneError(new Error(`缺少或无效的隧道凭证文件: ${path.basename(credFile)}`));
     }
+    cfLease = this.acquireFixedTunnelLease("cloudflare_auth", {
+      hostname,
+      cfTunnelId: tunnelId,
+      cfTunnelName: tunnelName,
+    }, port);
     const cfgPath = path.join(this.artifactDir, "cf-auth-session.yml");
     let metricsPort = 0;
     try {
@@ -7123,6 +7355,7 @@ class RuntimeManager extends EventEmitter {
         child._cfEnteredTunnelRun = true;
         child._cfMetricsCandidateOrigin = `http://127.0.0.1:${metricsPort}`;
         this._registerTunnelChild(child);
+        cfLease?.renew?.({ childPid: child.pid, port });
         options.onChild?.(child);
 
         this.pipeChildLogs("tunnel", gen, child, this.tunnelLogPath, (line) => {

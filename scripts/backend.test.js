@@ -17187,6 +17187,288 @@ test("Interactive shell manager supports Tab completion (paths/commands) and Ctr
   assert.equal(closedCleanly, true, "EOF signal should append ^D and cleanly exit shell");
 });
 
+test("Multi-instance desktop isolation, port conflict classification, and fixed-tunnel anti-hijack leases", async t => {
+  const { createRequire } = await import("node:module");
+  const require = createRequire(import.meta.url);
+  const coord = require("../src/core/instance-coordination.cjs");
+  const { startTunnel } = await import("../src/cli/tunnel.js");
+
+  const tmpRoot = await temporary(t);
+  const coordDir = path.join(tmpRoot, "coord-locks");
+  const profilesDir = path.join(tmpRoot, "profiles");
+
+  // 1. Multi-instance argv / Ctrl modifier parsing & auto slot allocation with dead-lock reclaim
+  assert.deepEqual(coord.parseDesktopMultiInstanceArgs(["--profile=Work_Alpha"], {}), {
+    profileSlug: "work_alpha",
+    wantsNewInstance: false,
+    explicitMulti: true,
+  });
+  assert.deepEqual(coord.parseDesktopMultiInstanceArgs(["--new-instance"], {}), {
+    profileSlug: "",
+    wantsNewInstance: true,
+    explicitMulti: true,
+  });
+  assert.equal(coord.detectCtrlLaunchModifier({ platform: "linux", argv: ["--ctrl-multi"], env: {} }), true);
+  assert.equal(coord.detectCtrlLaunchModifier({ platform: "linux", argv: [], env: { LOCAL_MCP_CTRL_LAUNCH: "1" } }), true);
+
+  // Use a separate live child pid as slot owner so isInstanceLockAlive stays true
+  const holderProc = spawn(process.execPath, ["-e", "setTimeout(() => {}, 120000)"], {
+    stdio: "ignore",
+    windowsHide: true,
+  });
+  t.after(() => {
+    try { holderProc.kill("SIGKILL"); } catch {}
+  });
+  await new Promise((resolve) => setTimeout(resolve, 60));
+
+  const slotA = coord.allocateAutoInstanceSlot({ baseProfilesDir: profilesDir, ownerPid: holderProc.pid });
+  assert.equal(slotA.slotName, "instance-2");
+  const slotB = coord.allocateAutoInstanceSlot({ baseProfilesDir: profilesDir, ownerPid: process.pid });
+  assert.equal(slotB.slotName, "instance-3");
+  assert.notEqual(slotA.dataDir, slotB.dataDir);
+  coord.releaseInstanceLockFile({ dataDir: slotB.dataDir, pid: process.pid });
+
+  // Dead PID slot must be reclaimable cleanly
+  await writeFile(
+    path.join(profilesDir, "instance-2", "instance.lock.json"),
+    JSON.stringify({ pid: 9999999, instanceId: "desktop:instance-2" }),
+    "utf8"
+  );
+  const reclaimed = coord.allocateAutoInstanceSlot({ baseProfilesDir: profilesDir, ownerPid: process.pid });
+  assert.equal(reclaimed.slotName, "instance-2");
+  coord.releaseInstanceLockFile({ dataDir: reclaimed.dataDir, pid: process.pid });
+
+  // 2. RuntimeManager isolated instances: separate artifactDir, deviceId, secretKey & port conflict owner detection
+  const dirA = path.join(tmpRoot, "deskA");
+  const dirB = path.join(tmpRoot, "deskB");
+  const rmA = new RuntimeManager(root, {
+    dataDir: dirA,
+    homedir: tmpRoot,
+    coordDir,
+    instanceId: "desktop:default",
+    nodeBinary: process.execPath,
+    allowQuickFallbackOnConflict: false,
+  });
+  const rmB = new RuntimeManager(root, {
+    dataDir: dirB,
+    homedir: tmpRoot,
+    coordDir,
+    instanceId: "desktop:work",
+    isIsolatedInstance: true,
+    nodeBinary: process.execPath,
+    allowQuickFallbackOnConflict: false,
+  });
+  rmA.settings.allowedRoots = [dirA];
+  rmB.settings.allowedRoots = [dirB];
+  t.after(async () => {
+    await rmB.dispose().catch(() => {});
+    await rmA.dispose().catch(() => {});
+  });
+
+  await rmA.initialize();
+  await rmB.initialize();
+  assert.ok(rmA._deviceId && rmB._deviceId);
+  assert.notEqual(rmA._deviceId, rmB._deviceId, "Isolated instances must have distinct deviceIds");
+  assert.notEqual(rmA.artifactDir, rmB.artifactDir);
+  assert.notEqual(rmA.tsfunnelStateDir, rmB.tsfunnelStateDir);
+
+  // Occupy a sticky port with a real HTTP server claiming /health (simulating another LocalMCP instance)
+  const netMod = await import("node:net");
+  const extConns = new Set();
+  const extSock = netMod.createServer((s) => {
+    extConns.add(s);
+    s.on("close", () => extConns.delete(s));
+  });
+  await new Promise((resolve) => extSock.listen(0, "127.0.0.1", resolve));
+  const extPort = extSock.address().port;
+  t.after(() => {
+    for (const s of extConns) {
+      try { s.destroy(); } catch {}
+    }
+    return new Promise((resolve) => extSock.close(resolve));
+  });
+
+  // Pick a port inside 20000..45000 for external socket test & localmcp registry test
+  const probeFree = await coord.pickAvailablePort({ min: 25000, max: 35000, coordDir });
+  const occupiedPort = probeFree.port;
+  const occSrv = createHttpServer((req, res) => {
+    if (req.url === "/health") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ status: "ok", service: "local-mcp", deviceId: rmA._deviceId, mcpPath: "/mcp" }));
+      return;
+    }
+    res.statusCode = 404;
+    res.end();
+  });
+  await new Promise((resolve) => occSrv.listen(occupiedPort, "127.0.0.1", resolve));
+  t.after(() => {
+    occSrv.closeAllConnections?.();
+    return new Promise((resolve) => occSrv.close(resolve));
+  });
+
+  coord.registerActiveInstancePort({
+    coordDir,
+    instanceKey: dirA,
+    pid: holderProc.pid,
+    mode: "desktop",
+    instanceId: "desktop:default",
+    deviceId: rmA._deviceId,
+    dataDir: dirA,
+    port: occupiedPort,
+  });
+  const localConflict = await coord.inspectPortConflict({
+    port: occupiedPort,
+    coordDir,
+    selfPid: process.pid,
+    selfDataDir: dirB,
+  });
+  assert.equal(localConflict.ok, false);
+  assert.equal(localConflict.ownerKind, "localmcp-instance");
+  assert.equal(localConflict.ownerInfo?.instanceId, "desktop:default");
+
+  const extConflict = await coord.inspectPortConflict({
+    port: extPort,
+    coordDir,
+    selfPid: process.pid,
+    selfDataDir: dirB,
+  });
+  assert.equal(extConflict.ok, false);
+  assert.equal(extConflict.ownerKind, "external");
+
+  // Force rmB preferredLocalPort = occupiedPort -> emits local-port-changed & switches cleanly
+  let portChangedEvent = null;
+  rmB.on("local-port-changed", (ev) => { portChangedEvent = ev; });
+  rmB.settings.preferredLocalPort = occupiedPort;
+  const resolvedPortB = await rmB.resolveStickyLocalPort();
+  assert.notEqual(resolvedPortB, occupiedPort);
+  assert.ok(portChangedEvent && portChangedEvent.ownerKind === "localmcp-instance");
+  assert.equal(portChangedEvent.previousPort, occupiedPort);
+  assert.equal(portChangedEvent.nextPort, resolvedPortB);
+
+  // 3. Fixed-tunnel anti-hijack leases across cloudflare_auth, frp_custom, and tailscale_funnel
+  for (const scenario of [
+    {
+      provider: "cloudflare_auth",
+      keysMeta: coord.buildFixedTunnelResourceKeys({
+        provider: "cloudflare_auth",
+        hostname: "fixed.example.com",
+        cfTunnelId: "11111111-2222-3333-4444-555555555555",
+      }),
+      setupSettings: (rm) => {
+        rm.settings.tunnelProvider = "cloudflare_auth";
+        rm.settings.cfAuthHostname = "fixed.example.com";
+        rm.settings.cfAuthTunnelName = "mcp-fixed";
+      },
+      cliCfg: { tunnel: "cloudflare_auth", cfToken: "tok", cfHostname: "fixed.example.com" },
+    },
+    {
+      provider: "frp_custom",
+      keysMeta: coord.buildFixedTunnelResourceKeys({
+        provider: "frp_custom",
+        frpServerAddr: "frp.example.com",
+        frpServerPort: 7000,
+        frpProxyType: "http",
+        frpCustomDomain: "frp-mcp.example.com",
+        frpPublicUrl: "https://frp-mcp.example.com",
+      }),
+      setupSettings: (rm) => {
+        rm.settings.tunnelProvider = "frp_custom";
+        rm.settings.frpServerAddr = "frp.example.com";
+        rm.settings.frpServerPort = 7000;
+        rm.settings.frpProxyType = "http";
+        rm.settings.frpCustomDomain = "frp-mcp.example.com";
+        rm.settings.frpPublicUrl = "https://frp-mcp.example.com";
+      },
+      cliCfg: { tunnel: "frp_custom", frpServer: "frp.example.com", frpPort: 7000, frpDomain: "frp-mcp.example.com" },
+    },
+    {
+      provider: "tailscale_funnel",
+      keysMeta: coord.buildFixedTunnelResourceKeys({
+        provider: "tailscale_funnel",
+        tsHostname: "shared-ts-node",
+        tsStateDir: rmB.tsfunnelStateDir,
+      }),
+      setupSettings: (rm) => {
+        rm.settings.tunnelProvider = "tailscale_funnel";
+        rm.settings.tailscaleHostname = "shared-ts-node";
+      },
+      cliCfg: { tunnel: "tailscale_funnel", tsHostname: "shared-ts-node" },
+    },
+  ]) {
+    // Active holder process holds fixed tunnel lease
+    const holderLeaseRes = coord.acquireTunnelLease({
+      coordDir,
+      provider: scenario.provider,
+      displayTarget: scenario.keysMeta.displayTarget,
+      keys: scenario.keysMeta.keys,
+      owner: {
+        pid: holderProc.pid,
+        instanceId: "desktop:default",
+        deviceId: rmA._deviceId,
+        dataDir: dirA,
+        port: occupiedPort,
+        mode: "desktop",
+      },
+    });
+    assert.equal(holderLeaseRes.ok, true);
+
+    // Instance B (Desktop) refuses to steal and downgrades cleanly to local mode with conflict notice
+    rmB.sessionForcedLocal = false;
+    rmB.tunnelConflictNotice = null;
+    scenario.setupSettings(rmB);
+    rmB.generation += 1;
+    let downgradedEv = null;
+    const onDown = (ev) => { downgradedEv = ev; };
+    rmB.once("tunnel-conflict-downgrade", onDown);
+    const fallbackOrigin = await rmB.connectAndVerifyTunnel(scenario.provider, rmB.generation, resolvedPortB, "sec-123");
+    assert.equal(fallbackOrigin, `http://127.0.0.1:${resolvedPortB}`);
+    assert.equal(rmB.activeProvider, "local");
+    assert.equal(rmB.isSessionLocalMode(), true);
+    assert.ok(downgradedEv && downgradedEv.provider === scenario.provider && downgradedEv.downgradedTo === "local");
+    assert.equal(rmB.getSnapshot().tunnelConflict?.holderPid, holderProc.pid);
+    // Original holder lease must still exist on disk untouched!
+    assert.equal(existsSync(holderLeaseRes.lease.files[0]), true);
+
+    // CLI startTunnel also refuses to steal and degrades safely to local
+    const cliNotes = [];
+    const cliTunnel = await startTunnel(
+      { ...scenario.cliCfg, coordDir, quickFallback: false, onStatus: (m) => cliNotes.push(m) },
+      resolvedPortB,
+      dirB
+    );
+    assert.equal(cliTunnel.provider, "local");
+    assert.equal(cliTunnel.downgradedFrom, scenario.provider);
+    assert.ok(cliNotes.some((n) => n.includes(String(holderProc.pid))));
+
+    holderLeaseRes.lease.release();
+  }
+
+  // 4. Stale lease from dead PID is automatically cleared & re-acquired
+  const staleMeta = coord.buildFixedTunnelResourceKeys({
+    provider: "frp_custom",
+    frpServerAddr: "frp.example.com",
+    frpServerPort: 7000,
+    frpCustomDomain: "stale.example.com",
+  });
+  const staleLease = coord.acquireTunnelLease({
+    coordDir,
+    provider: "frp_custom",
+    displayTarget: "stale.example.com",
+    keys: staleMeta.keys,
+    owner: { pid: 9999999, instanceId: "dead-inst", dataDir: path.join(tmpRoot, "dead") },
+  });
+  assert.equal(staleLease.ok, true);
+  const takeover = coord.acquireTunnelLease({
+    coordDir,
+    provider: "frp_custom",
+    displayTarget: "stale.example.com",
+    keys: staleMeta.keys,
+    owner: { pid: process.pid, instanceId: "desktop:work", dataDir: dirB },
+  });
+  assert.equal(takeover.ok, true, "Dead-PID lease must be reclaimable cleanly");
+  takeover.lease.release();
+});
+
 
 
 

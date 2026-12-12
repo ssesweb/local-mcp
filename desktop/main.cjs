@@ -104,6 +104,13 @@ const {
   countActiveAgentTasks,
   normalizeUpdatePolicy,
 } = require("../src/core/update-state.cjs");
+const {
+  allocateAutoInstanceSlot,
+  detectCtrlLaunchModifier,
+  parseDesktopMultiInstanceArgs,
+  releaseInstanceLockFile,
+  writeInstanceLockFile,
+} = require("../src/core/instance-coordination.cjs");
 
 const APP_DISPLAY_NAME = "本地智控";
 const APP_WINDOW_TITLE = "本地智控 · LocalMCP";
@@ -121,8 +128,14 @@ const IS_SHOW_WINDOW = process.argv.includes("--show-window");
 // and isolate --smoke-test into a disposable temp folder so smoke runs never collide with a live desktop instance.
 app.setName(APP_DISPLAY_NAME);
 const DEFAULT_USER_DATA_DIR = path.join(app.getPath("appData"), "local-mcp");
+const MULTI_INSTANCE_ARGS = parseDesktopMultiInstanceArgs(process.argv, process.env);
 let SMOKE_EPHEMERAL_DIR = "";
 let FIXED_USER_DATA_DIR = DEFAULT_USER_DATA_DIR;
+let FIXED_DATA_DIR_OVERRIDE = "";
+let FIXED_INSTANCE_ID = "";
+let FIXED_INSTANCE_LABEL = "";
+let HAS_INSTANCE_SLOT_LOCK = false;
+
 if (IS_SMOKE_TEST) {
   const customSmokeDir = String(process.env.LOCAL_MCP_SMOKE_DATA_DIR || "").trim();
   if (customSmokeDir) {
@@ -131,6 +144,31 @@ if (IS_SMOKE_TEST) {
   } else {
     SMOKE_EPHEMERAL_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "localmcp-smoke-"));
     FIXED_USER_DATA_DIR = SMOKE_EPHEMERAL_DIR;
+  }
+} else if (MULTI_INSTANCE_ARGS.explicitMulti) {
+  const profilesRoot = IS_PORTABLE_MODE
+    ? path.join(EXE_DIR, "data-profiles")
+    : path.join(app.getPath("appData"), "local-mcp-profiles");
+  if (MULTI_INSTANCE_ARGS.profileSlug) {
+    const slug = IS_DEV_REPO ? `dev-${MULTI_INSTANCE_ARGS.profileSlug}` : MULTI_INSTANCE_ARGS.profileSlug;
+    FIXED_USER_DATA_DIR = path.join(profilesRoot, slug);
+    FIXED_DATA_DIR_OVERRIDE = FIXED_USER_DATA_DIR;
+    FIXED_INSTANCE_ID = `desktop:${slug}`;
+    FIXED_INSTANCE_LABEL = slug;
+    fs.mkdirSync(FIXED_USER_DATA_DIR, { recursive: true });
+    writeInstanceLockFile({ dataDir: FIXED_USER_DATA_DIR, instanceId: FIXED_INSTANCE_ID, mode: "desktop" });
+    HAS_INSTANCE_SLOT_LOCK = true;
+  } else if (MULTI_INSTANCE_ARGS.wantsNewInstance) {
+    const slot = allocateAutoInstanceSlot({
+      baseProfilesDir: profilesRoot,
+      prefix: IS_DEV_REPO ? "dev-instance-" : "instance-",
+      scopePrefix: "desktop",
+    });
+    FIXED_USER_DATA_DIR = slot.dataDir;
+    FIXED_DATA_DIR_OVERRIDE = slot.dataDir;
+    FIXED_INSTANCE_ID = slot.instanceId;
+    FIXED_INSTANCE_LABEL = slot.slotName;
+    HAS_INSTANCE_SLOT_LOCK = true;
   }
 }
 app.setPath("userData", FIXED_USER_DATA_DIR);
@@ -158,6 +196,8 @@ function resolveRuntimePaths() {
 
   const dataDir = IS_SMOKE_TEST
     ? FIXED_USER_DATA_DIR
+    : FIXED_DATA_DIR_OVERRIDE
+    ? FIXED_DATA_DIR_OVERRIDE
     : IS_PORTABLE_MODE
     ? path.join(EXE_DIR, "data")
     : IS_DEV_REPO
@@ -211,7 +251,11 @@ process.on("unhandledRejection", (reason) => {
   handleStartupFatalError("unhandledRejection", msg);
 });
 
-let gotSingleInstanceLock = IS_SMOKE_TEST ? true : app.requestSingleInstanceLock();
+let gotSingleInstanceLock = IS_SMOKE_TEST
+  ? true
+  : app.requestSingleInstanceLock({
+      multiInstanceIntent: Boolean(MULTI_INSTANCE_ARGS.explicitMulti),
+    });
 if (!gotSingleInstanceLock && IS_HOT_RELAUNCH) {
   const waitBuf = new Int32Array(new SharedArrayBuffer(4));
   for (let i = 0; i < 60 && !gotSingleInstanceLock; i += 1) {
@@ -220,6 +264,20 @@ if (!gotSingleInstanceLock && IS_HOT_RELAUNCH) {
   }
 }
 if (!gotSingleInstanceLock) {
+  if (
+    !IS_SMOKE_TEST &&
+    !IS_HOT_RELAUNCH &&
+    !MULTI_INSTANCE_ARGS.explicitMulti &&
+    detectCtrlLaunchModifier({ platform: process.platform, argv: process.argv, env: process.env })
+  ) {
+    const cleanArgs = process.argv
+      .slice(1)
+      .filter((a) => a !== "--silent" && a !== "--hot-relaunch");
+    delete process.env.LOCAL_MCP_HOT_OVERRIDE_ACTIVE;
+    delete process.env.LOCAL_MCP_BUNDLED_APP_DIR;
+    app.relaunch({ args: [...cleanArgs, "--new-instance", "--show-window"] });
+    app.exit(0);
+  }
   app.quit();
 }
 
@@ -263,6 +321,8 @@ class McpDesktopApplication {
       binDir: paths.binDir,
       isBundled: paths.isBundled,
       mode: paths.mode,
+      instanceId: FIXED_INSTANCE_ID,
+      isIsolatedInstance: Boolean(FIXED_INSTANCE_ID),
     });
     this.runtime.setPerformanceContext(STARTUP_PERF.hardwareProfile);
     activeRuntimeForErrors = this.runtime;
@@ -936,7 +996,7 @@ class McpDesktopApplication {
     }
 
     const win = new BrowserWindow({
-      title: APP_WINDOW_TITLE,
+      title: FIXED_INSTANCE_LABEL ? `${APP_WINDOW_TITLE} [${FIXED_INSTANCE_LABEL}]` : APP_WINDOW_TITLE,
       icon: this.appIcon,
       width: initBounds?.width || 880,
       height: initBounds?.height || 560,
@@ -1526,11 +1586,12 @@ async function doOpenDir(){
       error: "连接未成功",
     };
     const appTitle = copy?.brand?.name || APP_DISPLAY_NAME;
+    const trayPrefix = FIXED_INSTANCE_LABEL ? `${appTitle} [${FIXED_INSTANCE_LABEL}]` : appTitle;
     const trayPhase =
       snapshot.phase === "connected" && (snapshot.tunnelWatchdog?.consecutiveFailures || 0) >= 2
         ? "connecting"
         : snapshot.phase;
-    this.tray.setToolTip(`${appTitle} - ${t[trayPhase] || t.idle}`);
+    this.tray.setToolTip(`${trayPrefix} - ${t[trayPhase] || t.idle}`);
     this.rebuildTrayMenu(snapshot, copy);
   }
 
@@ -1682,18 +1743,42 @@ async function doOpenDir(){
         this.runtime.writeAppLog("error", `MCP localmcp_info full-apply failed: ${err?.message || err}`);
       });
     });
-    this.runtime.on("local-port-changed", ({ previousPort, nextPort } = {}) => {
+    this.runtime.on("local-port-changed", ({ previousPort, nextPort, ownerKind } = {}) => {
       if (IS_SMOKE_TEST || this.quitting || !previousPort || !nextPort) return;
       try {
         const copy = this.getTrayCopy(this.runtime.getSnapshot());
-        const tpl = copy?.desktop?.localPortChangedNotice || {
-          title: "本地端口已自动切换",
-          body: "原本地端口 {previousPort} 已被其他程序占用，已自动切换至 {nextPort}；若在本地 AI 客户端配置过固定本地地址，请同步更新。",
-        };
+        const tpl =
+          ownerKind === "localmcp-instance"
+            ? copy?.desktop?.localPortChangedInstanceNotice ||
+              copy?.desktop?.localPortChangedNotice || {
+                title: "本地端口已为当前实例重新分配",
+                body: "端口 {previousPort} 正被另一活跃 LocalMCP 实例占用，已自动分配空闲端口 {nextPort}，互不干扰。",
+              }
+            : copy?.desktop?.localPortChangedNotice || {
+                title: "本地端口已自动切换",
+                body: "原本地端口 {previousPort} 已被其他程序占用，已自动切换至 {nextPort}；若在本地 AI 客户端配置过固定本地地址，请同步更新。",
+              };
         const title = String(tpl.title || "");
         const body = String(tpl.body || "")
           .replace(/\{previousPort\}/g, String(previousPort))
           .replace(/\{nextPort\}/g, String(nextPort));
+        if (Notification?.isSupported?.()) {
+          new Notification({ title, body }).show();
+        } else if (process.platform === "win32" && typeof this.tray?.displayBalloon === "function") {
+          this.tray.displayBalloon({
+            iconType: "warning",
+            title,
+            content: body,
+          });
+        }
+      } catch {}
+    });
+    this.runtime.on("tunnel-conflict-downgrade", (notice = {}) => {
+      if (IS_SMOKE_TEST || this.quitting || !notice?.message) return;
+      try {
+        const copy = this.getTrayCopy(this.runtime.getSnapshot());
+        const title = String(copy?.desktop?.tunnelConflictNotice?.title || "固定隧道冲突，已安全降级");
+        const body = String(notice.message || "");
         if (Notification?.isSupported?.()) {
           new Notification({ title, body }).show();
         } else if (process.platform === "win32" && typeof this.tray?.displayBalloon === "function") {
@@ -2650,7 +2735,11 @@ if (gotSingleInstanceLock) {
     event.preventDefault();
   });
 
-  app.on("second-instance", () => {
+  app.on("second-instance", (_event, argv, _cwd, additionalData) => {
+    if (additionalData?.multiInstanceIntent) return;
+    if (Array.isArray(argv) && (argv.includes("--new-instance") || argv.includes("--multi-instance") || argv.includes("--ctrl-multi"))) {
+      return;
+    }
     desktopApp?.showMainWindow();
   });
 
@@ -2676,6 +2765,9 @@ if (gotSingleInstanceLock) {
       desktopApp.closeCfAuthOverlay?.();
       desktopApp.rendererWatcher?.close?.();
       void desktopApp.runtime.dispose().finally(() => {
+        if (HAS_INSTANCE_SLOT_LOCK && FIXED_DATA_DIR_OVERRIDE) {
+          releaseInstanceLockFile({ dataDir: FIXED_DATA_DIR_OVERRIDE });
+        }
         app.exit(0);
       });
     }

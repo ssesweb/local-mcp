@@ -548,6 +548,17 @@ httpServer.on("upgrade", (req, socket, head) => {
   portProxy.handleUpgrade(req, socket, head);
 });
 
+httpServer.on("error", (err) => {
+  const code = err?.code || "";
+  console.error(`[local-mcp] HTTP listen error (${code || "ERR"}): ${err?.message || err}`);
+  if (process.env.LOCAL_MCP_CLI_MANAGED === "1") {
+    return;
+  }
+  setImmediate(() => {
+    process.exit(code === "EADDRINUSE" ? 98 : 1);
+  }).unref?.();
+});
+
 httpServer.listen(config.state.port, config.state.host, () => {
   console.log("LocalMCP ready.");
   warmFastSearchIndex({

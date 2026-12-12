@@ -292,3 +292,58 @@ test("Node >= 24 gate rejects Node < 24 and node:sqlite works cleanly across sys
     assert.equal(parsed.val, parsed.node);
   }
 });
+
+test("CLI supports isolated --profile alongside default instance and falls back on port conflict without overwriting live PID", async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "localmcp-cli-multi-"));
+  const rootA = path.join(dir, "projA");
+  const rootB = path.join(dir, "projB");
+  const coordDir = path.join(dir, "coord-locks");
+  fs.mkdirSync(rootA, { recursive: true });
+  fs.mkdirSync(rootB, { recursive: true });
+
+  const env = { ...process.env, HOME: dir, USERPROFILE: dir, LOCAL_MCP_COORD_DIR: coordDir };
+  const cli = (...args) =>
+    execFileSync(process.execPath, ["bin/cli.js", "--lang", "en", ...args], {
+      env,
+      encoding: "utf8",
+      timeout: 45000,
+    }).trim();
+
+  t.after(() => {
+    try { cli("--profile", "alpha", "stop"); } catch {}
+    try { cli("stop"); } catch {}
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const sock = net.createServer();
+  await new Promise((resolve) => sock.listen(0, "127.0.0.1", resolve));
+  const sharedPort = sock.address().port;
+  await new Promise((resolve) => sock.close(resolve));
+
+  // Start default CLI on sharedPort
+  const urlDefault = cli("--daemon", "--tunnel", "local", "--read-only", "--root", rootA, "--port", String(sharedPort));
+  assert.equal(urlDefault, `http://127.0.0.1:${sharedPort}/mcp`);
+  const defaultPidBefore = JSON.parse(fs.readFileSync(path.join(dir, ".local-mcp", "cli.pid.json"), "utf8"));
+
+  // Start isolated --profile alpha explicitly requesting the ALREADY OCCUPIED sharedPort
+  const urlAlpha = cli("--profile", "alpha", "--daemon", "--tunnel", "local", "--read-only", "--root", rootB, "--port", String(sharedPort));
+  const alphaPort = Number(new URL(urlAlpha).port);
+  assert.notEqual(alphaPort, sharedPort, "Conflicting CLI profile must switch to a free port instead of failing");
+
+  // Default instance PID file and health remain completely untouched
+  const defaultPidAfter = JSON.parse(fs.readFileSync(path.join(dir, ".local-mcp", "cli.pid.json"), "utf8"));
+  assert.deepEqual(defaultPidAfter, defaultPidBefore);
+  const alphaPid = JSON.parse(fs.readFileSync(path.join(dir, ".local-mcp", "profiles", "alpha", "cli.pid.json"), "utf8"));
+  assert.equal(alphaPid.port, alphaPort);
+  assert.notEqual(alphaPid.pid, defaultPidAfter.pid);
+
+  // Separate deviceId & artifact directories
+  const hDefault = await (await fetch(`http://127.0.0.1:${sharedPort}/health`)).json();
+  const hAlpha = await (await fetch(`http://127.0.0.1:${alphaPort}/health`)).json();
+  assert.ok(hDefault.deviceId && hAlpha.deviceId && hDefault.deviceId !== hAlpha.deviceId);
+  assert.notEqual(cli("url"), cli("--profile", "alpha", "url"));
+
+  assert.equal(cli("--profile", "alpha", "stop"), "Stopped");
+  assert.match(cli("status"), /Running PID/);
+  assert.equal(cli("stop"), "Stopped");
+});

@@ -3,6 +3,25 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
+
+const require = createRequire(import.meta.url);
+const {
+  acquireTunnelLease,
+  buildFixedTunnelResourceKeys,
+  resolveCoordDir,
+} = require("../core/instance-coordination.cjs");
+
+function extractTunnelIdFromToken(token) {
+  const raw = String(token || "").trim();
+  if (!raw) return "";
+  try {
+    const decoded = JSON.parse(Buffer.from(raw, "base64").toString("utf8"));
+    return String(decoded?.t || decoded?.TunnelID || "").trim();
+  } catch {
+    return "";
+  }
+}
 
 export const TUNNEL_PROVIDERS = [
   "auto",
@@ -355,146 +374,258 @@ async function startSingleProvider(provider, config, port, homeDir) {
     if (!config.cfToken || !config.cfHostname) {
       throw new Error("cloudflare_auth requires --cf-token and --cf-hostname");
     }
-    const bin = await ensureCloudflared(homeDir);
-    const child = spawn(
-      bin,
-      ["tunnel", "run", "--no-autoupdate", "--token", config.cfToken],
-      { env: tunnelEnv, stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
-    );
-    await waitForUrl(child, /Registered tunnel connection/i, 25000, "cloudflare_auth");
     const host = String(config.cfHostname).replace(/^https?:\/\//i, "").replace(/\/+$/, "");
-    return { origin: `https://${host}`, provider, stop: () => { try { child.kill(); } catch {} } };
+    const cfTunnelId = extractTunnelIdFromToken(config.cfToken);
+    const coordDir = config.coordDir || resolveCoordDir();
+    const resMeta = buildFixedTunnelResourceKeys({
+      provider,
+      hostname: host,
+      cfTunnelId,
+    });
+    const leaseRes = acquireTunnelLease({
+      coordDir,
+      provider,
+      displayTarget: resMeta.displayTarget,
+      keys: resMeta.keys,
+      owner: {
+        pid: process.pid,
+        instanceId: config.instanceId || "cli",
+        deviceId: config.deviceId || "",
+        dataDir: homeDir,
+        port,
+        mode: "cli",
+      },
+    });
+    if (!leaseRes.ok) throw leaseRes.error;
+    const lease = leaseRes.lease;
+    try {
+      const bin = await ensureCloudflared(homeDir);
+      const child = spawn(
+        bin,
+        ["tunnel", "run", "--no-autoupdate", "--token", config.cfToken],
+        { env: tunnelEnv, stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
+      );
+      lease.renew({ childPid: child.pid, port });
+      child.once("exit", () => lease.release());
+      await waitForUrl(child, /Registered tunnel connection/i, 25000, "cloudflare_auth");
+      return {
+        origin: `https://${host}`,
+        provider,
+        stop: () => {
+          try { child.kill(); } catch {}
+          lease.release();
+        },
+      };
+    } catch (err) {
+      lease.release();
+      throw err;
+    }
   }
 
   if (provider === "frp_custom") {
     if (!config.frpServer || !config.frpDomain) {
       throw new Error("frp_custom requires --frp-server and --frp-domain");
     }
-    const bin = resolveFrpcBinary(homeDir);
-    const cfgFile = path.join(homeDir, "cli-frpc.toml");
     const serverPort = Number(config.frpPort) || 7000;
     const domain = String(config.frpDomain).replace(/^https?:\/\//i, "").replace(/\/+$/, "");
-    const toml = [
-      `serverAddr = ${JSON.stringify(String(config.frpServer))}`,
-      `serverPort = ${serverPort}`,
-      config.frpToken ? `auth.method = "token"\nauth.token = ${JSON.stringify(String(config.frpToken))}` : "",
-      "[[proxies]]",
-      'name = "localmcp-cli"',
-      'type = "http"',
-      'localIP = "127.0.0.1"',
-      `localPort = ${port}`,
-      `customDomains = [${JSON.stringify(domain)}]`,
-    ].filter(Boolean).join("\n") + "\n";
-    fs.writeFileSync(cfgFile, toml, { mode: 0o600 });
-    const child = spawn(bin, ["-c", cfgFile], { env: tunnelEnv, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
-    await waitForUrl(child, /start proxy success/i, 20000, "frp_custom");
-    return { origin: `https://${domain}`, provider, stop: () => { try { child.kill(); } catch {} } };
+    const coordDir = config.coordDir || resolveCoordDir();
+    const resMeta = buildFixedTunnelResourceKeys({
+      provider,
+      frpServerAddr: config.frpServer,
+      frpServerPort: serverPort,
+      frpProxyType: "http",
+      frpCustomDomain: domain,
+      frpPublicUrl: `https://${domain}`,
+    });
+    const leaseRes = acquireTunnelLease({
+      coordDir,
+      provider,
+      displayTarget: resMeta.displayTarget,
+      keys: resMeta.keys,
+      owner: {
+        pid: process.pid,
+        instanceId: config.instanceId || "cli",
+        deviceId: config.deviceId || "",
+        dataDir: homeDir,
+        port,
+        mode: "cli",
+      },
+    });
+    if (!leaseRes.ok) throw leaseRes.error;
+    const lease = leaseRes.lease;
+    try {
+      const bin = resolveFrpcBinary(homeDir);
+      const cfgFile = path.join(homeDir, "cli-frpc.toml");
+      const toml = [
+        `serverAddr = ${JSON.stringify(String(config.frpServer))}`,
+        `serverPort = ${serverPort}`,
+        config.frpToken ? `auth.method = "token"\nauth.token = ${JSON.stringify(String(config.frpToken))}` : "",
+        "[[proxies]]",
+        'name = "localmcp-cli"',
+        'type = "http"',
+        'localIP = "127.0.0.1"',
+        `localPort = ${port}`,
+        `customDomains = [${JSON.stringify(domain)}]`,
+      ].filter(Boolean).join("\n") + "\n";
+      fs.writeFileSync(cfgFile, toml, { mode: 0o600 });
+      const child = spawn(bin, ["-c", cfgFile], { env: tunnelEnv, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+      lease.renew({ childPid: child.pid, port });
+      child.once("exit", () => lease.release());
+      await waitForUrl(child, /start proxy success/i, 20000, "frp_custom");
+      return {
+        origin: `https://${domain}`,
+        provider,
+        stop: () => {
+          try { child.kill(); } catch {}
+          lease.release();
+        },
+      };
+    } catch (err) {
+      lease.release();
+      throw err;
+    }
   }
 
   if (provider === "tailscale_funnel") {
     const onStatus = typeof config.onStatus === "function" ? config.onStatus : (msg) => console.error(msg);
-    const bin = await ensureTsfunnelCli(homeDir, { onStatus });
     const stateDir = path.join(homeDir, "tsfunnel-state");
-    fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
     const hostname = sanitizeTsHostname(config.tsHostname, config.deviceId);
-    const tsEnv = { ...tunnelEnv };
-    if (config.tsAuthKey) {
-      tsEnv.TS_AUTHKEY = String(config.tsAuthKey).trim();
-    }
-    const child = spawn(
-      bin,
-      ["--hostname", hostname, "--state-dir", stateDir, "--target", `http://127.0.0.1:${port}`, "--retry-interval", "3s"],
-      { env: tsEnv, stdio: ["ignore", "pipe", "pipe"], windowsHide: true }
-    );
-    const origin = await new Promise((resolve, reject) => {
-      let settled = false;
-      let lastStage = "";
-      let lastAuthUrl = "";
-      let startupTimer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        try { child.kill(); } catch {}
-        reject(new Error("tailscale_funnel startup timed out"));
-      }, 30000);
-      const clearStartup = () => {
-        if (startupTimer) {
-          clearTimeout(startupTimer);
-          startupTimer = null;
-        }
-      };
-      let buf = "";
-      child.stdout?.on("data", (chunk) => {
-        buf += chunk.toString("utf8");
-        const lines = buf.split(/\r?\n/);
-        buf = lines.pop() || "";
-        for (const raw of lines) {
-          const line = raw.trim();
-          if (!line.startsWith("{")) continue;
-          let ev = null;
-          try { ev = JSON.parse(line); } catch { continue; }
-          if (ev?.event === "auth_url" && ev.url) {
-            clearStartup();
-            if (ev.url !== lastAuthUrl) {
-              lastAuthUrl = ev.url;
-              onStatus(`Tailscale login required: ${ev.url}`);
-            }
-          } else if (ev?.event === "error") {
-            if (ev.code === "https_disabled") {
+    const coordDir = config.coordDir || resolveCoordDir();
+    const resMeta = buildFixedTunnelResourceKeys({
+      provider,
+      tsHostname: hostname,
+      tsStateDir: stateDir,
+    });
+    const leaseRes = acquireTunnelLease({
+      coordDir,
+      provider,
+      displayTarget: resMeta.displayTarget,
+      keys: resMeta.keys,
+      owner: {
+        pid: process.pid,
+        instanceId: config.instanceId || "cli",
+        deviceId: config.deviceId || "",
+        dataDir: homeDir,
+        port,
+        mode: "cli",
+      },
+    });
+    if (!leaseRes.ok) throw leaseRes.error;
+    const lease = leaseRes.lease;
+    try {
+      const bin = await ensureTsfunnelCli(homeDir, { onStatus });
+      fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+      const tsEnv = { ...tunnelEnv };
+      if (config.tsAuthKey) {
+        tsEnv.TS_AUTHKEY = String(config.tsAuthKey).trim();
+      }
+      const child = spawn(
+        bin,
+        ["--hostname", hostname, "--state-dir", stateDir, "--target", `http://127.0.0.1:${port}`, "--retry-interval", "3s"],
+        { env: tsEnv, stdio: ["ignore", "pipe", "pipe"], windowsHide: true }
+      );
+      lease.renew({ childPid: child.pid, port });
+      child.once("exit", () => lease.release());
+      const origin = await new Promise((resolve, reject) => {
+        let settled = false;
+        let lastStage = "";
+        let lastAuthUrl = "";
+        let startupTimer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          try { child.kill(); } catch {}
+          reject(new Error("tailscale_funnel startup timed out"));
+        }, 30000);
+        const clearStartup = () => {
+          if (startupTimer) {
+            clearTimeout(startupTimer);
+            startupTimer = null;
+          }
+        };
+        let buf = "";
+        child.stdout?.on("data", (chunk) => {
+          buf += chunk.toString("utf8");
+          const lines = buf.split(/\r?\n/);
+          buf = lines.pop() || "";
+          for (const raw of lines) {
+            const line = raw.trim();
+            if (!line.startsWith("{")) continue;
+            let ev = null;
+            try { ev = JSON.parse(line); } catch { continue; }
+            if (ev?.event === "auth_url" && ev.url) {
               clearStartup();
-              if (lastStage !== "https_disabled") {
-                lastStage = "https_disabled";
-                onStatus("Enable MagicDNS & HTTPS: https://login.tailscale.com/admin/dns (auto-checking every 3s...)");
+              if (ev.url !== lastAuthUrl) {
+                lastAuthUrl = ev.url;
+                onStatus(`Tailscale login required: ${ev.url}`);
               }
-            } else if (ev.code === "funnel_disabled") {
-              clearStartup();
-              if (lastStage !== "funnel_disabled") {
-                lastStage = "funnel_disabled";
-                onStatus("Enable Funnel: https://login.tailscale.com/f/funnel (auto-checking every 3s...)");
+            } else if (ev?.event === "error") {
+              if (ev.code === "https_disabled") {
+                clearStartup();
+                if (lastStage !== "https_disabled") {
+                  lastStage = "https_disabled";
+                  onStatus("Enable MagicDNS & HTTPS: https://login.tailscale.com/admin/dns (auto-checking every 3s...)");
+                }
+              } else if (ev.code === "funnel_disabled") {
+                clearStartup();
+                if (lastStage !== "funnel_disabled") {
+                  lastStage = "funnel_disabled";
+                  onStatus("Enable Funnel: https://login.tailscale.com/f/funnel (auto-checking every 3s...)");
+                }
+              } else if (!settled) {
+                settled = true;
+                clearStartup();
+                try { child.kill(); } catch {}
+                reject(new Error(ev.message || "tailscale_funnel failed"));
               }
-            } else if (!settled) {
+            } else if (ev?.event === "ready" && ev.url && !settled) {
               settled = true;
               clearStartup();
-              try { child.kill(); } catch {}
-              reject(new Error(ev.message || "tailscale_funnel failed"));
+              resolve(String(ev.url).replace(/\/+$/, ""));
             }
-          } else if (ev?.event === "ready" && ev.url && !settled) {
-            settled = true;
-            clearStartup();
-            resolve(String(ev.url).replace(/\/+$/, ""));
+          }
+        });
+        child.once("error", (err) => {
+          if (settled) return;
+          settled = true;
+          clearStartup();
+          reject(err);
+        });
+        child.once("exit", (code) => {
+          if (settled) return;
+          settled = true;
+          clearStartup();
+          reject(new Error(`tailscale_funnel exited (${code ?? "signal"})`));
+        });
+      });
+      const probeDeadline = Date.now() + 75000;
+      let lastWarmStage = "";
+      while (Date.now() < probeDeadline) {
+        try {
+          const res = await fetch(`${origin}/health`, { redirect: "manual", signal: AbortSignal.timeout(5000) });
+          await res.body?.cancel?.().catch(() => {});
+          if (res.status >= 200 && res.status < 300) break;
+        } catch (err) {
+          const msg = String(err?.cause?.message || err?.message || "");
+          const stage = /ENOTFOUND|EAI_AGAIN|NXDOMAIN|getaddrinfo/i.test(msg) ? "dns" : "cert";
+          if (stage !== lastWarmStage) {
+            lastWarmStage = stage;
+            onStatus(stage === "dns" ? "Provisioning public domain..." : "Provisioning HTTPS certificate (15-30s)...");
           }
         }
-      });
-      child.once("error", (err) => {
-        if (settled) return;
-        settled = true;
-        clearStartup();
-        reject(err);
-      });
-      child.once("exit", (code) => {
-        if (settled) return;
-        settled = true;
-        clearStartup();
-        reject(new Error(`tailscale_funnel exited (${code ?? "signal"})`));
-      });
-    });
-    const probeDeadline = Date.now() + 75000;
-    let lastWarmStage = "";
-    while (Date.now() < probeDeadline) {
-      try {
-        const res = await fetch(`${origin}/health`, { redirect: "manual", signal: AbortSignal.timeout(5000) });
-        await res.body?.cancel?.().catch(() => {});
-        if (res.status >= 200 && res.status < 300) break;
-      } catch (err) {
-        const msg = String(err?.cause?.message || err?.message || "");
-        const stage = /ENOTFOUND|EAI_AGAIN|NXDOMAIN|getaddrinfo/i.test(msg) ? "dns" : "cert";
-        if (stage !== lastWarmStage) {
-          lastWarmStage = stage;
-          onStatus(stage === "dns" ? "Provisioning public domain..." : "Provisioning HTTPS certificate (15-30s)...");
-        }
+        await new Promise((r) => setTimeout(r, 3000));
       }
-      await new Promise((r) => setTimeout(r, 3000));
+      return {
+        origin,
+        provider,
+        stop: () => {
+          try { child.kill(); } catch {}
+          lease.release();
+        },
+      };
+    } catch (err) {
+      lease.release();
+      throw err;
     }
-    return { origin, provider, stop: () => { try { child.kill(); } catch {} } };
   }
 
   throw new Error(`Unsupported tunnel provider: ${provider}`);
@@ -502,8 +633,29 @@ async function startSingleProvider(provider, config, port, homeDir) {
 
 export async function startTunnel(config, port, homeDir) {
   const provider = config.tunnel || "auto";
+  const onStatus = typeof config.onStatus === "function" ? config.onStatus : (msg) => console.error(msg);
   if (provider !== "auto") {
-    return startSingleProvider(provider, config, port, homeDir);
+    try {
+      return await startSingleProvider(provider, config, port, homeDir);
+    } catch (err) {
+      if (err?.isTunnelLeaseConflict && config.allowConflictFallback !== false) {
+        onStatus(err.message);
+        if (config.quickFallback !== false) {
+          try {
+            const quick = await startSingleProvider("cloudflare_quick", config, port, homeDir);
+            return { ...quick, downgradedFrom: provider, conflict: err.conflict || null };
+          } catch {}
+        }
+        return {
+          origin: `http://127.0.0.1:${port}`,
+          provider: "local",
+          downgradedFrom: provider,
+          conflict: err.conflict || null,
+          stop: () => {},
+        };
+      }
+      throw err;
+    }
   }
   const order = resolveAutoOrder(config);
   let lastError;
@@ -511,6 +663,9 @@ export async function startTunnel(config, port, homeDir) {
     try {
       return await startSingleProvider(candidate, config, port, homeDir);
     } catch (err) {
+      if (err?.isTunnelLeaseConflict) {
+        onStatus(err.message);
+      }
       lastError = err;
     }
   }

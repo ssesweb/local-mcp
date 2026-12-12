@@ -191,3 +191,34 @@ test("createRuntimeConfig exposes valid config.state.deviceId", async (t) => {
   });
   assert.ok(isValidDeviceId(config.state.deviceId, process.platform));
 });
+
+test("resolveOrCreateDeviceId derives distinct persistent deviceIds per isolated instanceId while preserving default", async (t) => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "lmcp-inst-devid-"));
+  t.after(() => rm(tmpDir, { recursive: true, force: true }));
+
+  const defArt = path.join(tmpDir, "def", ".mcp-artifacts");
+  const workArt = path.join(tmpDir, "work", ".mcp-artifacts");
+  const cliArt = path.join(tmpDir, "cli", ".mcp-artifacts");
+  const fakeRead = () => "same-host-machine-guid-001";
+
+  const defId = resolveOrCreateDeviceId({ artifactDir: defArt, platform: "win32", readRawMachineId: fakeRead, useCache: false });
+  const explicitDefault = resolveOrCreateDeviceId({ artifactDir: path.join(tmpDir, "def2", ".mcp-artifacts"), platform: "win32", instanceId: "default", readRawMachineId: fakeRead, useCache: false });
+  const workId = resolveOrCreateDeviceId({ artifactDir: workArt, platform: "win32", instanceId: "desktop:work", readRawMachineId: fakeRead, useCache: false });
+  const cliId = resolveOrCreateDeviceId({ artifactDir: cliArt, platform: "win32", instanceId: "cli", readRawMachineId: fakeRead, useCache: false });
+
+  assert.equal(defId.deviceId, explicitDefault.deviceId);
+  assert.notEqual(workId.deviceId, defId.deviceId);
+  assert.notEqual(cliId.deviceId, defId.deviceId);
+  assert.notEqual(workId.deviceId, cliId.deviceId);
+  assert.match(workId.deviceId, DEVICE_ID_REGEX);
+  assert.match(cliId.deviceId, DEVICE_ID_REGEX);
+
+  // Re-reading workArt with same instanceId is stable, changing instanceId self-heals
+  const workRepeat = resolveOrCreateDeviceId({ artifactDir: workArt, platform: "win32", instanceId: "desktop:work", readRawMachineId: fakeRead, useCache: false });
+  assert.equal(workRepeat.deviceId, workId.deviceId);
+  assert.equal(workRepeat.regenerated, false);
+
+  const workReassigned = resolveOrCreateDeviceId({ artifactDir: workArt, platform: "win32", instanceId: "desktop:other", readRawMachineId: fakeRead, useCache: false });
+  assert.notEqual(workReassigned.deviceId, workId.deviceId);
+  assert.equal(workReassigned.regenerated, true);
+});

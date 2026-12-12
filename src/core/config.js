@@ -219,13 +219,16 @@ export function createRuntimeConfig({ cwd = process.cwd(), env = process.env, co
     return new Set(source.map((item) => item.trim()).filter(Boolean));
   };
 
-  const deviceIdentity = resolveOrCreateDeviceId({ artifactDir, platform });
+  const rawInstanceId = String(env.LOCALMCP_INSTANCE_ID || "").trim();
+  const instanceId = rawInstanceId && rawInstanceId !== "default" ? rawInstanceId : "";
+  const deviceIdentity = resolveOrCreateDeviceId({ artifactDir, platform, instanceId });
 
   const state = {
     cwd,
     codeRootDir: resolvedCodeRoot,
     loadedCodeHash,
     platform,
+    instanceId,
     deviceId: deviceIdentity.deviceId,
     version,
     startedAt: new Date(),

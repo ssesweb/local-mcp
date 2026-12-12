@@ -117,20 +117,31 @@ function readCachedSystemMachineId(platform) {
   return value;
 }
 
-export function computeMachineFingerprint(rawMachineId, platform = process.platform) {
+function normalizeInstanceScope(instanceId) {
+  const clean = String(instanceId || "").trim();
+  return clean && clean !== "default" ? clean : "";
+}
+
+export function computeMachineFingerprint(rawMachineId, platform = process.platform, instanceId = "") {
   const clean = String(rawMachineId || "").trim();
   if (!clean) return "";
+  const scope = normalizeInstanceScope(instanceId);
+  const input = scope
+    ? `${FINGERPRINT_DOMAIN}${platform}:${clean}\0inst:${scope}`
+    : `${FINGERPRINT_DOMAIN}${platform}:${clean}`;
   return createHash("sha256")
-    .update(`${FINGERPRINT_DOMAIN}${platform}:${clean}`)
+    .update(input)
     .digest("hex");
 }
 
-export function deriveDeviceIdFromMachineId(rawMachineId, platform = process.platform) {
+export function deriveDeviceIdFromMachineId(rawMachineId, platform = process.platform, instanceId = "") {
   const clean = String(rawMachineId || "").trim();
   if (!clean) {
     throw new Error("rawMachineId is required to derive deterministic deviceId.");
   }
-  const digest = createHash("sha256").update(`${HASH_DOMAIN}${clean}`).digest();
+  const scope = normalizeInstanceScope(instanceId);
+  const input = scope ? `${HASH_DOMAIN}${clean}\0inst:${scope}` : `${HASH_DOMAIN}${clean}`;
+  const digest = createHash("sha256").update(input).digest();
   return `${getPlatformPrefix(platform)}_${encodeBase32(digest, DEVICE_ID_SHORT_LEN)}`;
 }
 
@@ -167,8 +178,10 @@ export function resolveOrCreateDeviceId({
   readRawMachineId = null,
   randomBytesFn = randomBytes,
   useCache = true,
+  instanceId = process.env.LOCALMCP_INSTANCE_ID || "",
 } = {}) {
   const targetPath = filePath || (artifactDir ? path.join(artifactDir, "device-id.json") : "");
+  const scope = normalizeInstanceScope(instanceId);
   const rawMachineId = String(
     typeof readRawMachineId === "function"
       ? readRawMachineId(platform)
@@ -180,13 +193,14 @@ export function resolveOrCreateDeviceId({
   const stored = readStoredDeviceRecord(targetPath);
 
   if (rawMachineId) {
-    const expectedId = deriveDeviceIdFromMachineId(rawMachineId, platform);
-    const fingerprint = computeMachineFingerprint(rawMachineId, platform);
+    const expectedId = deriveDeviceIdFromMachineId(rawMachineId, platform, scope);
+    const fingerprint = computeMachineFingerprint(rawMachineId, platform, scope);
     if (
       stored &&
       stored.deviceId === expectedId &&
       stored.machineFingerprint === fingerprint &&
       stored.platform === platform &&
+      normalizeInstanceScope(stored.instanceId) === scope &&
       isValidDeviceId(stored.deviceId, platform)
     ) {
       return {
@@ -203,6 +217,7 @@ export function resolveOrCreateDeviceId({
       version: 1,
       deviceId: expectedId,
       platform,
+      ...(scope ? { instanceId: scope } : {}),
       source: "machine-id",
       machineFingerprint: fingerprint,
       updatedAt: new Date().toISOString(),
@@ -220,6 +235,7 @@ export function resolveOrCreateDeviceId({
     stored &&
     stored.source === "random-fallback" &&
     stored.platform === platform &&
+    normalizeInstanceScope(stored.instanceId) === scope &&
     isValidDeviceId(stored.deviceId, platform)
   ) {
     return {
@@ -237,6 +253,7 @@ export function resolveOrCreateDeviceId({
     version: 1,
     deviceId: fallbackId,
     platform,
+    ...(scope ? { instanceId: scope } : {}),
     source: "random-fallback",
     machineFingerprint: null,
     updatedAt: new Date().toISOString(),

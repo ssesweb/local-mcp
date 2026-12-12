@@ -1,13 +1,19 @@
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { createInterface } from "node:readline";
+import { createRequire } from "node:module";
 import { TUNNEL_PROVIDERS } from "./tunnel.js";
+
+const require = createRequire(import.meta.url);
+const { sanitizeProfileSlug } = require("../core/instance-coordination.cjs");
 
 const flags = ["resume", "daemon", "foreground", "full-control", "read-only", "local-only", "help"];
 const strings = [
   "port",
   "lang",
   "root",
+  "profile",
+  "instance",
   "tunnel",
   "cf-token",
   "cf-hostname",
@@ -62,8 +68,13 @@ export function options(args, env = process.env) {
   }
   if (values.daemon || values.foreground) overrides.daemon = !!values.daemon;
   if (values["read-only"] || values["full-control"]) overrides.mode = values["read-only"] ? "read" : "full";
+  const rawProfile = values.profile ?? values.instance ?? env.LOCAL_MCP_PROFILE ?? "";
+  if (rawProfile) {
+    const profileSlug = sanitizeProfileSlug(rawProfile);
+    if (profileSlug) overrides.profile = profileSlug;
+  }
   return { command, lang, overrides, resume: values.resume, help: values.help, version: values.version,
-    interactive: !positionals.length && Object.keys(values).every(key => key === "lang") };
+    interactive: !positionals.length && Object.keys(values).every(key => key === "lang" || key === "profile" || key === "instance") };
 }
 
 export function helpText(t) {
@@ -77,6 +88,7 @@ export function helpText(t) {
     "  service install | service uninstall",
     "",
     "  --root PATH                 " + t("Working directory", "工作目录", "作業ディレクトリ"),
+    "  --profile NAME              " + t("Isolated instance profile", "独立实例配置档案", "分離インスタンスプロファイル"),
     "  --read-only | --full-control",
     "  --tunnel MODE               " + t(
       "auto|local|tunnl_gg|localhost_run|cloudflare_quick|cloudflare_auth|frp_custom|tailscale_funnel",

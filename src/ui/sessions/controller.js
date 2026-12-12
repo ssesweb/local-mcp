@@ -304,6 +304,27 @@ export function createSessionController({ config, agentHub, homeDir = os.homedir
     if (!cleanId) return { session: null, engines: [] };
     const snap = snapshotStore.getSnapshot();
     let session = snap.byKey.get(cleanId) || uiDb?.getSession(cleanId) || null;
+    if (!session && agentHub?.store?.listTasks) {
+      const recentTasks = agentHub.store.listTasks({ limit: 80 });
+      const matched = recentTasks.find((t) => {
+        if (!t) return false;
+        const tKey = String(t.targetAgent || (t.engine && t.sessionId ? `${t.engine}:${t.sessionId}` : "")).trim();
+        return tKey === cleanId || (t.engine && t.sessionId && `${t.engine}:${t.sessionId}` === cleanId);
+      });
+      if (matched) {
+        const probeForEngine = snap.probeMap?.get?.(matched.engine);
+        session = {
+          id: cleanId,
+          sessionId: String(matched.sessionId || matched.taskId || "").trim(),
+          engine: String(matched.engine || "").trim(),
+          cwd: String(matched.cwd || ""),
+          transport: String(matched.transport || probeForEngine?.transport || ""),
+          status: "ready",
+          activeTaskId: "",
+          acpSupported: Boolean(probeForEngine?.acpSupported || matched.transport === "acp"),
+        };
+      }
+    }
     if (session) {
       session = { ...session };
       attachReplyCapabilities([session], snap.probeMap, snap.registered);
