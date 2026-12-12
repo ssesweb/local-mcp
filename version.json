@@ -1,38 +1,38 @@
 {
-  "version": "0.2.8",
+  "version": "0.2.9",
   "releasedAt": "2026-12-12",
   "releasePage": "https://github.com/ssesweb/local-mcp/releases/latest",
   "notes": [
-    "远程工作台与桌面 64px 模数对齐：网页工作台与桌面设置/关于/接入短按钮统一 64px 模数栅格与 >=13px 字号，新增左侧会话栏悬停/滚动防抖冻结、按项目锚定与内联重命名/标题复制，支持设备自定义图标自动裁切压缩与 macOS 三语三栏原生菜单，并将静态资源迁至 /assets/* 补齐统一 404 页面",
-    "MCP 工具升级与安全防呆门禁：self_update 正式升级为 localmcp_info（移除旧别名，支持 status/stats/report_issue 与脱敏诊断），agent_list/dispatch/result 新增免密钥 sessionUrl 与 sessionUrlTemplate，search_files 新增默认大目录过滤 filterDirs（#15 Linux locate 截断回退与 #16 黑金 Favicon/图标），并校准全仓 30 个工具 strict schema、短句描述与文件写删防护",
-    "多智能体额度与会话自愈：新增三语智能体引擎与额度面板本地化，新增 Antigravity 本地直连与 DSH 官方/第三方（含 cc-switch 兼容）额度采集，修复 Antigravity ask_question 卡片、档位回退、急停、幽灵会话修复及 Codex/WorkBuddy SQLite 缓存保留，并实现大文件会话阶梯尾读与 Gzip 提速",
-    "隧道、探活与工程治理加固：本地 127.0.0.1/health 改用 node:http（agent: false）直连屏蔽代理环境变量干扰并放宽启动超时至 15s 附带日志尾行，修复 CF 命名隧道重连误清 http2 偏好与更新器并发下载取消，并引入 scripts/check.js 分层校验与五域动态读文档哨兵 .githooks 门禁"
+    "ACP 47+ 智能体生态与三大协作预设：接入 47+ 款 ACP 兼容客户端与持久双向 JSON-RPC，支持繁忙会话默认排队、审批回执自动通知及 /handoff、/advisor、/committee 三大协同工作流，并切换 ZCode 原生会话与账号鉴权（消除 macOS Dock 跳动）",
+    "远程工作台交互终端、8px 磁吸双轨与渲染提速：移除底部表单重构终端画布直输（闪烁光标、扩展 ANSI/行覆盖、服务端 Tab 补全、Ctrl+D EOF 与移动端快捷键栏），统一桌面与工作台 8px 分隔轨及双侧 416px 零误差对齐，修复 SSE 假卡死并新增首屏单 RTT 启动与新建模型 Effort 直选",
+    "OAuth 多实例修复、多实例隔离与防隧道强占：修复 oauth-clients.json / mcp-sessions.json 覆盖竞态并实现 HMAC 单次授权码跨重启兼容与严格 redirect_uri 校验；支持 --profile / --new-instance / Ctrl 双开及 CLI+Desktop 隔离（独立 deviceId/端口/目录），实现端口占用归属区分退避与 Cloudflare/FRP/Tailscale Funnel 固定隧道防强占租约降级",
+    "Tailscale Funnel 通道与双端 10x 极速更新：内置 Tailscale Funnel、双排翻页通道选择器并修复 macOS 隔离判定，升级 Windows O(1) 替换与 macOS 进程内预解包重入互斥锁，并完善更新 HUD 双主题自适应配色"
   ],
   "notesI18n": {
     "zh": [
-      "远程工作台与桌面 64px 模数对齐：网页工作台与桌面设置/关于/接入短按钮统一 64px 模数栅格与 >=13px 字号，新增左侧会话栏悬停/滚动防抖冻结、按项目锚定与内联重命名/标题复制，支持设备自定义图标自动裁切压缩与 macOS 三语三栏原生菜单，并将静态资源迁至 /assets/* 补齐统一 404 页面",
-      "MCP 工具升级与安全防呆门禁：self_update 正式升级为 localmcp_info（移除旧别名，支持 status/stats/report_issue 与脱敏诊断），agent_list/dispatch/result 新增免密钥 sessionUrl 与 sessionUrlTemplate，search_files 新增默认大目录过滤 filterDirs（#15 Linux locate 截断回退与 #16 黑金 Favicon/图标），并校准全仓 30 个工具 strict schema、短句描述与文件写删防护",
-      "多智能体额度与会话自愈：新增三语智能体引擎与额度面板本地化，新增 Antigravity 本地直连与 DSH 官方/第三方（含 cc-switch 兼容）额度采集，修复 Antigravity ask_question 卡片、档位回退、急停、幽灵会话修复及 Codex/WorkBuddy SQLite 缓存保留，并实现大文件会话阶梯尾读与 Gzip 提速",
-      "隧道、探活与工程治理加固：本地 127.0.0.1/health 改用 node:http（agent: false）直连屏蔽代理环境变量干扰并放宽启动超时至 15s 附带日志尾行，修复 CF 命名隧道重连误清 http2 偏好与更新器并发下载取消，并引入 scripts/check.js 分层校验与五域动态读文档哨兵 .githooks 门禁"
+      "ACP 47+ 智能体生态与三大协作预设：接入 47+ 款 ACP 兼容客户端与持久双向 JSON-RPC，支持繁忙会话默认排队、审批回执自动通知及 /handoff、/advisor、/committee 三大协同工作流，并切换 ZCode 原生会话与账号鉴权（消除 macOS Dock 跳动）",
+      "远程工作台交互终端、8px 磁吸双轨与渲染提速：移除底部表单重构终端画布直输（闪烁光标、扩展 ANSI/行覆盖、服务端 Tab 补全、Ctrl+D EOF 与移动端快捷键栏），统一桌面与工作台 8px 分隔轨及双侧 416px 零误差对齐，修复 SSE 假卡死并新增首屏单 RTT 启动与新建模型 Effort 直选",
+      "OAuth 多实例修复、多实例隔离与防隧道强占：修复 oauth-clients.json / mcp-sessions.json 覆盖竞态并实现 HMAC 单次授权码跨重启兼容与严格 redirect_uri 校验；支持 --profile / --new-instance / Ctrl 双开及 CLI+Desktop 隔离（独立 deviceId/端口/目录），实现端口占用归属区分退避与 Cloudflare/FRP/Tailscale Funnel 固定隧道防强占租约降级",
+      "Tailscale Funnel 通道与双端 10x 极速更新：内置 Tailscale Funnel、双排翻页通道选择器并修复 macOS 隔离判定，升级 Windows O(1) 替换与 macOS 进程内预解包重入互斥锁，并完善更新 HUD 双主题自适应配色"
     ],
     "en": [
-      "Web Workbench & Desktop 64px Modular Grid: unified 64px modular sizing and >=13px font floor across the Web Workbench and desktop Connect/Settings/About views, added hover/scroll anti-jitter freeze, project-anchored ordering, inline session rename/copy, custom device icon crop/compression, macOS trilingual 3-menu bar, /assets/* migration, and a unified 404 page",
-      "MCP Tool Upgrade & Safety Guards: promoted self_update to localmcp_info (removed legacy alias; added status/stats/report_issue with secret redaction), added key-free sessionUrl and sessionUrlTemplate across agent tools, added default large-directory filtering (filterDirs) and Linux locate truncation fallback (#15) plus #16 black-gold favicons, and calibrated all 30 tool schemas with strict validation and destructive file guards",
-      "Multi-Agent Quotas & Session Self-Healing: added trilingual engine/quota localization plus direct Antigravity ConnectRPC and DSH official/third-party (cc-switch compatible) quota collection, fixed Antigravity ask_question cards, effort fallback, stop/cancel, ghost-shell healing with Codex/WorkBuddy SQLite preservation, and tiered tail reading with Gzip acceleration",
-      "Tunnel, Loopback Probe & Governance Hardening: switched 127.0.0.1/health probing to proxy-bypassing node:http (agent: false) with a 15s startup budget and server-log tail diagnostics, fixed CF named-tunnel http2 preference resets and concurrent update download cancellation, and introduced tiered .githooks 5-domain doc-read sentinel gates"
+      "47+ ACP Agent Ecosystem & Collaboration Presets: expanded catalog to 47+ ACP-compatible clients over persistent bidirectional JSON-RPC with busy-turn queueing, approval inbox notices, /handoff /advisor /committee presets, and native ZCode app-server session/auth support without macOS Dock bounce",
+      "Interactive Terminal Canvas, 8px Magnetic Dual-Pane Alignment & Speedups: replaced the bottom form input with a direct-focus terminal canvas (blinking cursor, extended ANSI/CR rendering, server Tab completion, Ctrl+D EOF, and mobile quick-keys), unified 8px resizer rail with bilateral 416px alignment, fixed SSE stalls, added single-RTT boot and per-family model/effort pickers",
+      "OAuth Multi-Instance Persistence, Instance Isolation & Anti-Hijack Tunnel Leases: fixed oauth-clients.json / mcp-sessions.json overwrite races with HMAC single-use codes across restarts and strict redirect_uri checks; added --profile / --new-instance / Ctrl isolation (distinct deviceId, port, and state dirs), owner-aware port conflict fallback, and cross-instance leases preventing fixed-tunnel hijacking",
+      "Built-in Tailscale Funnel & 10x Fast Cross-Platform Updater: added Tailscale Funnel with paginated 2-row provider grid and macOS quarantine detection, upgraded Windows O(1) swap and macOS in-process pre-staging with re-entry mutex, plus dual-theme macOS update HUD polish"
     ],
     "ja": [
-      "Web ワークベンチとデスクトップ 64px モジュール統一：Web ワークベンチおよび設定/接続/概要ボタンを 64px モジュール格子・>=13px フォントへ統一し、左ペインのホバー/スクロール描画凍結、プロジェクト順アンカー、インライン改名・タイトルコピー、カスタムアイコン自動クロップ圧縮、macOS 3言語3メニュー、/assets/* 移行と統一 404 ページを追加",
-      "MCP ツール刷新と安全ガード：self_update を localmcp_info へ統合（旧エイリアス廃止、status/stats/report_issue 脱敏診断追加）、エージェント連携ツールへキー不要の sessionUrl / sessionUrlTemplate を追加し、search_files の巨大ディレクトリ既定除外（filterDirs）と #15 Linux locate 切り詰めフォールバック・#16 黒金 Favicon 対応および全 30 ツールの strict schema・破壊的操作保護を整備",
-      "マルチエージェント枠・セッション自己修復：3言語の対応ソフト・クォータ表示ローカライズに加え、Antigravity 直接取得および DSH 公式/サードパーティ（cc-switch 互換）枠収集を実装、Antigravity の ask_question・思考レベル・強制停止・ゴースト仮想殻修復と Codex/WorkBuddy SQLite 保持、大容量ログ段階末尾読込と Gzip 高速化を反映",
-      "トンネル・ヘルスチェック・ガバナンス強化：127.0.0.1/health 監視をプロキシバイパス型 node:http（agent: false）へ切り替え起動待機を 15s＋末尾ログ診断へ拡張、CF トンネル再接続時の http2 優先リセットと更新ダウンロード競合取消を修正し、5 領域動的 .githooks 読込センチネルを導入"
+      "47種以上の ACP エージェント連携と3大協調プリセット：持続型双方向 JSON-RPC による 47+ ACP クライアント対応、ビジー時キュー待機、承認通知、/handoff・/advisor・/committee ワークフロー、ZCode ネイティブセッション認証および macOS Dock バウンス抑止を実装",
+      "対話ターミナル刷新・8px 磁気スナップ・描画高速化：下部フォーム入力を廃止し点滅カーソル・拡張 ANSI/上書き描画・Tab 補完・Ctrl+D EOF・モバイルクイックキーを備えた直接入力キャンバスへ刷新、8px 分割レールと 416px 両側整列・SSE 停滞修正・単一 RTT 起動とモデル/Effort 直選択に対応",
+      "OAuth 永続化修正・マルチインスタンス分離・固定トンネル乗っ取り防止：oauth-clients.json / mcp-sessions.json 競合上書きと再起動跨ぎ HMAC 認可コード・厳格 redirect_uri 検証を修正；--profile / --new-instance / Ctrl 分離（個別 deviceId・ポート・状態ディレクトリ）、所有者識別ポート退避、Cloudflare/FRP/Tailscale Funnel 排他リースを追加",
+      "Tailscale Funnel 内蔵と双端 10x 高速アップデータ：Tailscale Funnel と2段ページング切替・macOS 隔離判定を追加し、Windows O(1) 置換・macOS インプロセス事前展開と再入ミューテックスおよび更新 HUD デュアルテーマ適応を整備"
     ]
   },
   "downloads": {
-    "winSetup": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.8/LocalMCP-0.2.8-win-x64.msi",
-    "winPortable": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.8/LocalMCP-0.2.8-win-x64-portable.zip",
-    "macZip": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.8/LocalMCP-0.2.8-mac-arm64.zip",
-    "macDmg": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.8/LocalMCP-0.2.8-mac-arm64.dmg",
-    "checksums": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.8/SHA256SUMS.txt"
+    "winSetup": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.9/LocalMCP-0.2.9-win-x64.msi",
+    "winPortable": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.9/LocalMCP-0.2.9-win-x64-portable.zip",
+    "macZip": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.9/LocalMCP-0.2.9-mac-arm64.zip",
+    "macDmg": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.9/LocalMCP-0.2.9-mac-arm64.dmg",
+    "checksums": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.9/SHA256SUMS.txt"
   }
 }
