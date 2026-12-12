@@ -4797,7 +4797,7 @@ export default function App() {
                           >
                             <SelectTrigger
                               size="default"
-                              className="h-8 w-[224px] shrink-0 rounded-[2px] font-mono text-[13.5px]"
+                              className="h-8 w-[262px] shrink-0 rounded-[2px] font-mono text-[13.5px]"
                             >
                               <SelectValue />
                             </SelectTrigger>
@@ -5277,7 +5277,7 @@ export default function App() {
                   {/* Block 1 & 2: Brand Hero + Update Controls & Dynamic Release Notes */}
                   <div className="hg-panel flex shrink-0 flex-col overflow-hidden rounded-[3px]">
                     <span className="block h-[2px] w-full bg-[var(--hg-accent)]" />
-                    <div className="flex items-start justify-between gap-4 px-5 py-3.5">
+                    <div className="flex items-start justify-between gap-4 px-4 py-3.5">
                       <div className="flex min-w-0 flex-1 items-center gap-4">
                         <span className="hg-accent-chip inline-flex size-12 shrink-0 items-center justify-center rounded-[3px] border border-foreground/15">
                           <Terminal size={24} strokeWidth={ICON_STROKE_BRAND} />
@@ -5315,7 +5315,7 @@ export default function App() {
                               return (
                                 <span
                                   className={cn(
-                                    "rounded-[2px] border px-1.5 py-0.5 text-[12px] leading-none font-medium",
+                                    "rounded-[2px] border px-1.5 py-0.5 text-[13px] leading-none font-medium",
                                     st === "error"
                                       ? "border-destructive/50 bg-destructive/10 text-destructive"
                                       : st === "disabled"
@@ -5678,7 +5678,7 @@ export default function App() {
                           Tong Li (QuietPhoenix) · Apache-2.0
                         </span>
                       </div>
-                      <div className="inline-grid shrink-0 grid-flow-col auto-cols-[72px] items-center gap-1.5">
+                      <div className="inline-grid w-[262px] shrink-0 grid-cols-[repeat(4,64px)] items-center gap-0.5">
                         {[
                           {
                             key: "github",
@@ -5791,7 +5791,7 @@ export default function App() {
                           <span className="min-w-0 truncate font-mono text-[13.5px] text-muted-foreground select-text">
                             {row.value}
                           </span>
-                          <div className="grid shrink-0 grid-cols-[72px_72px] items-center gap-1.5">
+                          <div className="grid shrink-0 grid-cols-[64px_64px] items-center gap-0.5">
                             {row.onScan && (
                               <Button
                                 type="button"

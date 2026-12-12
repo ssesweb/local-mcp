@@ -282,6 +282,12 @@ for (const platform of ["win32", "darwin", "linux"]) {
   if (appJsx.includes("dCopy.about.policyAutoDesc")) {
     throw new Error("UI Gate failed: Redundant updatePolicy description text must be removed from App.jsx");
   }
+  if (appJsx.includes("w-[224px]") || appJsx.includes("auto-cols-[72px]") || appJsx.includes("grid-cols-[72px_72px]")) {
+    throw new Error("UI Gate failed: Found non-modular right-rail widths (224px/72px) in App.jsx; use U=64px multiples");
+  }
+  if (/text-\[(?:1[0-2](?:\.\d+)?|[0-9])px\]/.test(appJsx) || /text-\[(?:1[0-2](?:\.\d+)?|[0-9])px\]/.test(pickerJsx)) {
+    throw new Error("UI Gate failed: Found font size < 13px in desktop renderer; DESIGN.md requires >= 13px");
+  }
 }
 
 console.log(`Syntax & version links OK: ${files.length} files (v${ver})`);
