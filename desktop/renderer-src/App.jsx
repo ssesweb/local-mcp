@@ -80,6 +80,14 @@ const getAuthorEmail = () => ["tongfeng5861", String.fromCharCode(64), "foxmail.
 
 const api = typeof window !== "undefined" ? window.mcpDesktop : null;
 
+function getModShortBtnClass(label) {
+  const text = String(label || "").trim();
+  const needsFluidWidth = /[^\x00-\x7f]{5,}|[A-Za-z0-9]{8,}/.test(text);
+  return needsFluidWidth
+    ? "h-8 min-w-[64px] shrink-0 px-2 justify-center"
+    : "h-8 w-[64px] shrink-0 px-0 justify-center";
+}
+
 function deriveCfPrefix(settings) {
   const host = String(settings?.cfAuthHostname || "").trim().toLowerCase();
   const zone = String(settings?.cfAuthZoneName || "").trim().toLowerCase();
@@ -3571,7 +3579,7 @@ export default function App() {
                                 type="button"
                                 variant="outline"
                                 size="xs"
-                                className="h-8 shrink-0"
+                                className={getModShortBtnClass(dCopy.connect.randomBtn)}
                                 onClick={() => void randomizeCfPrefix()}
                               >
                                 {dCopy.connect.randomBtn}
@@ -3593,6 +3601,7 @@ export default function App() {
                                     type="button"
                                     variant="default"
                                     size="xs"
+                                    className="h-8 shrink-0 px-2 justify-center"
                                     onClick={() =>
                                       api.invoke("openExternalUrl", {
                                         url: state.settings.cfAuthLoginUrl,
@@ -3612,6 +3621,7 @@ export default function App() {
                                     type="button"
                                     variant="ghost"
                                     size="xs"
+                                    className={getModShortBtnClass(dCopy.connect.cancelBtn)}
                                     onClick={() => void api.invoke("cancelCloudflareAuth")}
                                   >
                                     {dCopy.connect.cancelBtn}
@@ -3621,6 +3631,11 @@ export default function App() {
                                     type="button"
                                     variant={state.settings.cfAuthAuthorized ? "outline" : "default"}
                                     size="xs"
+                                    className={getModShortBtnClass(
+                                      state.settings.cfAuthAuthorized
+                                        ? dCopy.connect.switchDomainBtn
+                                        : dCopy.connect.goAuthBtn
+                                    )}
                                     onClick={() =>
                                       void startCfAuth(Boolean(state.settings.cfAuthAuthorized))
                                     }
@@ -3752,7 +3767,7 @@ export default function App() {
                             type="button"
                             variant="outline"
                             size="xs"
-                            className="h-8 shrink-0"
+                            className={getModShortBtnClass(dCopy.connect.randomBtn)}
                             onClick={async () => {
                               const ok = await updateSetting({ randomizeSecretKey: true });
                               if (ok) pushToast(dCopy.connect.keyRandomizedToast);
@@ -4885,7 +4900,7 @@ export default function App() {
                             type="button"
                             variant="outline"
                             size="xs"
-                            className="h-8 w-[64px] shrink-0 px-0"
+                            className={getModShortBtnClass(dCopy.connect.randomBtn)}
                             onClick={async () => {
                               const ok = await updateSetting({ randomizeSecretKey: true });
                               if (ok) pushToast(dCopy.connect.keyRandomizedToast);
@@ -5015,7 +5030,7 @@ export default function App() {
                             type="button"
                             variant="outline"
                             size="xs"
-                            className="h-8 w-[64px] shrink-0 px-0"
+                            className={getModShortBtnClass(dCopy.connect.randomBtn)}
                             onClick={() => void randomizeCfPrefix()}
                           >
                             {dCopy.connect.randomBtn}

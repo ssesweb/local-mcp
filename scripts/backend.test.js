@@ -20,6 +20,8 @@ import {
   sanitizeCfAuthPrefixInput,
   generateTunnelSubdomainPrefix,
   parseCloudflaredMetricsOrigin,
+  probeLoopbackHttpHealth,
+  readLastNonEmptyLogLine,
 } from "../desktop/runtime-manager.cjs";
 import {
   extractCpuTag,
@@ -15366,6 +15368,77 @@ test("git-hook governance dynamically resolves 5-domain doc-ack tokens without l
   assert.equal(validateCommitMessageText("fix(ui): 缺少空行和正文").ok, false);
   assert.equal(validateCommitMessageText("fix(ui): 结尾不能有句号。\n\n正文").ok, false);
 });
+
+test("runtime-manager loopback health probe ignores proxy env vars and spawnBackend appends quick-server.log tail", async (t) => {
+  const healthSrv = createHttpServer((req, res) => {
+    res.writeHead(req.url === "/health" ? 200 : 404, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: req.url === "/health" }));
+  });
+  await new Promise((resolve) => healthSrv.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => healthSrv.close(() => resolve())));
+  const port = healthSrv.address().port;
+
+  const prevProxy = process.env.HTTP_PROXY;
+  const prevHttps = process.env.HTTPS_PROXY;
+  const prevAll = process.env.ALL_PROXY;
+  process.env.HTTP_PROXY = "http://127.0.0.1:1";
+  process.env.HTTPS_PROXY = "http://127.0.0.1:1";
+  process.env.ALL_PROXY = "socks5://127.0.0.1:1";
+  t.after(() => {
+    if (prevProxy === undefined) delete process.env.HTTP_PROXY;
+    else process.env.HTTP_PROXY = prevProxy;
+    if (prevHttps === undefined) delete process.env.HTTPS_PROXY;
+    else process.env.HTTPS_PROXY = prevHttps;
+    if (prevAll === undefined) delete process.env.ALL_PROXY;
+    else process.env.ALL_PROXY = prevAll;
+  });
+
+  const ok = await probeLoopbackHttpHealth(`http://127.0.0.1:${port}/health`, 1000);
+  assert.equal(ok, true, "loopback health probe must connect directly even with unreachable proxy env vars");
+
+  const dir = await temporary(t);
+  const fakeRoot = path.join(dir, "fake-root");
+  await mkdir(path.join(fakeRoot, "src"), { recursive: true });
+  await mkdir(path.join(dir, "logs"), { recursive: true });
+  await writeFile(path.join(fakeRoot, "src", "server.js"), 'console.error("EADDRINUSE fake bind crash on 127.0.0.1"); process.exit(1);\n', "utf8");
+  const mgr = new RuntimeManager(fakeRoot, { dataDir: dir });
+  mgr.nodeBinary = process.execPath;
+  try {
+    await assert.rejects(
+      () => mgr.spawnBackend(mgr.generation, port + 100),
+      (err) => {
+        assert.match(err.message, /本地 MCP 服务启动/);
+        assert.match(err.message, /EADDRINUSE fake bind crash/);
+        return true;
+      }
+    );
+    assert.match(readLastNonEmptyLogLine(mgr.serverLogPath), /EADDRINUSE fake bind crash/);
+    assert.equal(await mgr.isLocalBackendHealthy(port, 1000), true);
+  } finally {
+    await mgr.dispose();
+  }
+});
+
+test("App.jsx modular short action buttons align to 64x32px with trilingual anti-truncation guard", async () => {
+  const appSrc = await readFile(path.join(root, "desktop", "renderer-src", "App.jsx"), "utf8");
+  assert.match(appSrc, /function getModShortBtnClass\(/);
+  assert.ok(!appSrc.includes('className="h-8 shrink-0"'), "unaligned h-8 shrink-0 without 64px module must not remain");
+  const usages = appSrc.match(/getModShortBtnClass\(/g) || [];
+  assert.ok(usages.length >= 6, `expected >= 6 modular short button usages (including App & Settings), got ${usages.length}`);
+
+  const { getUiCopy } = await import("../src/ui/copy.js");
+  const fnMatch = appSrc.match(/function getModShortBtnClass\(label\) \{[\s\S]*?\n\}/);
+  assert.ok(fnMatch, "getModShortBtnClass helper must exist");
+  const evalCls = new Function(`${fnMatch[0]}; return getModShortBtnClass;`)();
+
+  assert.equal(evalCls(getUiCopy("zh").desktop.connect.randomBtn), "h-8 w-[64px] shrink-0 px-0 justify-center");
+  assert.equal(evalCls(getUiCopy("zh").desktop.connect.switchDomainBtn), "h-8 w-[64px] shrink-0 px-0 justify-center");
+  assert.equal(evalCls(getUiCopy("zh").desktop.connect.goAuthBtn), "h-8 w-[64px] shrink-0 px-0 justify-center");
+  assert.equal(evalCls(getUiCopy("en").desktop.connect.switchDomainBtn), "h-8 w-[64px] shrink-0 px-0 justify-center");
+  assert.equal(evalCls(getUiCopy("en").desktop.connect.goAuthBtn), "h-8 min-w-[64px] shrink-0 px-2 justify-center");
+  assert.equal(evalCls(getUiCopy("ja").desktop.connect.cancelBtn), "h-8 min-w-[64px] shrink-0 px-2 justify-center");
+});
+
 
 
 

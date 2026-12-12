@@ -403,6 +403,93 @@ function pickNotesSync(info, pref = "auto") {
   return Array.isArray(info.notes) ? info.notes.map(String) : [];
 }
 
+/**
+ * Probe local loopback HTTP health directly via node:http (agent: false), bypassing proxy env vars.
+ */
+function probeLoopbackHttpHealth(urlStr, timeoutMs = 1500) {
+  return new Promise((resolve) => {
+    let target;
+    try {
+      target = new URL(urlStr);
+    } catch {
+      resolve(false);
+      return;
+    }
+    const ms = Math.max(100, Number(timeoutMs) || 1500);
+    let settled = false;
+    let req = null;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(guardTimer);
+      resolve(Boolean(ok));
+    };
+    const guardTimer = setTimeout(() => {
+      try {
+        req?.destroy();
+      } catch {}
+      finish(false);
+    }, ms + 50);
+    guardTimer.unref?.();
+
+    try {
+      req = http.request(
+        {
+          hostname: target.hostname || "127.0.0.1",
+          port: target.port ? Number(target.port) : 80,
+          path: `${target.pathname || "/"}${target.search || ""}`,
+          method: "GET",
+          agent: false,
+          timeout: ms,
+        },
+        (res) => {
+          const ok = res.statusCode === 200;
+          res.resume();
+          finish(ok);
+        }
+      );
+      req.on("timeout", () => {
+        try {
+          req.destroy();
+        } catch {}
+        finish(false);
+      });
+      req.on("error", () => finish(false));
+      req.end();
+    } catch {
+      finish(false);
+    }
+  });
+}
+
+function readLastNonEmptyLogLine(filePath, maxBytes = 8192) {
+  if (!filePath) return "";
+  let fd = -1;
+  try {
+    const st = fs.statSync(filePath);
+    if (!st.isFile() || st.size <= 0) return "";
+    const len = Math.min(maxBytes, st.size);
+    const buf = Buffer.allocUnsafe(len);
+    fd = fs.openSync(filePath, "r");
+    fs.readSync(fd, buf, 0, len, st.size - len);
+    const lines = buf
+      .toString("utf8")
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const last = lines[lines.length - 1] || "";
+    return last.length > 240 ? last.slice(-240) : last;
+  } catch {
+    return "";
+  } finally {
+    if (fd >= 0) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+  }
+}
+
 class RuntimeManager extends EventEmitter {
   constructor(rootDir, options = {}) {
     super();
@@ -4142,8 +4229,12 @@ class RuntimeManager extends EventEmitter {
       }
     });
 
-    const ready = await this.waitForHttpReady(`http://127.0.0.1:${port}/health`, 8000, gen, child);
+    const ready = await this.waitForHttpReady(`http://127.0.0.1:${port}/health`, 15000, gen, child);
     if (!ready || this.disposed || this.generation !== gen) {
+      const earlyExit =
+        child.exitCode !== null || child.signalCode !== null
+          ? `exit=${child.exitCode ?? child.signalCode}`
+          : "";
       if (this.backendChild === child) {
         this.backendChild = null;
       }
@@ -4157,7 +4248,15 @@ class RuntimeManager extends EventEmitter {
         }
         await Promise.race([exited, new Promise((r) => setTimeout(r, 1000))]);
       }
-      throw new Error(this.disposed || this.generation !== gen ? "本地 MCP 服务启动已取消" : "本地 MCP 服务启动超时");
+      if (this.disposed || this.generation !== gen) {
+        throw new Error("本地 MCP 服务启动已取消");
+      }
+      if (earlyExit) {
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      const tailLine = readLastNonEmptyLogLine(this.serverLogPath);
+      const baseMsg = earlyExit ? `本地 MCP 服务启动前已退出 (${earlyExit})` : "本地 MCP 服务启动超时";
+      throw new Error(tailLine ? `${baseMsg}: ${tailLine}` : baseMsg);
     }
   }
 
@@ -6016,15 +6115,7 @@ class RuntimeManager extends EventEmitter {
 
   async isLocalBackendHealthy(port = this.sessionPort, timeoutMs = 2000) {
     if (!port) return false;
-    try {
-      const res = await fetch(`http://127.0.0.1:${port}/health`, {
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-      await res.body?.cancel?.().catch(() => {});
-      return res.status === 200;
-    } catch {
-      return false;
-    }
+    return await probeLoopbackHttpHealth(`http://127.0.0.1:${port}/health`, timeoutMs);
   }
 
   async pickFreeMetricsPort() {
@@ -7506,10 +7597,11 @@ class RuntimeManager extends EventEmitter {
       if (child && (child.exitCode !== null || child.signalCode !== null)) {
         return false;
       }
-      try {
-        const res = await fetch(url, { signal: AbortSignal.timeout(1000) });
-        if (res.ok) return true;
-      } catch {}
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) break;
+      if (await probeLoopbackHttpHealth(url, Math.min(1500, Math.max(100, remainingMs)))) {
+        return true;
+      }
       if (child && (child.exitCode !== null || child.signalCode !== null)) {
         return false;
       }
@@ -7607,4 +7699,6 @@ module.exports = {
   sanitizeTunnelSubdomainPrefix,
   sanitizeCfAuthPrefixInput,
   generateTunnelSubdomainPrefix,
+  probeLoopbackHttpHealth,
+  readLastNonEmptyLogLine,
 };

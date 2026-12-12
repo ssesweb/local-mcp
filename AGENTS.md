@@ -68,9 +68,9 @@
 - **本机安装版即时预览与实操细则**：
   - **运行目录定位**：Windows 安装版运行代码位于 `%LOCALAPPDATA%\Programs\LocalMCP\resources\app`，macOS 位于 `/Applications/LocalMCP.app/Contents/Resources/app`；开发仓库中的修改需同步至该运行目录（且确认 `%APPDATA%\local-mcp\hot-update` 无旧覆盖层）才会在已安装的桌面实例中生效。
   - **分级同步与生效验证**：
-    1. 同步 `src/`（含 `src/ui/public/` 静态资源与后端模块）至 `<app>/src/`：远程工作台前端静态文件（`app.js` / `styles.css` / `copy.js`）由服务端按磁盘 `mtime` 自动刷新版本哈希，浏览器刷新即可预览；后端 ESM 路由或控制器变更通过 `localmcp_info(action="reload")` 无断连重载生效。
-    2. 同步桌面端界面时先在仓库执行 `npm run desktop:ui`，再将 `desktop/renderer-dist/` 覆盖同步至 `<app>/desktop/renderer-dist/`（清理旧哈希文件），保持主进程与隧道在线完成渲染层预览。
-    3. 同步 `desktop/*.cjs` 与 `desktop/*.ps1` 全量主进程模块（保持 `main.cjs`、`runtime-manager.cjs`、`mac-menu.cjs` 与 `device-icon.cjs` 等跨模块方法签名完整一致）至 `<app>/desktop/` 后，通过独立后台进程延迟平滑重启桌面端（Windows `LocalMCP.exe` / macOS `LocalMCP.app`，以正常可见窗口启动），等待重连完成后访问 `/health`、`/favicon.ico` 及远程工作台页面完成真机核验。
+    1. 全部文件完整落盘复制完成后再触发重载或重启；仅同步 `src/`（含 `src/ui/public/` 静态资源与后端模块）至 `<app>/src/` 时：远程工作台静态文件由服务端按磁盘 `mtime` 自动刷新版本哈希，浏览器刷新即可预览；后端变更通过 `localmcp_info(action="reload")` 无断连重载生效。
+    2. 仅更新桌面端界面时先在仓库执行 `npm run desktop:ui`，再将 `desktop/renderer-dist/` 覆盖同步至 `<app>/desktop/renderer-dist/`（清理旧哈希文件），保持主进程与在线隧道全程在线完成渲染层热刷新预览。
+    3. 修改 `desktop/*.cjs` 与 `desktop/*.ps1` 主进程模块后：完整落盘同步至 `<app>/desktop/`（保持 `main.cjs`、`runtime-manager.cjs`、`mac-menu.cjs` 与 `device-icon.cjs` 等跨模块方法签名完整一致），并通过脱离当前终端进程树的交互桌面会话任务（如 Windows `schtasks /IT`）携带 `--show-window --reconnect-once` 拉起重启（Windows `LocalMCP.exe` / macOS `LocalMCP.app`），等待重连完成后访问 `/health`（确认返回 `200`）、`/favicon.ico` 及远程工作台页面完成真机核验；在在线隧道会话存在且无需验证主进程重启时，保持在线进程持续运行仅完成文件落盘与静态/热重载同步。
 - 本节阅读确认口令：`LOCALMCP_DOC_ACK` 包含 `runtime-sync-ack`
 
 ## 4. 本地开发、配置目录、极速安装与 CLI 运维细则
