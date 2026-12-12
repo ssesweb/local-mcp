@@ -5,9 +5,11 @@ import { childEnvironment } from "../../core/config.js";
 import { isBrowserAppWindow, listAllDesktopWindows, matchDesktopWindow } from "../cua-push.js";
 import { isPidAlive, killProcessTree, resolveCliInvocation } from "../process-utils.js";
 import { sanitizeSensitiveText } from "../store.js";
+import { appendTaskLogEvent, createTaskDiskLogger } from "../task-log.js";
 import { PLATFORM } from "./bin-resolve.js";
 
 const execFileAsync = promisify(execFile);
+const activeSpawnedTaskIds = new Set();
 
 export function createWindowProbeState(engine, { cuaClient } = {}) {
   let cached = { detected: false, title: "", pid: 0, isBrowser: false };
@@ -57,6 +59,8 @@ export function spawnAsyncCli({
   env,
   taskId,
   store,
+  homeDir = "",
+  logDir = "",
   parseLine,
   parseStderr = false,
   wholeDocument = false,
@@ -64,8 +68,9 @@ export function spawnAsyncCli({
   onDone,
 }) {
   const resolved = resolveCliInvocation(bin, args, childEnvironment(env));
+  const resolvedCwd = cwd || process.cwd();
   const child = spawn(resolved.bin, resolved.args, {
-    cwd: cwd || process.cwd(),
+    cwd: resolvedCwd,
     shell: false,
     detached: PLATFORM !== "win32",
     stdio: ["ignore", "pipe", "pipe"],
@@ -79,7 +84,22 @@ export function spawnAsyncCli({
     child.on("error", () => {});
     return child;
   }
-  store.updateTask(taskId, { pid: child.pid || null, status: "working" });
+  const diskLogger = createTaskDiskLogger({
+    taskId,
+    bin: resolved.bin,
+    args: resolved.args,
+    cwd: resolvedCwd,
+    store,
+    homeDir,
+    logDir,
+  });
+  activeSpawnedTaskIds.add(taskId);
+  diskLogger.logStart({ pid: child.pid || null });
+  store.updateTask(taskId, {
+    pid: child.pid || null,
+    status: "working",
+    ...(diskLogger.logPath ? { logPath: diskLogger.logPath } : {}),
+  });
 
   let stdoutBuf = "";
   let stderrBuf = "";
@@ -114,6 +134,7 @@ export function spawnAsyncCli({
     aborted = true;
     clearTimer();
     const msg = sanitizeSensitiveText(state.abortError).trim();
+    diskLogger.logEvent("abort", msg);
     const cur = store.getTask(taskId);
     if (cur && cur.status !== "cancelled") {
       store.updateTask(taskId, {
@@ -121,6 +142,7 @@ export function spawnAsyncCli({
         statusMessage: msg,
         sessionId: state.sessionId || cur.sessionId,
         pid: null,
+        ...(diskLogger.logPath ? { logPath: diskLogger.logPath } : {}),
         error: { code: -32000, message: msg },
       });
     }
@@ -140,6 +162,7 @@ export function spawnAsyncCli({
   }
 
   const handleStdout = (text) => {
+    diskLogger.writeChunk("stdout", text);
     if (aborted) return;
     stdoutBuf += text;
     if (wholeDocument) return;
@@ -159,6 +182,7 @@ export function spawnAsyncCli({
   };
 
   const handleStderr = (text) => {
+    diskLogger.writeChunk("stderr", text);
     if (aborted || !parseStderr || !parseLine) return;
     stderrBuf += text;
     const lines = stderrBuf.split(/\r?\n/);
@@ -171,7 +195,7 @@ export function spawnAsyncCli({
 
   child.stdout?.setEncoding("utf8");
   child.stdout?.on("data", handleStdout);
-  if (parseStderr && parseLine) {
+  if (diskLogger.logPath || (parseStderr && parseLine)) {
     child.stderr?.setEncoding("utf8");
     child.stderr?.on("data", handleStderr);
   } else {
@@ -180,17 +204,22 @@ export function spawnAsyncCli({
 
   child.once("error", (err) => {
     clearTimer();
+    activeSpawnedTaskIds.delete(taskId);
+    diskLogger.logEvent("error", err.message);
     if (aborted) return;
     store.updateTask(taskId, {
       status: "failed",
       statusMessage: err.message,
+      ...(diskLogger.logPath ? { logPath: diskLogger.logPath } : {}),
       error: { code: -32000, message: err.message },
       pid: null,
     });
   });
 
-  child.once("close", (code) => {
+  child.once("close", (code, signal) => {
     clearTimer();
+    diskLogger.logExit({ code, signal });
+    activeSpawnedTaskIds.delete(taskId);
     if (!aborted && stdoutBuf.trim() && parseLine) {
       parseLine(stdoutBuf.trim(), state, "stdout");
     }
@@ -241,6 +270,9 @@ export function spawnAsyncCli({
 
 export function createCliProcessInspector(processLabel) {
   return async function inspect(task) {
+    if (task?.taskId && activeSpawnedTaskIds.has(task.taskId)) {
+      return null;
+    }
     if (task.status === "working" && task.pid && !isPidAlive(task.pid)) {
       return {
         status: "failed",
@@ -253,7 +285,10 @@ export function createCliProcessInspector(processLabel) {
 }
 
 export function createCliProcessCanceller({ remoteStopFromPid = false } = {}) {
-  return async function cancel(task) {
+  return async function cancel(task, reason = "") {
+    if (task?.logPath) {
+      appendTaskLogEvent(task.logPath, "cancel", reason || "Cancelled by caller");
+    }
     const killed = task.pid ? await killProcessTree(task.pid) : false;
     return {
       processKilled: killed,

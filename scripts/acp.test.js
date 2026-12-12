@@ -949,3 +949,175 @@ test("AgentHub supports agent_notify approval and agent_result cancel on ACP tas
   assert.equal(cancelled.ok, true);
   assert.equal(cancelled.task.status, "cancelled");
 });
+
+test("AgentHub ACP queues concurrent same-session dispatches by default, supports interrupt=true, and pushes structured approval inbox notices", async (t) => {
+  const dir = await makeTempWorkspace(t);
+  const workDir = path.join(dir, "proj");
+  const home = path.join(dir, "home");
+  await mkdir(workDir, { recursive: true });
+  await mkdir(home, { recursive: true });
+  await writeFile(path.join(workDir, "sample.txt"), "hello\n", "utf8");
+
+  const mockAgentPath = path.join(dir, "mock-acp-agent.mjs");
+  await writeFile(mockAgentPath, buildMockAcpAgentScript(), "utf8");
+
+  const cfg = createRuntimeConfig({
+    cwd: workDir,
+    env: {
+      ALLOW_AGENTS: "1",
+      ALLOW_WRITES: "1",
+      ALLOW_SHELL: "1",
+      LOCAL_CONTROL_ROOTS: workDir,
+    },
+  });
+
+  let resolveWaitTurn = null;
+  let cancelCount = 0;
+
+  const clientFactory = (opts) => {
+    const client = createAcpClient({
+      ...opts,
+      command: mockAgentPath,
+      args: [],
+      env: { ...process.env, MOCK_ACP_MODE: "full" },
+    });
+    const origPrompt = client.prompt.bind(client);
+    client.prompt = async ({ sessionId, prompt }) => {
+      const text = prompt?.[0]?.text || "";
+      if (text.includes("SLOW_HOLD")) {
+        return await new Promise((resolve, reject) => {
+          resolveWaitTurn = { resolve, reject };
+        });
+      }
+      return await origPrompt({ sessionId, prompt });
+    };
+    const origCancel = client.cancel.bind(client);
+    client.cancel = async (sid) => {
+      cancelCount += 1;
+      if (resolveWaitTurn) {
+        const cur = resolveWaitTurn;
+        resolveWaitTurn = null;
+        cur.resolve({ stopReason: "cancelled", text: "" });
+      }
+      return await origCancel(sid);
+    };
+    return client;
+  };
+
+  const hub = createAgentHub({
+    baseDir: cfg.state.artifactDir,
+    defaultCwd: workDir,
+    getAllowedRoots: () => [workDir],
+    homeDir: home,
+    config: cfg,
+    acpClientFactory: clientFactory,
+  });
+  t.after(async () => {
+    await hub.close();
+  });
+
+  // 1. Dispatch Task 1 holding session busy -> Task 2 queues by default (does NOT cancel Task 1!)
+  const first = await hub.dispatchTask({
+    engine: "kimi",
+    prompt: "SLOW_HOLD turn 1",
+    cwd: workDir,
+    from_agent: "coordinator",
+  });
+  const sid = first.task.sessionId;
+  assert.equal(first.delivery, "direct");
+  assert.equal(first.task.status, "working");
+
+  const second = await hub.dispatchTask({
+    target: `kimi:${sid}`,
+    prompt: "SECOND_TURN after idle",
+    cwd: workDir,
+    from_agent: "coordinator",
+  });
+  assert.equal(second.queued, true);
+  assert.equal(second.delivery, "queue");
+  assert.equal(second.queuePosition, 1);
+  assert.equal(second.blockingTaskId, first.task.taskId);
+  assert.equal(second.task.status, "queued");
+  assert.equal(hub.store.getTask(first.task.taskId).status, "working");
+
+  // Complete Task 1 -> Task 2 auto-drains onto same ACP session & triggers permission pause
+  resolveWaitTurn.resolve({ stopReason: "end_turn", text: "first finished" });
+  resolveWaitTurn = null;
+
+  let secondWaiting = null;
+  for (let i = 0; i < 80; i += 1) {
+    const r = await hub.getOrUpdateResult({ task_id: second.task.taskId, from_agent: "coordinator" });
+    if (r.task.status === "input_required") {
+      secondWaiting = r;
+      break;
+    }
+    await new Promise((res) => setTimeout(res, 40));
+  }
+  assert.ok(secondWaiting, "Queued ACP task should drain after Task 1 finishes and pause for approval");
+  assert.equal(secondWaiting.task.uiStatus, "waiting_approval");
+  assert.ok(secondWaiting.task.inputRequests?.acp_permission?.requestId);
+
+  // agent_list reflects waiting / waiting_approval (NOT idle!)
+  const listed = await hub.listAgents({ engine: "kimi", include_sessions: true });
+  const listedSess = listed.discoveredSessions.find((s) => s.sessionId === sid);
+  assert.equal(listedSess?.status, "waiting");
+  assert.equal(listedSess?.uiStatus, "waiting_approval");
+  assert.equal(listedSess?.waitingApproval, true);
+
+  // Coordinator inbox automatically received structured approval notification (no duplicate spam)
+  const inbox = await hub.notifyOrInbox({ action: "inbox", from_agent: "coordinator", include_read: true });
+  const approvalMsgs = inbox.messages.filter((m) => m.taskId === second.task.taskId && m.delivery === "approval_wait");
+  assert.equal(approvalMsgs.length, 1);
+  assert.match(approvalMsgs[0].content, new RegExp(second.task.taskId));
+  assert.match(approvalMsgs[0].content, new RegExp(secondWaiting.task.inputRequests.acp_permission.requestId));
+  assert.match(approvalMsgs[0].content, /agent_notify/);
+  assert.equal(approvalMsgs[0].meta?.uiStatus, "waiting_approval");
+
+  // Answering via agent_notify without to_agent resolves from task_id and resumes -> completes
+  const resumed = await hub.notifyOrInbox({
+    task_id: second.task.taskId,
+    message: "deny",
+    from_agent: "coordinator",
+  });
+  assert.equal(resumed.ok, true);
+  assert.equal(resumed.resumed, true);
+  for (let i = 0; i < 60; i += 1) {
+    const r = await hub.getOrUpdateResult({ task_id: second.task.taskId });
+    if (r.task.status === "completed") break;
+    await new Promise((res) => setTimeout(res, 40));
+  }
+  assert.equal(hub.store.getTask(second.task.taskId).status, "completed");
+
+  // 2. Explicit interrupt=true preempts an active ACP turn immediately
+  const hold2 = await hub.dispatchTask({
+    target: `kimi:${sid}`,
+    prompt: "SLOW_HOLD urgent target",
+    cwd: workDir,
+    from_agent: "coordinator",
+  });
+  assert.equal(hold2.task.status, "working");
+
+  const preempt = await hub.dispatchTask({
+    target: `kimi:${sid}`,
+    prompt: "URGENT_PREEMPT",
+    cwd: workDir,
+    interrupt: true,
+    from_agent: "coordinator",
+  });
+  assert.equal(preempt.delivery, "push");
+  assert.equal(preempt.interrupted, true);
+  assert.deepEqual(preempt.interruptedTaskIds, [hold2.task.taskId]);
+  assert.equal(hub.store.getTask(hold2.task.taskId).status, "cancelled");
+  assert.ok(cancelCount >= 1);
+
+  for (let i = 0; i < 60; i += 1) {
+    const r = await hub.getOrUpdateResult({ task_id: preempt.task.taskId });
+    if (r.task.status === "input_required") {
+      await hub.notifyOrInbox({ task_id: preempt.task.taskId, message: "deny", from_agent: "coordinator" });
+    } else if (r.task.status === "completed") {
+      break;
+    }
+    await new Promise((res) => setTimeout(res, 40));
+  }
+  assert.equal(hub.store.getTask(preempt.task.taskId).status, "completed");
+});

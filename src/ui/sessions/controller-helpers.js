@@ -65,7 +65,7 @@ export function healAntigravityMisboundTask(agentHub, task) {
 
 export function mapTaskStatusToUi(task) {
   if (!task) return "ready";
-  if (task.status === "working") {
+  if (task.status === "working" || task.status === "queued") {
     if (task.pid && !isPidAlive(task.pid)) return "error";
     return "running";
   }
@@ -298,20 +298,26 @@ export function resolveSessionTaskCalibration(agentHub, scheduleTaskInspectRecon
       (t) =>
         (t.status === "working" || t.status === "input_required") &&
         ((t.pid && isPidAlive(t.pid)) || agentHub.acpManager?.hasTask?.(t.taskId))
-    ) || tasksForKey[0];
+    ) ||
+    tasksForKey.find((t) => t.status === "input_required" || t.status === "working") ||
+    tasksForKey.find((t) => t.status !== "queued") ||
+    tasksForKey[0];
 
   for (const older of tasksForKey) {
     if (older === authTask) continue;
     if (older.status !== "working" && older.status !== "input_required") continue;
+    if (authTask.status === "queued") continue;
+    if (!authTask.interruptedTaskIds?.includes?.(older.taskId) && older.status === "input_required") continue;
     const olderAlive = Boolean((older.pid && isPidAlive(older.pid)) || agentHub.acpManager?.hasTask?.(older.taskId));
     if (!olderAlive) {
       const newerDone = authTask.status === "completed";
-      scheduleTaskInspectReconcile(older, {
-        markDone: newerDone,
-        markCancelled: !newerDone,
-        reason: newerDone ? "Completed by newer session task" : "Superseded by newer session task",
-        summary: authTask.result?.summary || "",
-      });
+      if (newerDone) {
+        scheduleTaskInspectReconcile(older, {
+          markDone: true,
+          reason: "Completed by newer session task",
+          summary: authTask.result?.summary || "",
+        });
+      }
     }
   }
 
@@ -361,7 +367,8 @@ export function resolveSessionTaskCalibration(agentHub, scheduleTaskInspectRecon
         existing && existing._logTerminalDone && existing.status === "ready" && updatedAfterBaseline
       );
       const logStagnantPastTask = Boolean(
-        existing &&
+        authTask.status !== "input_required" &&
+          existing &&
           existing.status === "ready" &&
           diskMtimeMs > 0 &&
           diskMtimeMs <= taskCreatedMs + 1000 &&
@@ -369,8 +376,9 @@ export function resolveSessionTaskCalibration(agentHub, scheduleTaskInspectRecon
       );
       const quietSinceMs = nowMs - Math.max(taskUpdatedMs, diskMtimeMs);
       const staleTimeout =
-        (nowMs - taskUpdatedMs > 10 * 60_000 && !probe?.desktopRunning && Boolean(existing)) ||
-        (Boolean(existing) && quietSinceMs > 30 * 60_000);
+        authTask.status !== "input_required" &&
+        ((nowMs - taskUpdatedMs > 10 * 60_000 && !probe?.desktopRunning && Boolean(existing)) ||
+          (Boolean(existing) && quietSinceMs > 30 * 60_000));
 
       if (completedOnDisk) {
         effStatus = "ready";

@@ -519,10 +519,10 @@ export function createSessionController({ config, agentHub, homeDir = os.homedir
     if (!session) throw new Error("未找到对应会话");
     const engineMeta = engines.find((e) => e.engine === session.engine);
     const supportsLiveConcurrentPush = Boolean(
-      session.engine === "antigravity" || engineMeta?.foregroundPush || engineMeta?.queueSupported
+      session.engine !== "antigravity" && (engineMeta?.foregroundPush || engineMeta?.queueSupported)
     );
 
-    if (forceQueue || (session.status === "running" && !supportsLiveConcurrentPush)) {
+    if (forceQueue || ((session.status === "running" || session.status === "waiting") && !supportsLiveConcurrentPush)) {
       const list = followUpQueues.get(id) || [];
       const entry = {
         id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,

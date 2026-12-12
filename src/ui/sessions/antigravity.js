@@ -55,6 +55,7 @@ export function extractAntigravitySystemUserMessage(e) {
 }
 
 const isRunningToken = (val) => /^(?:running|pending|in_progress)$/i.test(String(val || "").trim());
+const isWaitingToken = (val) => /(?:wait|pending_confirmation|requires_confirmation|pending_approval)/i.test(String(val || "").trim());
 
 const MAX_OUTBOUND_COLLAB_HINTS = 12;
 const ANTIGRAVITY_COLLAB_LINE_RE = /mesh\.mjs|agent_dispatch|agent_notify|agent_result|send_message|invoke_subagent|spawn_agent|send_input|wait_agent|"task"/i;
@@ -259,8 +260,12 @@ function resolveAntigravityStatus(state, mtimeMs) {
       isRunningToken(last?.status) ||
       lastToolCalls.some((tc) => isRunningToken(tc?.status))
   );
+  const hasWaitingToolStep = Boolean(
+    isWaitingToken(last?.status) || lastToolCalls.some((tc) => isWaitingToken(tc?.status))
+  );
   const agTerminalDone = Boolean(
-    last &&
+    !hasWaitingToolStep &&
+      last &&
       (last.type === "TASK_COMPLETE" ||
         (last.type === "PLANNER_RESPONSE" &&
           lastToolCalls.length === 0 &&
@@ -288,6 +293,8 @@ function resolveAntigravityStatus(state, mtimeMs) {
           if (firstQ) state.preview = firstQ.replace(/\s+/g, " ").trim().slice(0, 140);
         }
       }
+    } else if (hasWaitingToolStep && ageMs < 86_400_000) {
+      status = "waiting";
     } else if (ageMs < ACTIVE_MTIME_WINDOW_MS && (!agTerminalDone || hasRunningToolStep)) {
       status = "running";
     }

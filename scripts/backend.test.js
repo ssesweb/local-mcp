@@ -3764,6 +3764,7 @@ test("Antigravity existing-session push prefers agentapi, redacts CSRF, and fall
   assert.ok(!directPush.output.includes("secret-csrf-xyz"));
   assert.ok(directPush.output.includes("[REDACTED]"));
 
+  await hub.getOrUpdateResult({ task_id: first.task.taskId, action: "complete", result_text: "first done" });
   failAgentApi = true;
   const fallback = await hub.dispatchTask({
     target: sessionId,
@@ -11010,6 +11011,7 @@ test("Short session IDs resolve across immediate new_session index, task store, 
   // Poison touchAgent with ag:4312c958 as from_agent to ensure implicit custom/inbox never shadows push routing.
   await callTool("agent_list", { from_agent: "ag:4312c958", include_sessions: false });
 
+  await callTool("agent_result", { task_id: created.structuredContent.task.taskId, action: "complete", result_text: "first done" });
   apiCalls.length = 0;
   const followDispatch = await callTool("agent_dispatch", {
     target: "ag:4312c958",
@@ -11034,6 +11036,7 @@ test("Short session IDs resolve across immediate new_session index, task store, 
   assert.equal(apiCalls.length, 1);
   assert.ok(apiCalls[0].includes(createdUuid));
 
+  await callTool("agent_result", { task_id: followDispatch.structuredContent.task.taskId, action: "complete", result_text: "second done" });
   apiCalls.length = 0;
   const bareFollow = await callTool("agent_dispatch", {
     target: "4312c958",
@@ -11044,6 +11047,7 @@ test("Short session IDs resolve across immediate new_session index, task store, 
   assert.equal(bareFollow.structuredContent.task.sessionId, createdUuid);
   assert.ok(apiCalls[0].includes(createdUuid));
 
+  await callTool("agent_result", { task_id: bareFollow.structuredContent.task.taskId, action: "complete", result_text: "third done" });
   // 2. Across hub reload (fresh in-memory _sessionIndex, still no disk brainDir), task store preserves short-ID resolution;
   //    poisoned legacy tasks with truncated sessionId are ignored.
   hub.store.createTask({ engine: "antigravity", sessionId: "4312c958", title: "legacy poisoned", prompt: "stale" });
@@ -11055,6 +11059,7 @@ test("Short session IDs resolve across immediate new_session index, task store, 
   assert.equal(postReload.isError, undefined);
   assert.equal(postReload.structuredContent.task.sessionId, createdUuid);
   assert.ok(apiCalls[0].includes(createdUuid));
+  await callTool("agent_result", { task_id: postReload.structuredContent.task.taskId, action: "complete", result_text: "fourth done" });
 
   // 3. Disk-only Antigravity folder (without transcript.jsonl), Codex rollout, and DSH session-* dir resolve by short ID.
   await mkdir(path.join(brainDir, diskOnlyUuid), { recursive: true });
@@ -16348,6 +16353,391 @@ test("one-shot post-update backfill digest and zero-nag 7-day ambient pulse", as
     updateState.consumeAmbientPulseNotice({ artifactDir: art3, currentVersion: pkgVer, nowMs: t0 + 30 * dayMs }),
     null
   );
+});
+
+test("Dispatch reliability: Antigravity busy queueing vs interrupt=true, waiting/approval inbox auto-delivery, native queue compat, and headless disk logs", async (t) => {
+  const dir = await realpath(await temporary(t));
+  const homeDir = path.join(dir, "home");
+  const brainDir = path.join(homeDir, ".gemini", "antigravity", "brain");
+  const agSid = randomUUID();
+  const agLog = path.join(brainDir, agSid, ".system_generated", "logs", "transcript.jsonl");
+  await mkdir(path.dirname(agLog), { recursive: true });
+
+  const writeAgTranscript = async (entries, mtimeMs = Date.now()) => {
+    await writeFile(agLog, `${entries.map((e) => JSON.stringify(e)).join("\n")}\n`, "utf8");
+    const dt = new Date(mtimeMs);
+    await utimes(agLog, dt, dt);
+  };
+
+  let agEntries = [
+    { type: "USER_INPUT", content: "old turn" },
+    { type: "PLANNER_RESPONSE", status: "DONE", content: "old reply", tool_calls: [] },
+  ];
+  await writeAgTranscript(agEntries, Date.now() - 60_000);
+
+  let agMetaRunning = false;
+  const agSentPrompts = [];
+  const agCancelCalls = [];
+  const agAdapter = createAntigravityAdapter({
+    findLsExe: () => "language_server_mock",
+    findAgyCli: () => "",
+    findActiveHub: () => ({ pid: process.pid, httpPort: 54555, csrfToken: "csrf-rel" }),
+    brainDir,
+    homeDir,
+    execAgentApi: async (_file, args) => {
+      if (args[1] === "get-conversation-metadata") {
+        return { stdout: JSON.stringify({ running: agMetaRunning }), stderr: "" };
+      }
+      if (args[1] === "send-message") {
+        agSentPrompts.push(args[args.length - 1]);
+        return { stdout: "sent ok", stderr: "" };
+      }
+      return { stdout: "ok", stderr: "" };
+    },
+    fetchImpl: async (url) => {
+      if (url.includes("CancelCascade")) {
+        agCancelCalls.push(url);
+        return { ok: true, text: async () => "{}" };
+      }
+      return { ok: true, text: async () => "{}" };
+    },
+  });
+
+  // Mock headless CLI provider spawning real Node child process (supports live streaming log + mid-run cancel)
+  const fakeCliScript = path.join(dir, "fake-claude-cli.cjs");
+  await writeFile(
+    fakeCliScript,
+    [
+      "const fs = require('node:fs');",
+      "const prompt = process.argv[process.argv.length - 1] || '';",
+      "console.log(JSON.stringify({ session_id: 'cl-live-1', type: 'assistant', message: { content: [{ type: 'text', text: 'streamed:' + prompt }] } }));",
+      "console.error('diag-stderr secret-key=shhh123');",
+      "if (prompt.includes('HOLD_FOR_CANCEL')) {",
+      "  setInterval(() => { console.log('tick-line'); }, 40);",
+      "} else if (prompt.includes('FAIL_NOW')) {",
+      "  console.error('boom failure line');",
+      "  process.exit(9);",
+      "} else {",
+      "  console.log(JSON.stringify({ type: 'result', result: 'cli-done:' + prompt }));",
+      "}",
+    ].join("\n"),
+    "utf8"
+  );
+  const claudeAdapter = createClaudeAdapter({
+    findBin: () => process.execPath,
+    homeDir,
+    env: {},
+    authStatusFn: () => ({ loggedIn: true }),
+    inboxRoot: path.join(dir, "claude-inbox-empty"),
+  });
+  // Wrap claudeAdapter.dispatch to pass fakeCliScript cleanly through real spawnAsyncCli
+  const origClaudeDispatch = claudeAdapter.dispatch.bind(claudeAdapter);
+  const wrappedClaude = {
+    ...claudeAdapter,
+    async dispatch(opts) {
+      const child = (await import("../src/agents/providers/cli-runner.js")).spawnAsyncCli({
+        bin: process.execPath,
+        args: [fakeCliScript, "--prompt", opts.prompt],
+        cwd: opts.cwd,
+        taskId: opts.taskId,
+        store: opts.store,
+        parseLine: (await import("../src/agents/providers/claude.js")).parseClaudeLine,
+        parseStderr: true,
+      });
+      return {
+        pid: child.pid || null,
+        status: "working",
+        statusMessage: "Claude mock headless started",
+        remoteStopSupported: true,
+        transport: "claude_cli",
+        foregroundVisible: false,
+      };
+    },
+    async pushMessage(opts) {
+      return await this.dispatch({ ...opts, prompt: opts.message });
+    },
+  };
+  assert.ok(typeof origClaudeDispatch === "function");
+
+  // Mock DSH HTTP RPC server supporting queue + pendingInput approval pause
+  const dshHome = path.join(dir, ".dsh");
+  await mkdir(dshHome, { recursive: true });
+  const secretBytes = Buffer.alloc(32, 0x3a);
+  const b64u = (buf) => Buffer.from(buf).toString("base64").replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/g, "");
+  await writeFile(
+    path.join(dshHome, ".credentials.yaml"),
+    `version: 1\nrecords:\n  client-connection/browser-session:\n    kind: grant\n    payload:\n      version: 1\n      secret: ${b64u(secretBytes)}\n`,
+    "utf8"
+  );
+  let dshRunning = true;
+  let dshPendingInput = [];
+  const dshPrompts = [];
+  const dshServer = createHttpServer(async (req, res) => {
+    const chunks = [];
+    for await (const ch of req) chunks.push(ch);
+    const envBody = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    const method = req.url.replace(/^\/api\//, "");
+    const reply = (value) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ type: "server-response", rpcId: envBody.rpcId, result: { ok: true, value } }));
+    };
+    if (method === "session/list") return reply({ items: [{ sessionId: "session-cccccccc-1111-2222-3333-444444444444", blank: false }] });
+    if (method === "workspace/create") return reply({ workspace: { workspaceId: "ws-dsh-1", path: dir } });
+    if (method === "session/create") return reply({ sessionId: "session-cccccccc-1111-2222-3333-444444444444" });
+    if (method === "session/prompt") {
+      dshPrompts.push(envBody.payload?.args?.request);
+      return reply({ accepted: true });
+    }
+    if (method === "session/state") {
+      return reply({ cursor: 1, active: true, running: dshRunning, queue: [], pendingInput: dshPendingInput });
+    }
+    if (method === "session/events") {
+      return reply({
+        records: [
+          {
+            type: "approval/asked",
+            data: { id: "dsh-req-42", toolName: "bash", command: "npm run deploy", reason: "Confirm deploy" },
+          },
+          { type: "assistant/message", message: { role: "assistant", content: [{ type: "text", text: "DSH finished" }] } },
+        ],
+      });
+    }
+    if (method === "session/cancel") {
+      dshRunning = false;
+      dshPendingInput = [];
+      return reply({ accepted: true });
+    }
+    res.writeHead(404);
+    res.end("nf");
+  });
+  await new Promise((r) => dshServer.listen(0, "127.0.0.1", r));
+  t.after(() => new Promise((r) => dshServer.close(r)));
+  const dshAdapter = createDshAdapter({
+    findBin: () => "",
+    dshHome,
+    homeDir,
+    serverUrls: [`http://127.0.0.1:${dshServer.address().port}`],
+  });
+  await dshAdapter.refreshProbe();
+
+  const hub = createAgentHub({
+    baseDir: path.join(dir, "hub"),
+    defaultCwd: dir,
+    homeDir,
+    providers: new Map([
+      ["antigravity", agAdapter],
+      ["claude", wrappedClaude],
+      ["dsh", dshAdapter],
+    ]),
+  });
+  t.after(() => hub.close());
+
+  // --- 1. Antigravity same-session busy queueing + auto-drain ---
+  agMetaRunning = false;
+  const agTask1 = await hub.dispatchTask({
+    target: `antigravity:${agSid}`,
+    prompt: "step 1",
+    from_agent: "coordinator",
+  });
+  assert.equal(agTask1.delivery, "push");
+  assert.equal(agTask1.task.status, "working");
+  assert.equal(agSentPrompts.length, 1);
+  agMetaRunning = true;
+
+  const agTask2 = await hub.dispatchTask({
+    target: `ag:${agSid.slice(0, 8)}`,
+    prompt: "step 2 should queue",
+    from_agent: "coordinator",
+  });
+  assert.equal(agTask2.delivery, "queue");
+  assert.equal(agTask2.queued, true);
+  assert.equal(agTask2.queuePosition, 1);
+  assert.equal(agTask2.blockingTaskId, agTask1.task.taskId);
+  assert.equal(agTask2.task.status, "queued");
+  // Critical: Task 1 must NOT be silently cancelled, and prompt 2 must NOT have been pushed yet!
+  assert.equal(hub.store.getTask(agTask1.task.taskId).status, "working");
+  assert.equal(agSentPrompts.length, 1);
+
+  // Even after reconcileStaleTasks(atStartup: false), Task 1 remains working (no silent cancelled preemption!)
+  hub.reconcileStaleTasks({ atStartup: false });
+  assert.equal(hub.store.getTask(agTask1.task.taskId).status, "working");
+  assert.equal(hub.store.getTask(agTask2.task.taskId).status, "queued");
+
+  // Complete Turn 1 on disk + mark metadata idle -> polling/monitor auto-drains Task 2!
+  agMetaRunning = false;
+  agEntries.push({ type: "USER_INPUT", content: "step 1" });
+  agEntries.push({ type: "PLANNER_RESPONSE", status: "DONE", content: "step 1 reply", tool_calls: [] });
+  await writeAgTranscript(agEntries, Date.now() + 100);
+
+  for (let i = 0; i < 40; i += 1) {
+    const r = await hub.getOrUpdateResult({ task_id: agTask2.task.taskId });
+    if (r.task.status === "working" && agSentPrompts.length === 2) break;
+    await new Promise((res) => setTimeout(res, 50));
+  }
+  assert.equal(hub.store.getTask(agTask1.task.taskId).status, "completed");
+  assert.equal(agSentPrompts.length, 2);
+  assert.match(agSentPrompts[1], /step 2 should queue/);
+  assert.equal(hub.store.getTask(agTask2.task.taskId).status, "working");
+
+  // --- 2. Explicit interrupt=true cancels active Task 2 and runs Task 3 immediately ---
+  const agTask3 = await hub.dispatchTask({
+    target: `antigravity:${agSid}`,
+    prompt: "urgent interrupt step 3",
+    interrupt: true,
+    from_agent: "coordinator",
+  });
+  assert.equal(agTask3.delivery, "push");
+  assert.equal(agTask3.interrupted, true);
+  assert.deepEqual(agTask3.interruptedTaskIds, [agTask2.task.taskId]);
+  assert.equal(hub.store.getTask(agTask2.task.taskId).status, "cancelled");
+  assert.ok(agCancelCalls.length >= 1);
+  assert.equal(agSentPrompts.length, 3);
+
+  // Clean up Task 3 into ask_question input_required -> verifies inbox auto-delivery & non-idle status!
+  agEntries.push({
+    type: "CORTEX_STEP_TYPE_ASK_QUESTION",
+    id: "ag-ask-77",
+    status: "WAITING_FOR_USER",
+    content: "Should I apply migration?",
+    args: { questions: [{ question: "Should I apply migration?" }] },
+  });
+  await writeAgTranscript(agEntries, Date.now() + 250_000);
+  const agWaitingPoll = await hub.getOrUpdateResult({ task_id: agTask3.task.taskId, from_agent: "coordinator" });
+  assert.equal(agWaitingPoll.task.status, "input_required");
+  assert.equal(agWaitingPoll.task.uiStatus, "waiting");
+  assert.ok(agWaitingPoll.inboxPiggyback?.unreadCount >= 1);
+  const agListed = await hub.listAgents({ engine: "antigravity", include_sessions: true });
+  assert.equal(agListed.discoveredSessions.find((s) => s.sessionId === agSid)?.status, "waiting");
+
+  // --- 3. External busy detection (no active LocalMCP task) & auto-drain ---
+  await hub.getOrUpdateResult({ task_id: agTask3.task.taskId, action: "complete", result_text: "done" });
+  agMetaRunning = true;
+  const extQueued = await hub.dispatchTask({
+    target: `antigravity:${agSid}`,
+    prompt: "wait for external busy turn",
+    wait_seconds: 1,
+  });
+  assert.equal(extQueued.delivery, "queue");
+  assert.equal(extQueued.queued, true);
+  agMetaRunning = false;
+  await hub.getOrUpdateResult({ task_id: extQueued.task.taskId, action: "cancel" });
+
+  // --- 4. DSH waiting for approval auto-notifies coordinator + armed mesh-inbox & preserves native queue when running ---
+  const coordMeshDir = path.join(homeDir, ".local-mcp", "mesh-inbox", "claude", "coord-mesh-1");
+  await mkdir(path.join(coordMeshDir, "inbox"), { recursive: true });
+  await mkdir(path.join(coordMeshDir, "received"), { recursive: true });
+  await writeFile(
+    path.join(coordMeshDir, "armed.json"),
+    JSON.stringify({ v: 1, engine: "claude", session: "coord-mesh-1", pid: process.pid, heartbeatAt: Date.now() }),
+    "utf8"
+  );
+
+  const dshT1 = await hub.dispatchTask({
+    target: "dsh:session-cccccccc-1111-2222-3333-444444444444",
+    prompt: "run dsh task 1",
+    from_agent: "coordinator",
+    reply_to: "claude:coord-mesh-1",
+  });
+  assert.equal(dshT1.delivery, "push");
+  assert.equal(dshT1.transport, "dsh_http");
+
+  // While running (not input_required), DSH HTTP native queue works without cancelling T1
+  const dshNativeQ = await hub.dispatchTask({
+    target: "dsh:session-cccccccc-1111-2222-3333-444444444444",
+    prompt: "native dsh queued turn",
+    from_agent: "coordinator",
+  });
+  assert.equal(dshNativeQ.delivery, "push");
+  assert.equal(dshPrompts.length, 2);
+  assert.equal(hub.store.getTask(dshT1.task.taskId).status, "working");
+
+  // Now DSH enters waiting for approval (string fallback + approval/asked from session/events)
+  dshPendingInput = ["approval"];
+  const dshPoll = await hub.getOrUpdateResult({ task_id: dshT1.task.taskId, from_agent: "coordinator" });
+  assert.equal(dshPoll.task.status, "input_required");
+  assert.equal(dshPoll.task.uiStatus, "waiting_approval");
+  assert.equal(dshPoll.task.inputRequests?.dsh_approval?.requestId, "dsh-req-42");
+
+  // While waiting approval, a new dispatch MUST queue behind in Hub rather than firing over approval!
+  const dshBlockedQ = await hub.dispatchTask({
+    target: "dsh:session-cccccccc-1111-2222-3333-444444444444",
+    prompt: "wait behind approval",
+    from_agent: "coordinator",
+  });
+  assert.equal(dshBlockedQ.delivery, "queue");
+  assert.equal(dshBlockedQ.queued, true);
+
+  const coordInbox = await hub.notifyOrInbox({ action: "inbox", from_agent: "coordinator", include_read: true });
+  const dshAlert = coordInbox.messages.find((m) => m.taskId === dshT1.task.taskId && m.delivery === "approval_wait");
+  assert.ok(dshAlert, "DSH approval should auto-deliver structured message to coordinator inbox");
+  assert.match(dshAlert.content, /dsh-req-42/);
+  assert.match(dshAlert.content, /npm run deploy/);
+  assert.match(dshAlert.content, /agent_notify/);
+  // Also delivered atomically into armed claude mesh-inbox directory
+  const { readdirSync: readDirSyncLocal } = await import("node:fs");
+  let meshFiles = [];
+  for (let i = 0; i < 30; i += 1) {
+    meshFiles = readDirSyncLocal(path.join(coordMeshDir, "inbox")).filter((f) => f.endsWith(".json"));
+    if (meshFiles.length > 0) break;
+    await new Promise((res) => setTimeout(res, 20));
+  }
+  assert.equal(meshFiles.length, 1);
+  const meshEnv = JSON.parse(await readFile(path.join(coordMeshDir, "inbox", meshFiles[0]), "utf8"));
+  assert.match(meshEnv.body, /dsh-req-42/);
+  assert.match(meshEnv.body, /npm run deploy/);
+  await hub.getOrUpdateResult({ task_id: dshBlockedQ.task.taskId, action: "cancel" });
+  dshPendingInput = [];
+  dshRunning = false;
+  await hub.getOrUpdateResult({ task_id: dshT1.task.taskId, action: "complete", result_text: "ok" });
+  await hub.getOrUpdateResult({ task_id: dshNativeQ.task.taskId, action: "complete", result_text: "ok" });
+
+  // --- 5. Headless CLI task streaming log + logPath + logTail on cancel and failure ---
+  const cliHold = await hub.dispatchTask({
+    engine: "claude",
+    prompt: "HOLD_FOR_CANCEL",
+    cwd: dir,
+    headless: true,
+    from_agent: "coordinator",
+  });
+  assert.ok(cliHold.task.logPath);
+  assert.ok(cliHold.task.logPath.endsWith(`${cliHold.task.taskId}.log`));
+  for (let i = 0; i < 60; i += 1) {
+    const txt = existsSync(cliHold.task.logPath) ? await readFile(cliHold.task.logPath, "utf8") : "";
+    if (txt.includes("tick-line") && txt.includes("[stderr]")) break;
+    await new Promise((res) => setTimeout(res, 30));
+  }
+  const cancelledCli = await hub.getOrUpdateResult({
+    task_id: cliHold.task.taskId,
+    action: "cancel",
+    message: "stop mid-run",
+  });
+  assert.equal(cancelledCli.task.status, "cancelled");
+  assert.equal(cancelledCli.logPath, cliHold.task.logPath);
+  assert.match(cancelledCli.logTail || "", /tick-line/);
+  assert.match(cancelledCli.logTail || "", /\[cancel\] stop mid-run/);
+  assert.ok(!(await readFile(cliHold.task.logPath, "utf8")).includes("shhh123"));
+
+  const cliFail = await hub.dispatchTask({
+    engine: "claude",
+    prompt: "FAIL_NOW",
+    cwd: dir,
+    headless: true,
+    from_agent: "coordinator",
+  });
+  let failedRes = null;
+  for (let i = 0; i < 60; i += 1) {
+    const r = await hub.getOrUpdateResult({ task_id: cliFail.task.taskId });
+    if (r.task.status === "failed") {
+      failedRes = r;
+      break;
+    }
+    await new Promise((res) => setTimeout(res, 30));
+  }
+  assert.ok(failedRes, "Failing CLI task should transition to failed");
+  assert.equal(failedRes.logPath, cliFail.task.logPath);
+  assert.equal(failedRes.task.logPath, cliFail.task.logPath);
+  assert.match(failedRes.logTail || "", /boom failure line/);
+  assert.match(failedRes.logTail || "", /\[exit\] code=9/);
 });
 
 

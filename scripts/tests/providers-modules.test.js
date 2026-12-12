@@ -1133,3 +1133,90 @@ test("ZCode app-server overlay bridging, SQLite session lookup, tasks-index sync
     verifyDb.close();
   }
 });
+
+test("spawnAsyncCli and zcode app-server stream redacted logs to ~/.local-mcp/logs/tasks/<taskId>.log in real time and readTaskLogTail captures exit/cancel tails", async (t) => {
+  const { readTaskLogTail, resolveTaskLogPath } = await import("../../src/agents/task-log.js");
+  const { AgentStore } = await import("../../src/agents/store.js");
+  const { existsSync, readFileSync, rmSync, writeFileSync } = await import("node:fs");
+
+  const tempRoot = await makeTempDir(t);
+  const homeDir = path.join(tempRoot, "home");
+  const store = new AgentStore(path.join(tempRoot, "hub"), { homeDir });
+  const task = store.createTask({
+    engine: "codex",
+    prompt: "stream test",
+    cwd: tempRoot,
+    status: "working",
+  });
+  const expectedLogPath = path.join(homeDir, ".local-mcp", "logs", "tasks", `${task.taskId}.log`);
+  assert.equal(resolveTaskLogPath({ taskId: task.taskId, store }), expectedLogPath);
+
+  const markerFile = path.join(tempRoot, "started.flag");
+  const scriptPath = path.join(tempRoot, "stream-worker.cjs");
+  writeFileSync(
+    scriptPath,
+    [
+      "const fs = require('node:fs');",
+      `const marker = ${JSON.stringify(markerFile)};`,
+      "console.log(JSON.stringify({ thread_id: 'thr_log_1', message: 'working chunk' }));",
+      "console.error('stderr token=Bearer topsecret12345 sk-abc1234567890123456');",
+      "fs.writeFileSync(marker, '1');",
+      "setTimeout(() => { console.log('final out line'); process.exit(42); }, 150);",
+    ].join("\n"),
+    "utf8"
+  );
+
+  let exitPromiseResolve;
+  const exitPromise = new Promise((r) => {
+    exitPromiseResolve = r;
+  });
+
+  const child = spawnAsyncCli({
+    bin: process.execPath,
+    args: [scriptPath, "--api-key=secret-cli-val"],
+    cwd: tempRoot,
+    taskId: task.taskId,
+    store,
+    onDone: (code) => exitPromiseResolve(code),
+  });
+  assert.ok(child.pid > 0);
+
+  // Wait until child wrote live output & marker WHILE STILL RUNNING -> verify log already streamed to disk!
+  for (let i = 0; i < 60; i += 1) {
+    if (existsSync(markerFile) && existsSync(expectedLogPath)) {
+      const midText = readFileSync(expectedLogPath, "utf8");
+      if (midText.includes("working chunk") && midText.includes("[stderr]")) break;
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+
+  const storedDuringRun = store.getTask(task.taskId);
+  assert.equal(storedDuringRun.logPath, expectedLogPath);
+  const liveDiskContent = readFileSync(expectedLogPath, "utf8");
+  assert.match(liveDiskContent, /\[start\]/);
+  assert.match(liveDiskContent, /\[cmd\]/);
+  assert.match(liveDiskContent, /--api-key=\[REDACTED\]/);
+  assert.match(liveDiskContent, /\[stdout\].*working chunk/);
+  assert.match(liveDiskContent, /\[stderr\] stderr token=/);
+  assert.ok(!liveDiskContent.includes("topsecret12345"));
+  assert.ok(!liveDiskContent.includes("sk-abc1234567890123456"));
+  assert.ok(!liveDiskContent.includes("secret-cli-val"));
+
+  const exitCode = await exitPromise;
+  assert.equal(exitCode, 42);
+  const finalTask = store.getTask(task.taskId);
+  assert.equal(finalTask.status, "failed");
+  assert.equal(finalTask.logPath, expectedLogPath);
+  const finalDiskContent = readFileSync(expectedLogPath, "utf8");
+  assert.match(finalDiskContent, /\[exit\] code=42/);
+
+  const tail = readTaskLogTail(expectedLogPath, { maxLines: 4 });
+  assert.match(tail, /final out line/);
+  assert.match(tail, /\[exit\] code=42/);
+
+  t.after(() => {
+    try {
+      rmSync(tempRoot, { recursive: true, force: true });
+    } catch {}
+  });
+});

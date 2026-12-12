@@ -313,6 +313,20 @@ export class AcpTaskManager {
     return Boolean(run?.pendingPermission);
   }
 
+  isSessionBusy(sessionId) {
+    const cleanSid = String(sessionId || "").trim();
+    if (!cleanSid) return false;
+    for (const run of this.taskRuns.values()) {
+      if (
+        (run.sessionId === cleanSid || run.acpSessionId === cleanSid) &&
+        (run.status === "working" || run.status === "input_required")
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   _emitChange(payload = {}) {
     try {
       if (typeof this.hub?.emitChange === "function") {
@@ -905,16 +919,23 @@ export class AcpTaskManager {
       this._emitChange({ type: "task_updated", taskId, status: "input_required", pendingPermission: pending });
 
       const currentTask = this.hub.store.getTask(taskId);
-      const notifyTarget = currentTask?.replyTo || currentTask?.fromAgent;
-      if (notifyTarget && notifyTarget !== "web-ui" && !run.permissionAlertedIds.has(pending.requestId)) {
+      if (currentTask && !run.permissionAlertedIds.has(pending.requestId)) {
         run.permissionAlertedIds.add(pending.requestId);
         try {
-          this.hub.store.enqueueMessage({
-            toAgent: notifyTarget,
-            fromAgent: currentTask.targetAgent || spec.engine,
-            taskId,
-            message: `[LocalMCP][等待授权] 任务 ${taskId} (${spec.engine}) 请求授权：${pending.title}。可执行 options: ${pending.options.map((o) => o.optionId).join(", ")}。请调用 agent_notify(task_id="${taskId}", message="allow"|"deny"|"<optionId>") 回复。`,
-          });
+          if (typeof this.hub.deliverApprovalNotification === "function") {
+            this.hub.deliverApprovalNotification(currentTask, { source: "acp", approval: pending });
+          } else {
+            const notifyTarget = currentTask?.replyTo || currentTask?.fromAgent;
+            if (notifyTarget && notifyTarget !== "web-ui") {
+              this.hub.store.enqueueMessage({
+                toAgent: notifyTarget,
+                fromAgent: currentTask.targetAgent || spec.engine,
+                taskId,
+                title: `[等待审批] ACP 任务 ${taskId}`,
+                content: `[LocalMCP][等待授权] 任务 ${taskId} (${spec.engine}) 请求授权：${pending.title}。requestId=${pending.requestId}。可执行 options: ${pending.options.map((o) => o.optionId).join(", ")}。请调用 agent_notify(task_id="${taskId}", message="allow"|"deny"|"<optionId>") 回复。`,
+              });
+            }
+          }
         } catch {}
       }
 

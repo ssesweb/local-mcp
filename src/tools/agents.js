@@ -130,6 +130,7 @@ export function createAgentTools({ config, auth, agentHub }) {
           create_project: { type: "boolean" },
           git_init: { type: "boolean" },
           new_session: { type: "boolean" },
+          interrupt: { type: "boolean" },
           title: { type: "string" },
           model: { type: "string" },
           profile: { type: "string" },

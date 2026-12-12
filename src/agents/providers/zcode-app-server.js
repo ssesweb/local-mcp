@@ -17,6 +17,7 @@ import path from "node:path";
 import { childEnvironment } from "../../core/config.js";
 import { killProcessTree, resolveCliInvocation } from "../process-utils.js";
 import { sanitizeSensitiveText } from "../store.js";
+import { createTaskDiskLogger } from "../task-log.js";
 import { PLATFORM } from "./bin-resolve.js";
 
 const require = createRequire(import.meta.url);
@@ -946,7 +947,9 @@ export function syncZCodeTasksIndex({
       const wsCandidates = [effectiveWsPath];
       if (existsSync(effectiveWsPath)) {
         const realWs = realpathSync(effectiveWsPath);
-        if (realWs && realWs !== effectiveWsPath) wsCandidates.push(realWs);
+        if (realWs && !wsCandidates.includes(realWs)) wsCandidates.push(realWs);
+        const nativeWs = realpathSync.native?.(effectiveWsPath);
+        if (nativeWs && !wsCandidates.includes(nativeWs)) wsCandidates.push(nativeWs);
       }
       const projStmt = db.prepare("SELECT project_id FROM project_roots WHERE root_path = ? LIMIT 1");
       for (const candidate of wsCandidates) {
@@ -954,6 +957,19 @@ export function syncZCodeTasksIndex({
         if (projRow?.project_id) {
           projectId = String(projRow.project_id);
           break;
+        }
+      }
+      if (!projectId && PLATFORM === "win32") {
+        const normSet = new Set(wsCandidates.map((c) => c.toLowerCase()));
+        const rows = db.prepare("SELECT project_id, root_path FROM project_roots").all();
+        for (const r of rows) {
+          const rp = String(r?.root_path || "").trim();
+          if (!rp) continue;
+          const nativeRp = existsSync(rp) ? realpathSync.native?.(rp) || rp : rp;
+          if (normSet.has(rp.toLowerCase()) || normSet.has(nativeRp.toLowerCase())) {
+            projectId = String(r.project_id);
+            break;
+          }
         }
       }
     } catch {}
@@ -1122,15 +1138,32 @@ export function runZCodeAppServerTurn({
   const args = ["app-server", "--stdio"];
   if (surface) args.push("--surface", surface);
 
+  const spawnCwd = existsSync(effectiveWsPath) ? effectiveWsPath : process.cwd();
   const resolved = resolveCliInvocation(bin, args, childEnvironment(env));
   const child = spawn(resolved.bin, resolved.args, {
-    cwd: existsSync(effectiveWsPath) ? effectiveWsPath : process.cwd(),
+    cwd: spawnCwd,
     shell: false,
     detached: PLATFORM !== "win32",
     stdio: ["pipe", "pipe", "pipe"],
     windowsHide: true,
     env: resolved.env,
   });
+
+  const diskLogger =
+    taskId && store
+      ? createTaskDiskLogger({
+          taskId,
+          bin: resolved.bin,
+          args: resolved.args,
+          cwd: spawnCwd,
+          store,
+          homeDir,
+          transport: "zcode_app_server",
+        })
+      : null;
+  if (diskLogger) {
+    diskLogger.logStart({ pid: child.pid || null });
+  }
 
   const isResume = Boolean(String(sessionId || "").trim());
   const initialSessionId = isResume ? String(sessionId).trim() : String(createSessionId || generateZCodeSessionId()).trim();
@@ -1139,6 +1172,7 @@ export function runZCodeAppServerTurn({
       pid: child.pid || null,
       status: "working",
       ...(initialSessionId ? { sessionId: initialSessionId } : {}),
+      ...(diskLogger?.logPath ? { logPath: diskLogger.logPath } : {}),
     });
   }
 
@@ -1297,6 +1331,7 @@ export function runZCodeAppServerTurn({
 
   child.stdout?.setEncoding("utf8");
   child.stdout?.on("data", (chunk) => {
+    diskLogger?.writeChunk("stdout", chunk);
     stdoutBuf += chunk;
     const lines = stdoutBuf.split(/\r?\n/);
     stdoutBuf = lines.pop() ?? "";
@@ -1311,11 +1346,13 @@ export function runZCodeAppServerTurn({
 
   child.stderr?.setEncoding("utf8");
   child.stderr?.on("data", (chunk) => {
+    diskLogger?.writeChunk("stderr", chunk);
     stderrTail = `${stderrTail}${chunk}`.slice(-2000);
   });
 
   const closePromise = new Promise((resolve) => {
-    child.once("close", (code) => {
+    child.once("close", (code, signal) => {
+      diskLogger?.logExit({ code, signal });
       if (stdoutBuf.trim()) {
         try {
           handleMessage(JSON.parse(stdoutBuf.trim()));
@@ -1339,6 +1376,7 @@ export function runZCodeAppServerTurn({
   });
 
   child.once("error", (err) => {
+    diskLogger?.logEvent("error", err.message);
     rejectAllPending(err);
     if (!turnOutcome) {
       turnOutcome = { ok: false, error: err.message };
@@ -1420,6 +1458,7 @@ export function runZCodeAppServerTurn({
       });
     } else {
       const msg = cleanError || "ZCode app-server turn failed";
+      diskLogger?.logEvent("failed", msg);
       store.updateTask(taskId, {
         status: "failed",
         statusMessage: msg,

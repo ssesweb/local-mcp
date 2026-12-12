@@ -149,8 +149,8 @@ export function resolveElectronNodeExecPath(
   const [, appBundle, binName] = m;
   if (/Helper$/i.test(binName)) return raw;
   const helperCandidates = [
-    path.join(appBundle, "Contents", "Frameworks", `${binName} Helper.app`, "Contents", "MacOS", `${binName} Helper`),
-    path.join(appBundle, "Contents", "Frameworks", "Electron Helper.app", "Contents", "MacOS", "Electron Helper"),
+    path.posix.join(appBundle, "Contents", "Frameworks", `${binName} Helper.app`, "Contents", "MacOS", `${binName} Helper`),
+    path.posix.join(appBundle, "Contents", "Frameworks", "Electron Helper.app", "Contents", "MacOS", "Electron Helper"),
   ];
   for (const candidate of helperCandidates) {
     if (existsSyncFn(candidate)) return candidate;

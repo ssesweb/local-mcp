@@ -19,6 +19,7 @@ import {
   findBundledDshCandidates,
   guardMacAppQuarantine,
 } from "./bin-resolve.js";
+import { appendTaskLogEvent } from "../task-log.js";
 import {
   createWindowProbeState,
   formatCuaDispatchResult,
@@ -247,6 +248,47 @@ export function parseDshLine(line, state) {
   } catch {
     // Non-JSON line.
   }
+}
+
+function buildDshApprovalRequest(pendingList = [], records = []) {
+  const first = pendingList[0];
+  const obj = first && typeof first === "object" ? first : null;
+  let requestId = String(obj?.requestId || obj?.id || obj?.approvalId || obj?.callId || "").trim();
+  let toolName = String(obj?.toolName || obj?.tool || obj?.name || "").trim();
+  let command = String(obj?.command || obj?.cmd || obj?.arguments?.command || obj?.arguments?.CommandLine || "").trim();
+  let reason = String(obj?.reason || obj?.message || obj?.prompt || obj?.question || obj?.title || "").trim();
+  const options = Array.isArray(obj?.options)
+    ? obj.options.map((o) => (typeof o === "string" ? o : String(o?.optionId || o?.id || o?.label || ""))).filter(Boolean)
+    : [];
+
+  if (Array.isArray(records) && (!requestId || !toolName || !command || !reason)) {
+    for (let i = records.length - 1; i >= 0; i -= 1) {
+      const rec = records[i];
+      if (rec?.type === "approval/asked" && rec.data) {
+        if (!requestId) requestId = String(rec.data.id || rec.data.callId || rec.data.requestId || "").trim();
+        if (!toolName) toolName = String(rec.data.toolName || "").trim();
+        if (!command) command = String(rec.data.command || rec.data.cmd || rec.data.arguments?.command || "").trim();
+        if (!reason) reason = String(rec.data.reason || rec.data.message || "").trim();
+        break;
+      }
+    }
+  }
+
+  const label = typeof first === "string" ? first.trim() : "";
+  const summaryParts = [
+    toolName || (label && label !== "approval" ? label : ""),
+    command || reason,
+  ].filter(Boolean);
+  const summary = summaryParts.join(": ") || "DSH waiting for approval or user answer";
+  return {
+    ...(requestId ? { requestId } : {}),
+    kind: String(obj?.kind || obj?.type || (toolName || command ? "approval" : "input")).trim() || "approval",
+    ...(toolName ? { toolName } : {}),
+    ...(command ? { command } : {}),
+    summary: summary.slice(0, 400),
+    ...(options.length > 0 ? { options } : {}),
+    pendingCount: pendingList.length,
+  };
 }
 
 export function createDshAdapter({
@@ -623,9 +665,24 @@ export function createDshAdapter({
               runFetch
             );
             if (Array.isArray(st?.pendingInput) && st.pendingInput.length > 0) {
+              let records = [];
+              const first = st.pendingInput[0];
+              if (!first || typeof first !== "object" || (!first.command && !first.reason && !first.toolName)) {
+                try {
+                  const page = await callDshRpc(
+                    server,
+                    "session/events",
+                    { request: { address: { kind: "session", sessionId: task.sessionId }, maxMessages: 6 } },
+                    runFetch
+                  );
+                  records = Array.isArray(page?.records) ? page.records : [];
+                } catch {}
+              }
+              const dshApproval = buildDshApprovalRequest(st.pendingInput, records);
               return {
                 status: "input_required",
-                statusMessage: "DSH waiting for approval or user answer",
+                statusMessage: dshApproval.summary || "DSH waiting for approval or user answer",
+                inputRequests: { dsh_approval: dshApproval },
               };
             }
             if (st && !st.running && (!Array.isArray(st.queue) || st.queue.length === 0)) {
@@ -674,7 +731,29 @@ export function createDshAdapter({
       }
       return null;
     },
-    async cancel(task) {
+    async getSessionStatus(sessionId) {
+      const cleanSid = String(sessionId || "").trim();
+      if (!cleanSid) return { status: "idle", busy: false, waiting: false };
+      const server = await probeDshServer();
+      if (!server) return { status: "idle", busy: false, waiting: false };
+      try {
+        const canonicalId = findDshSessionCanonicalId(cleanSid, resolvedDshHome, []);
+        const st = await callDshRpc(server, "session/state", { request: { sessionId: canonicalId || cleanSid } }, runFetch);
+        if (Array.isArray(st?.pendingInput) && st.pendingInput.length > 0) {
+          return { status: "waiting", busy: true, waiting: true, reason: "DSH pendingInput waiting approval" };
+        }
+        if (st?.running || (Array.isArray(st?.queue) && st.queue.length > 0)) {
+          return { status: "busy", busy: true, waiting: false, reason: "DSH RPC session active" };
+        }
+      } catch {
+        // Ignore transient RPC lookup failure.
+      }
+      return { status: "idle", busy: false, waiting: false };
+    },
+    async cancel(task, reason = "") {
+      if (task?.logPath) {
+        appendTaskLogEvent(task.logPath, "cancel", reason || "Cancelled by caller");
+      }
       if (task.transport === "dsh_http" && task.sessionId) {
         const server = await probeDshServer();
         if (server) {

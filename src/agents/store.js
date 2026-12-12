@@ -10,9 +10,11 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 export const TASK_STATUSES = new Set([
+  "queued",
   "working",
   "input_required",
   "completed",
@@ -70,13 +72,20 @@ function safeReadJson(filePath, fallback, { backupCorrupt = false } = {}) {
 }
 
 export class AgentStore {
-  constructor(baseDir) {
+  constructor(baseDir, options = {}) {
+    this.baseDir = baseDir;
+    this.homeDir = options?.homeDir || os.homedir();
+    const explicitLogsDir = options?.taskLogsDir || process.env.LOCAL_MCP_TASK_LOGS_DIR || "";
+    this.taskLogsDir = explicitLogsDir
+      ? path.resolve(explicitLogsDir)
+      : path.join(this.homeDir, ".local-mcp", "logs", "tasks");
     this.hubDir = path.join(baseDir, "agent-hub");
     this.registryPath = path.join(this.hubDir, "registry.json");
     this.inboxPath = path.join(this.hubDir, "inbox.json");
     this.tasksDir = path.join(this.hubDir, "tasks");
     this.tasksIndexPath = path.join(this.tasksDir, "index.json");
     this._outputListeners = new Set();
+    this._taskUpdateListeners = new Set();
     mkdirSync(this.tasksDir, { recursive: true });
   }
 
@@ -84,6 +93,27 @@ export class AgentStore {
     if (typeof listener !== "function") return () => {};
     this._outputListeners.add(listener);
     return () => this._outputListeners.delete(listener);
+  }
+
+  onTaskUpdate(listener) {
+    if (typeof listener !== "function") return () => {};
+    this._taskUpdateListeners.add(listener);
+    return () => this._taskUpdateListeners.delete(listener);
+  }
+
+  _emitTaskUpdate(event) {
+    if (this._taskUpdateListeners.size === 0) return;
+    for (const fn of this._taskUpdateListeners) {
+      try {
+        fn(event);
+      } catch {}
+    }
+  }
+
+  resolveTaskLogPath(taskId) {
+    const safe = String(taskId || "").trim();
+    if (!/^tsk_[a-f0-9]{16}$/.test(safe)) throw new Error("Invalid task_id.");
+    return path.join(this.taskLogsDir, `${safe}.log`);
   }
 
   _loadRegistry() {
@@ -277,19 +307,22 @@ export class AgentStore {
     pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
     pid = null,
     remoteStopSupported = true,
+    queuedDispatch = null,
+    logPath = "",
   }) {
     const taskId = `tsk_${randomBytes(8).toString("hex")}`;
     const nowIso = new Date().toISOString();
     const cleanFromSession = normalizeId(fromSession);
     const cleanReplyTo = normalizeId(replyTo);
+    const resolvedStatus = TASK_STATUSES.has(status) ? status : "working";
     const task = {
       taskId,
-      status: TASK_STATUSES.has(status) ? status : "working",
+      status: resolvedStatus,
       statusMessage: sanitizeSensitiveText(statusMessage),
       createdAt: nowIso,
       lastUpdatedAt: nowIso,
       ttlMs: ttlMs === null ? null : Math.max(60_000, Number(ttlMs) || DEFAULT_TASK_TTL_MS),
-      ...(TERMINAL_TASK_STATUSES.has(status) ? {} : { pollIntervalMs }),
+      ...(TERMINAL_TASK_STATUSES.has(resolvedStatus) ? {} : { pollIntervalMs }),
       engine: normalizeId(engine) || "custom",
       targetAgent: normalizeId(targetAgent),
       fromAgent: normalizeId(fromAgent),
@@ -300,6 +333,10 @@ export class AgentStore {
       cwd: normalizeId(cwd),
       pid: typeof pid === "number" ? pid : null,
       remoteStopSupported: Boolean(remoteStopSupported),
+      ...(resolvedStatus === "queued" && queuedDispatch && typeof queuedDispatch === "object"
+        ? { queuedDispatch }
+        : {}),
+      ...(logPath ? { logPath: normalizeId(logPath) } : {}),
     };
 
     const dir = this._taskDir(taskId);
@@ -311,6 +348,7 @@ export class AgentStore {
     order.push(taskId);
     this._saveTasksIndex(order);
     this.pruneExpiredTasks();
+    this._emitTaskUpdate({ prev: null, task, patch: task });
     return task;
   }
 
@@ -349,15 +387,18 @@ export class AgentStore {
       next.statusMessage = sanitizeSensitiveText(patch.statusMessage);
     }
     if (next.status !== "input_required") delete next.inputRequests;
+    if (next.status !== "queued") delete next.queuedDispatch;
     if (TERMINAL_TASK_STATUSES.has(next.status)) {
       delete next.pollIntervalMs;
       delete next.inputRequests;
+      delete next.queuedDispatch;
     } else if (!next.pollIntervalMs) {
       next.pollIntervalMs = DEFAULT_POLL_INTERVAL_MS;
     }
 
     const dir = this._taskDir(taskId);
     atomicWriteJson(path.join(dir, "meta.json"), next);
+    this._emitTaskUpdate({ prev: current, task: next, patch });
     return next;
   }
 
@@ -470,13 +511,16 @@ export class AgentStore {
     fromAgent = "unknown",
     title = "",
     content = "",
+    message = "",
     taskId = "",
     delivery = "inbox",
+    meta = null,
   }) {
     const cleanTo = normalizeId(toAgent);
     if (!cleanTo) throw new Error("to_agent is required.");
     const reg = this.resolveAgent(cleanTo);
     const bucketKey = reg ? reg.agentId : cleanTo;
+    const rawContent = content !== undefined && content !== "" ? content : message || "";
 
     const mailboxes = this._loadInbox();
     const list = Array.isArray(mailboxes[bucketKey]) ? mailboxes[bucketKey] : [];
@@ -485,9 +529,10 @@ export class AgentStore {
       toAgent: bucketKey,
       fromAgent: normalizeId(fromAgent) || "unknown",
       title: sanitizeSensitiveText(title).slice(0, 140),
-      content: sanitizeSensitiveText(content),
+      content: sanitizeSensitiveText(rawContent),
       taskId: normalizeId(taskId),
       delivery,
+      ...(meta && typeof meta === "object" ? { meta } : {}),
       createdAt: new Date().toISOString(),
       readAt: null,
     };

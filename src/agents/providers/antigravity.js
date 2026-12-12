@@ -20,6 +20,7 @@ import {
   toStandardFileUri,
 } from "../projects.js";
 import { sanitizeSensitiveText } from "../store.js";
+import { appendTaskLogEvent } from "../task-log.js";
 import {
   PLATFORM,
   UUID_FIND_RE,
@@ -688,6 +689,7 @@ export function createAntigravityAdapter({
       const tail = readTranscriptTail(task.sessionId, 16, resolveBrainDir());
       const inferred = inferAntigravityState(tail.entries, tail.mtimeMs, nowMs);
       const runningHint = /"running"\s*:\s*true|STATUS_RUNNING|in_progress/i.test(metadataText);
+      const waitingMetaHint = /"status"\s*:\s*"(?:waiting|waiting_approval|input_required)"|WAITING_FOR_USER|STATUS_WAITING|"pending_?approval"\s*:\s*true/i.test(metadataText);
       const hadExistingTranscript = Boolean(
         (Number.isFinite(task.baselineMtimeMs) && Number(task.baselineMtimeMs) > 0) ||
           (Number.isFinite(task.baselineLineCount) && Number(task.baselineLineCount) > 0) ||
@@ -702,7 +704,7 @@ export function createAntigravityAdapter({
           : Date.parse(task.createdAt || "") || 0;
         const elapsedMs = dispatchedAtMs > 0 ? Math.max(0, nowMs - dispatchedAtMs) : 0;
         const maxHardWaitMs = Math.max(missingTranscriptGraceMs * 4, 300_000);
-        if ((!runningHint && elapsedMs >= missingTranscriptGraceMs) || elapsedMs >= maxHardWaitMs) {
+        if ((!runningHint && !waitingMetaHint && elapsedMs >= missingTranscriptGraceMs) || elapsedMs >= maxHardWaitMs) {
           return {
             status: "failed",
             statusMessage: "Antigravity session did not start (no transcript found)",
@@ -722,7 +724,9 @@ export function createAntigravityAdapter({
       }
 
       let status = inferred.status;
-      if (runningHint && status === "completed") {
+      if (waitingMetaHint && status !== "completed") {
+        status = "input_required";
+      } else if (runningHint && status === "completed") {
         status = "working";
       }
 
@@ -740,13 +744,59 @@ export function createAntigravityAdapter({
         return {
           status: "input_required",
           statusMessage: inferred.summary.slice(0, 200) || "Waiting for user input",
-          inputRequests: inferred.inputRequests,
+          inputRequests: inferred.inputRequests || {
+            approval: {
+              kind: "approval",
+              summary: inferred.summary.slice(0, 200) || "Antigravity waiting for user confirmation",
+            },
+          },
         };
       }
       return {
         status: "working",
         statusMessage: inferred.summary.slice(0, 200) || "Antigravity conversation is running",
       };
+    },
+
+    async getSessionStatus(sessionId) {
+      const cleanSid = String(sessionId || "").trim();
+      if (!cleanSid || !isUuid(cleanSid)) {
+        return { status: "idle", busy: false, waiting: false };
+      }
+      let metaRunning = false;
+      let metaWaiting = false;
+      let metaKnownIdle = false;
+      const hasBrainDir = existsSync(path.join(resolveBrainDir(), cleanSid));
+      if (hasBrainDir && findLsExe() && findActiveHub()) {
+        try {
+          const { stdout } = await runAgentApi(["get-conversation-metadata", cleanSid], 5_000);
+          const text = String(stdout || "").trim();
+          metaRunning = /"running"\s*:\s*true|STATUS_RUNNING|in_progress/i.test(text);
+          metaWaiting = /"status"\s*:\s*"(?:waiting|waiting_approval|input_required)"|WAITING_FOR_USER|STATUS_WAITING|"pending_?approval"\s*:\s*true/i.test(text);
+          metaKnownIdle = /"running"\s*:\s*false/i.test(text) && !metaWaiting;
+        } catch {
+          // Probe falls back to transcript state below.
+        }
+      }
+      if (metaWaiting) {
+        return { status: "waiting", busy: true, waiting: true, reason: "antigravity metadata waiting confirmation" };
+      }
+      if (metaRunning) {
+        return { status: "busy", busy: true, waiting: false, reason: "antigravity metadata running" };
+      }
+
+      const nowMs = getNow();
+      const tail = readTranscriptTail(cleanSid, 16, resolveBrainDir());
+      if (tail.entries.length > 0) {
+        const inferred = inferAntigravityState(tail.entries, tail.mtimeMs, nowMs);
+        if (inferred.status === "input_required" && nowMs - tail.mtimeMs < 86_400_000) {
+          return { status: "waiting", busy: true, waiting: true, reason: "antigravity transcript input_required" };
+        }
+        if (inferred.status === "working" && !metaKnownIdle && tail.mtimeMs > 0 && nowMs - tail.mtimeMs < 120_000) {
+          return { status: "busy", busy: true, waiting: false, reason: "antigravity transcript active" };
+        }
+      }
+      return { status: "idle", busy: false, waiting: false };
     },
 
     async pushMessage({
@@ -885,6 +935,9 @@ export function createAntigravityAdapter({
     },
 
     async cancel(task, reason = "") {
+      if (task?.logPath) {
+        appendTaskLogEvent(task.logPath, "cancel", reason || "Cancelled by caller");
+      }
       const sessionId = String(task?.sessionId || "").trim();
       if (task?.pid) {
         const killed = await killProcessTree(task.pid);
