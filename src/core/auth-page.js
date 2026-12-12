@@ -330,7 +330,7 @@ export function renderAuthPageHtml({
               <span class="theme-dot is-active"></span><span class="theme-dot"></span><span class="theme-dot"></span>
             </span>
           </button>`
-    : `<div class="lang-seg" role="radiogroup" aria-label="Language">
+    : `<div class="lang-seg is-tri" role="radiogroup" aria-label="Language">
           <button type="button" class="lang-opt" role="radio" data-lang="zh" aria-checked="${resolvedLang === "zh" ? "true" : "false"}">中文</button>
           <button type="button" class="lang-opt" role="radio" data-lang="en" aria-checked="${resolvedLang === "en" ? "true" : "false"}">EN</button>
           <button type="button" class="lang-opt" role="radio" data-lang="ja" aria-checked="${resolvedLang === "ja" ? "true" : "false"}">日本語</button>
@@ -383,6 +383,10 @@ export function renderAuthPageHtml({
       --grid-line: rgba(22, 21, 19, 0.028);
       --hatch-line: rgba(22, 21, 19, 0.045);
       --shadow: 0 10px 28px -14px rgba(22, 21, 19, 0.12);
+      --grid-unit: 64px;
+      --grid-gap: 8px;
+      --btn-h: 32px;
+      --btn-mod-w: 128px;
       --font-sans: "Segoe UI Variable", "Segoe UI", "PingFang SC", "Hiragino Sans", "Microsoft YaHei UI", system-ui, sans-serif;
       --font-mono: "Cascadia Mono", "SFMono-Regular", "Consolas", monospace;
     }
@@ -521,7 +525,8 @@ export function renderAuthPageHtml({
     }
     .theme-btn {
       appearance: none;
-      height: 28px;
+      width: var(--btn-mod-w);
+      height: var(--btn-h);
       padding: 0 8px;
       border: 1px solid var(--border);
       border-radius: 2px;
@@ -533,6 +538,7 @@ export function renderAuthPageHtml({
       line-height: 1;
       display: inline-flex;
       align-items: center;
+      justify-content: center;
       gap: 6px;
       white-space: nowrap;
       flex-shrink: 0;
@@ -567,22 +573,33 @@ export function renderAuthPageHtml({
       background: var(--accent);
     }
     .lang-seg {
-      display: inline-flex;
+      display: inline-grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      width: calc(var(--grid-unit) * 4);
+      height: var(--btn-h);
       border: 1px solid var(--border);
       border-radius: 2px;
       overflow: hidden;
       background: var(--muted-bg);
       flex-shrink: 0;
     }
+    .lang-seg.is-tri {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      width: calc(var(--grid-unit) * 3);
+    }
     .lang-opt {
       appearance: none;
       border: 0;
+      height: 100%;
       background: transparent;
       color: var(--muted-fg);
       font-family: var(--font-sans);
       font-size: 13px;
       line-height: 1;
-      padding: 5px 8px;
+      padding: 0 4px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
       cursor: pointer;
       white-space: nowrap;
       transition: background-color 140ms cubic-bezier(0.22, 1, 0.36, 1), color 140ms cubic-bezier(0.22, 1, 0.36, 1);
@@ -702,6 +719,7 @@ export function renderAuthPageHtml({
       background: var(--muted-bg);
     }
     .paste-btn {
+      width: var(--btn-mod-w);
       height: 38px;
       padding: 0 12px;
       border: 1px solid var(--input-border);
@@ -812,6 +830,8 @@ export function renderAuthPageHtml({
     @media (max-width: 440px) {
       .wrap { padding: calc(14px + env(safe-area-inset-top, 0px)) 10px calc(14px + env(safe-area-inset-bottom, 0px)); }
       .topbar, .subbar { padding-left: 14px; padding-right: 14px; }
+      .subbar { flex-wrap: wrap; row-gap: 8px; }
+      .subbar .lang-seg { width: 100%; }
       .body { padding: 18px 14px 16px; }
       input.key-input { font-size: 16px; }
     }

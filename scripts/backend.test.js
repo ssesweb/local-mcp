@@ -15441,6 +15441,14 @@ test("App.jsx modular short action buttons align to 64x32px with trilingual anti
   assert.equal(evalCls(getUiCopy("en").desktop.connect.switchDomainBtn), "h-8 w-[64px] shrink-0 px-0 justify-center");
   assert.equal(evalCls(getUiCopy("en").desktop.connect.goAuthBtn), "h-8 min-w-[64px] shrink-0 px-2 justify-center");
   assert.equal(evalCls(getUiCopy("ja").desktop.connect.cancelBtn), "h-8 min-w-[64px] shrink-0 px-2 justify-center");
+
+  // Connected URL box locks to single-line h-[40px] (no break-all wrap jump) and CF/FRP standby reuses h-8 slot
+  const urlScopeMatch = appSrc.match(/data-secret-scope="url"[\s\S]*?<\/div>\s*\) : local \?/);
+  assert.ok(urlScopeMatch, "Expected connected URL data-secret-scope block in App.jsx");
+  assert.match(urlScopeMatch[0], /h-\[40px\]\s+items-center/, "Connected URL container must lock to h-[40px] items-center");
+  assert.equal(urlScopeMatch[0].includes("break-all"), false, "Connected URL must not use break-all multi-line wrap");
+  assert.match(urlScopeMatch[0], /overflow-x-auto whitespace-nowrap/, "Revealed URL secret must stay single-line scrollable");
+  assert.equal(appSrc.includes("dCopy.connect.cfContinuePickBtn"), false, "Connect panel CF standby must stay single-row without extra multi-line hint box");
 });
 
 test("macOS in-process pre-staging rejects escaping symlinks/failed smoke without exiting, POSIX script syntax passes, and apply mutex blocks concurrent re-entry", async (t) => {

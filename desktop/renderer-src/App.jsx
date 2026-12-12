@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDownUp,
+  ArrowLeftRight,
   ArrowUpRight,
   BookOpen,
   Workflow,
@@ -3423,9 +3424,20 @@ export default function App() {
                                 setShowUrlSecret(false);
                               }
                             }}
-                            className="flex min-h-[40px] items-start gap-1.5 rounded-[3px] border border-border bg-muted/60 px-2.5 py-2 outline-none"
+                            className="flex h-[40px] items-center gap-1.5 rounded-[3px] border border-border bg-muted/60 px-2.5 outline-none"
                           >
-                            <div className="min-w-0 flex-1 break-all font-mono text-[13px] leading-[1.45] font-medium text-foreground select-text">
+                            <div
+                              title={
+                                local || showUrlSecret
+                                  ? state.connectorUrl || state.publicOrigin || ""
+                                  : state.connectorUrlMasked || state.publicOrigin || ""
+                              }
+                              className={`min-w-0 flex-1 font-mono text-[13px] leading-[1.45] font-medium text-foreground select-text ${
+                                !local && showUrlSecret
+                                  ? "overflow-x-auto whitespace-nowrap [&::-webkit-scrollbar]:h-1"
+                                  : "truncate"
+                              }`}
+                            >
                               {local || showUrlSecret
                                 ? state.connectorUrl || state.publicOrigin
                                 : state.connectorUrlMasked || state.publicOrigin || ""}
@@ -3433,7 +3445,7 @@ export default function App() {
                             {!local && (
                               <button
                                 type="button"
-                                className="mt-0.5 inline-flex size-6 shrink-0 cursor-pointer items-center justify-center text-muted-foreground transition-colors hover:text-foreground"
+                                className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center text-muted-foreground transition-colors hover:text-foreground"
                                 aria-label={showUrlSecret ? dCopy.connect.hideSecret : dCopy.connect.showSecret}
                                 title={showUrlSecret ? dCopy.connect.hideSecret : dCopy.connect.showSecret}
                                 onClick={() => setShowUrlSecret((v) => !v)}
@@ -3447,7 +3459,7 @@ export default function App() {
                             )}
                           </div>
                         ) : local ? (
-                          <div className="flex min-h-[40px] items-center rounded-[3px] border border-dashed border-border/80 bg-muted/25 px-2.5 py-2">
+                          <div className="flex h-[40px] items-center rounded-[3px] border border-dashed border-border/80 bg-muted/25 px-2.5">
                             <div className="min-w-0 flex-1 truncate font-mono text-[13px] leading-[1.45] text-muted-foreground">
                               {state.settings.port
                                 ? `http://127.0.0.1:${state.settings.port}/mcp`
@@ -3538,61 +3550,57 @@ export default function App() {
                             </PopoverContent>
                           </Popover>
                         )}
-                        <div className="flex items-center gap-2">
-                          <Button
-                            type="button"
-                            size="sm"
-                            disabled={state.phase !== "connected"}
-                            className={`flex-1 font-semibold ${
-                              state.phase === "connected"
-                                ? "hg-accent-btn border border-foreground/15"
-                                : "border border-border bg-muted/40 text-muted-foreground"
-                            }`}
-                            onClick={async () => {
-                              if (!local && !state.settings.copySecurityAcked && !sessionCopyAcked) {
-                                setCopySecurityOpen(true);
-                                return;
-                              }
-                              await api.invoke("copyConnectorUrl");
-                              setCopiedFlag(true);
-                              pushToast(local ? dCopy.connect.copiedLocalToast : dCopy.connect.copiedTunnelToast);
-                              setTimeout(() => setCopiedFlag(false), 1600);
-                            }}
-                          >
-                            {copiedFlag ? dCopy.connect.copiedUrl : dCopy.connect.copyUrl}
-                          </Button>
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            disabled={state.phase !== "connected"}
-                            className="shrink-0 gap-1.5 font-medium"
-                            onClick={() => {
-                              if (local && remoteChatUrl) {
-                                void api.invoke("openExternalUrl", { url: remoteChatUrl });
-                              } else {
-                                setRemoteQrOpen(true);
-                              }
-                            }}
-                          >
-                            {local ? (
-                              <ArrowUpRight size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className={ICON_CLS.sm} />
-                            ) : (
-                              <QrCode size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className={ICON_CLS.sm} />
-                            )}
-                            <span>{UI_COPY.remoteModal.button}</span>
-                          </Button>
-                        </div>
-                      </div>
-
-                      {!local &&
-                        state.phase !== "connected" &&
-                        curProvider === "cloudflare_auth" && (
-                          <div className="mt-2 flex flex-col gap-1.5 rounded-[2px] border border-border bg-muted/35 p-2">
-                            <div className="flex items-center gap-1.5">
+                        {!local &&
+                        !["connecting", "connected", "disconnecting"].includes(state.phase) &&
+                        curProvider === "cloudflare_auth" ? (
+                          cfAuthorizing || Boolean(state.settings.cfAuthLoginUrl) ? (
+                            <div className="flex h-8 items-center gap-1.5">
+                              <span
+                                className="min-w-0 flex-1 truncate text-[13px] text-muted-foreground"
+                                title={
+                                  state.settings.cfAuthLoginUrl
+                                    ? dCopy.connect.cfContinuePickHint
+                                    : dCopy.connect.cfBrowserPrompt
+                                }
+                              >
+                                {dCopy.connect.cfBrowserPrompt}
+                              </span>
+                              {state.settings.cfAuthLoginUrl && (
+                                <Button
+                                  type="button"
+                                  variant="default"
+                                  size="xs"
+                                  className="h-8 shrink-0 px-2 justify-center"
+                                  title={dCopy.connect.cfContinuePickHint}
+                                  onClick={() =>
+                                    api.invoke("openExternalUrl", {
+                                      url: state.settings.cfAuthLoginUrl,
+                                    })
+                                  }
+                                >
+                                  <span>{dCopy.connect.openLinkBtn}</span>
+                                  <ArrowUpRight
+                                    size={ICON_SIZE.xs}
+                                    strokeWidth={ICON_STROKE}
+                                    className={ICON_CLS.xs}
+                                  />
+                                </Button>
+                              )}
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="xs"
+                                className={getModShortBtnClass(dCopy.connect.cancelBtn)}
+                                onClick={() => void api.invoke("cancelCloudflareAuth")}
+                              >
+                                {dCopy.connect.cancelBtn}
+                              </Button>
+                            </div>
+                          ) : state.settings.cfAuthAuthorized ? (
+                            <div className="flex h-8 items-center gap-1.5">
                               <Input
                                 type="text"
-                                className="h-8 w-[144px] px-2 font-mono text-[13.5px]"
+                                className="h-8 w-[112px] shrink-0 px-2 font-mono text-[13px]"
                                 placeholder={state.settings.defaultCfAuthPrefix || "mcp-device"}
                                 title={dCopy.connect.cfPrefixTitle}
                                 value={cfPrefixDraft}
@@ -3612,7 +3620,9 @@ export default function App() {
                               <span
                                 className="min-w-0 flex-1 truncate font-mono text-[13px] text-muted-foreground"
                                 title={
-                                  state.settings.cfAuthZoneName || dCopy.connect.cfDomainPending
+                                  state.settings.cfAuthHostname
+                                    ? `${dCopy.connect.cfReadyPrefix}${state.settings.cfAuthHostname}`
+                                    : state.settings.cfAuthZoneName || dCopy.connect.cfFillPrefix
                                 }
                               >
                                 .{state.settings.cfAuthZoneName || dCopy.connect.cfDomainPending}
@@ -3626,102 +3636,118 @@ export default function App() {
                               >
                                 {dCopy.connect.randomBtn}
                               </Button>
-                            </div>
-                            <div className="flex items-center justify-between gap-2 text-[13px]">
-                              <span className="truncate text-muted-foreground">
-                                {cfAuthorizing || Boolean(state.settings.cfAuthLoginUrl)
-                                  ? dCopy.connect.cfBrowserPrompt
-                                  : state.settings.cfAuthAuthorized
-                                  ? state.settings.cfAuthHostname
-                                    ? `${dCopy.connect.cfReadyPrefix}${state.settings.cfAuthHostname}`
-                                    : dCopy.connect.cfFillPrefix
-                                  : dCopy.connect.cfNeedAuth}
-                              </span>
-                              <div className="flex shrink-0 items-center gap-1">
-                                {(cfAuthorizing || Boolean(state.settings.cfAuthLoginUrl)) && state.settings.cfAuthLoginUrl && (
-                                  <Button
-                                    type="button"
-                                    variant="default"
-                                    size="xs"
-                                    className="h-8 shrink-0 px-2 justify-center"
-                                    onClick={() =>
-                                      api.invoke("openExternalUrl", {
-                                        url: state.settings.cfAuthLoginUrl,
-                                      })
-                                    }
-                                  >
-                                      <span>{dCopy.connect.cfContinuePickBtn}</span>
-                                      <ArrowUpRight
-                                        size={ICON_SIZE.xs}
-                                        strokeWidth={ICON_STROKE}
-                                        className={ICON_CLS.xs}
-                                      />
-                                  </Button>
-                                )}
-                                {cfAuthorizing || Boolean(state.settings.cfAuthLoginUrl) ? (
-                                  <Button
-                                    type="button"
-                                    variant="ghost"
-                                    size="xs"
-                                    className={getModShortBtnClass(dCopy.connect.cancelBtn)}
-                                    onClick={() => void api.invoke("cancelCloudflareAuth")}
-                                  >
-                                    {dCopy.connect.cancelBtn}
-                                  </Button>
-                                ) : (
-                                  <Button
-                                    type="button"
-                                    variant={state.settings.cfAuthAuthorized ? "outline" : "default"}
-                                    size="xs"
-                                    className={getModShortBtnClass(
-                                      state.settings.cfAuthAuthorized
-                                        ? dCopy.connect.switchDomainBtn
-                                        : dCopy.connect.goAuthBtn
-                                    )}
-                                    onClick={() =>
-                                      void startCfAuth(Boolean(state.settings.cfAuthAuthorized))
-                                    }
-                                  >
-                                    {state.settings.cfAuthAuthorized ? dCopy.connect.switchDomainBtn : dCopy.connect.goAuthBtn}
-                                  </Button>
-                                )}
-                              </div>
-                            </div>
-                            {(cfAuthorizing || Boolean(state.settings.cfAuthLoginUrl)) && state.settings.cfAuthLoginUrl && (
-                              <div className="text-[13px] text-muted-foreground">
-                                {dCopy.connect.cfContinuePickHint}
-                              </div>
-                            )}
-                          </div>
-                        )}
-
-                      {!local &&
-                        state.phase !== "connected" &&
-                        curProvider === "frp_custom" &&
-                        !state.settings.frpConfigured && (
-                          <div className="mt-2.5 flex items-center justify-between gap-2 rounded-[3px] border border-border bg-muted/35 px-3 py-2 text-[13px]">
-                            <span className="truncate text-muted-foreground">
-                              {dCopy.connect.frpUnconfigured}
-                            </span>
-                            <div className="flex shrink-0 items-center gap-1.5">
                               <Button
                                 type="button"
                                 variant="outline"
                                 size="xs"
-                                onClick={() => void copyFrpAgentPrompt()}
+                                className="h-8 w-8 shrink-0 px-0 justify-center"
+                                title={dCopy.connect.switchDomainBtn}
+                                aria-label={dCopy.connect.switchDomainBtn}
+                                onClick={() => void startCfAuth(true)}
                               >
-                                {dCopy.settings.frpCopyAgentPromptBtn}
-                              </Button>
-                              <Button
-                                type="button"
-                                size="xs"
-                                onClick={() => setView("settings")}
-                              >
-                                {dCopy.connect.goConfigBtn}
+                                <ArrowLeftRight
+                                  size={ICON_SIZE.sm}
+                                  strokeWidth={ICON_STROKE}
+                                  className={ICON_CLS.sm}
+                                />
                               </Button>
                             </div>
+                          ) : (
+                            <div className="flex h-8 items-center gap-2">
+                              <span
+                                className="min-w-0 flex-1 truncate text-[13px] text-muted-foreground"
+                                title={dCopy.connect.cfNeedAuth}
+                              >
+                                {dCopy.connect.cfNeedAuth}
+                              </span>
+                              <Button
+                                type="button"
+                                variant="default"
+                                size="xs"
+                                className={getModShortBtnClass(dCopy.connect.goAuthBtn)}
+                                onClick={() => void startCfAuth(false)}
+                              >
+                                {dCopy.connect.goAuthBtn}
+                              </Button>
+                            </div>
+                          )
+                        ) : !local &&
+                          !["connecting", "connected", "disconnecting"].includes(state.phase) &&
+                          curProvider === "frp_custom" &&
+                          !state.settings.frpConfigured ? (
+                          <div className="flex h-8 items-center gap-1.5">
+                            <span
+                              className="min-w-0 flex-1 truncate text-[13px] text-muted-foreground"
+                              title={dCopy.connect.frpUnconfigured}
+                            >
+                              {dCopy.connect.frpUnconfigured}
+                            </span>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="xs"
+                              className="h-8 shrink-0 px-2 justify-center"
+                              onClick={() => void copyFrpAgentPrompt()}
+                            >
+                              {dCopy.settings.frpCopyAgentPromptBtn}
+                            </Button>
+                            <Button
+                              type="button"
+                              size="xs"
+                              className={getModShortBtnClass(dCopy.connect.goConfigBtn)}
+                              onClick={() => setView("settings")}
+                            >
+                              {dCopy.connect.goConfigBtn}
+                            </Button>
+                          </div>
+                        ) : (
+                          <div className="flex h-8 items-center gap-2">
+                            <Button
+                              type="button"
+                              size="sm"
+                              disabled={state.phase !== "connected"}
+                              className={`flex-1 font-semibold ${
+                                state.phase === "connected"
+                                  ? "hg-accent-btn border border-foreground/15"
+                                  : "border border-border bg-muted/40 text-muted-foreground"
+                              }`}
+                              onClick={async () => {
+                                if (!local && !state.settings.copySecurityAcked && !sessionCopyAcked) {
+                                  setCopySecurityOpen(true);
+                                  return;
+                                }
+                                await api.invoke("copyConnectorUrl");
+                                setCopiedFlag(true);
+                                pushToast(local ? dCopy.connect.copiedLocalToast : dCopy.connect.copiedTunnelToast);
+                                setTimeout(() => setCopiedFlag(false), 1600);
+                              }}
+                            >
+                              {copiedFlag ? dCopy.connect.copiedUrl : dCopy.connect.copyUrl}
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              disabled={state.phase !== "connected"}
+                              className="shrink-0 gap-1.5 font-medium"
+                              onClick={() => {
+                                if (local && remoteChatUrl) {
+                                  void api.invoke("openExternalUrl", { url: remoteChatUrl });
+                                } else {
+                                  setRemoteQrOpen(true);
+                                }
+                              }}
+                            >
+                              {local ? (
+                                <ArrowUpRight size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className={ICON_CLS.sm} />
+                              ) : (
+                                <QrCode size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className={ICON_CLS.sm} />
+                              )}
+                              <span>{UI_COPY.remoteModal.button}</span>
+                            </Button>
                           </div>
                         )}
+                      </div>
 
                       <Separator className="mt-2" />
 

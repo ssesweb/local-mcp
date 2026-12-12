@@ -230,6 +230,10 @@ export function renderPortalPageHtml({
       --grid-line: rgba(22, 21, 19, 0.032);
       --hatch-line: rgba(22, 21, 19, 0.045);
       --shadow: 0 10px 28px -16px rgba(22, 21, 19, 0.14);
+      --grid-unit: 64px;
+      --grid-gap: 8px;
+      --btn-h: 32px;
+      --btn-mod-w: 128px;
       --font-display: "Chakra Petch", "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
       --font-sans: "Segoe UI Variable", "Segoe UI", "PingFang SC", "Hiragino Sans", "Microsoft YaHei UI", system-ui, sans-serif;
       --font-mono: "Cascadia Mono", "SFMono-Regular", "Consolas", monospace;
@@ -330,13 +334,16 @@ export function renderPortalPageHtml({
     .topbar-actions {
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: var(--grid-gap);
       flex-shrink: 0;
       flex-wrap: wrap;
       justify-content: flex-end;
     }
     .lang-seg {
-      display: inline-flex;
+      display: inline-grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      width: calc(var(--grid-unit) * 4);
+      height: var(--btn-h);
       border: 1px solid var(--border);
       border-radius: 2px;
       overflow: hidden;
@@ -346,12 +353,16 @@ export function renderPortalPageHtml({
     .lang-opt {
       appearance: none;
       border: 0;
+      height: 100%;
       background: transparent;
       color: var(--muted);
       font-family: var(--font-sans);
       font-size: 13px;
       line-height: 1;
-      padding: 7px 9px;
+      padding: 0 4px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
       cursor: pointer;
       white-space: nowrap;
       transition: background-color 140ms ease, color 140ms ease;
@@ -364,8 +375,9 @@ export function renderPortalPageHtml({
     }
     .ctl-btn {
       appearance: none;
-      height: 32px;
-      padding: 0 10px;
+      width: var(--btn-mod-w);
+      height: var(--btn-h);
+      padding: 0 8px;
       border: 1px solid var(--border);
       border-radius: 2px;
       background: var(--elevated);
@@ -376,6 +388,7 @@ export function renderPortalPageHtml({
       line-height: 1;
       display: inline-flex;
       align-items: center;
+      justify-content: center;
       gap: 6px;
       white-space: nowrap;
       flex-shrink: 0;
@@ -385,6 +398,7 @@ export function renderPortalPageHtml({
     .ctl-btn:hover { border-color: var(--gold); }
     .ctl-btn:disabled { opacity: 0.6; cursor: not-allowed; }
     .ctl-btn svg { width: 14px; height: 14px; flex-shrink: 0; }
+    #js-theme-icon { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
     .theme-dots { display: inline-flex; align-items: center; gap: 3px; }
     .theme-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--dot-inactive); }
     .theme-dot.is-active { background: var(--gold); }
@@ -642,9 +656,19 @@ export function renderPortalPageHtml({
     .card-cta svg { width: 14px; height: 14px; }
 
     @media (max-width: 959px) {
+      .brand-code { display: none; }
       .identity-grid {
         grid-template-columns: repeat(2, minmax(0, 1fr));
       }
+    }
+    @media (max-width: 767px) {
+      .topbar {
+        padding-top: calc(8px + env(safe-area-inset-top, 0px));
+        padding-bottom: 8px;
+        flex-wrap: wrap;
+        row-gap: 8px;
+      }
+      .brand-title-suffix { display: none; }
     }
     @media (max-width: 639px) {
       .topbar {
@@ -653,12 +677,28 @@ export function renderPortalPageHtml({
         row-gap: 8px;
       }
       .brand-code, .brand-title-suffix { display: none; }
-      .topbar-actions { width: 100%; justify-content: space-between; gap: 6px; }
+      .topbar-actions {
+        width: 100%;
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: var(--grid-gap);
+      }
+      .lang-seg {
+        grid-column: 1 / -1;
+        width: 100%;
+        height: var(--btn-h);
+      }
+      .ctl-btn {
+        width: 100%;
+        height: var(--btn-h);
+        padding: 0 8px;
+      }
+      .topbar-actions > .ctl-btn:only-of-type {
+        grid-column: 1 / -1;
+      }
       .portal-main { padding: 14px 12px calc(20px + env(safe-area-inset-bottom, 0px)); gap: 14px; }
       .identity-grid { grid-template-columns: 1fr; gap: 10px; padding: 12px 14px; }
       .portal-grid { grid-template-columns: 1fr; }
-      .lang-opt { padding: 6px 7px; }
-      .ctl-btn { height: 28px; padding: 0 8px; }
     }
   </style>
 </head>

@@ -92,6 +92,18 @@ test("Web UI gate enforces modular 64px grid tokens, >=13px font floor, <=3px bo
   assert.equal(authSrc.includes("&gt;_"), false, "auth-page.js must use Lucide SVG instead of ASCII >_");
   assert.equal(portalSrc.includes("js-slot-desc"), false, "portal-page.js reserved slot must omit redundant desc prose");
 
+  // Portal & auth pages must enforce U = 64px modular widths and uniform 32px topbar control height
+  for (const [label, src] of [
+    ["src/core/portal-page.js", portalSrc],
+    ["src/core/auth-page.js", authSrc],
+  ]) {
+    assert.match(src, /--grid-unit:\s*64px;/, `${label} missing --grid-unit: 64px`);
+    assert.match(src, /--btn-h:\s*32px;/, `${label} missing --btn-h: 32px`);
+    assert.match(src, /--btn-mod-w:\s*128px;/, `${label} missing --btn-mod-w: 128px`);
+    assert.match(src, /width:\s*calc\(var\(--grid-unit\)\s*\*\s*4\);/, `${label} .lang-seg must use 4U width`);
+  }
+  assert.match(authSrc, /width:\s*calc\(var\(--grid-unit\)\s*\*\s*3\);/, "auth-page.js oauth 3-lang seg must use 3U width");
+
   // Verify JS pane bounds math across desktop/ultrawide/tablet tiers
   const fnMatch = appSrc.match(/const MOD_BTN_W =[\s\S]*?function getPaneTierBounds\(\)[\s\S]*?\n\}/);
   assert.ok(fnMatch, "Expected MOD_BTN_W + getPaneTierBounds in app.js");
@@ -257,6 +269,20 @@ with sync_playwright() as p:
     anon_page.on("pageerror", lambda e: anon_errs.append(str(e)))
     anon_page.goto(origin + "/", wait_until="networkidle")
     inspect_common(anon_page, "auth-1440")
+    auth_ctrl = anon_page.evaluate("""() => {
+        const grab = (sel) => {
+            const el = document.querySelector(sel);
+            if (!el) return null;
+            const r = el.getBoundingClientRect();
+            return { w: r.width, h: r.height, clipped: el.scrollWidth > el.clientWidth + 1 };
+        };
+        return { theme: grab('#js-theme-btn'), lang: grab('.lang-seg') };
+    }""")
+    assert auth_ctrl["theme"] and abs(auth_ctrl["theme"]["w"] - 128) <= 1 and abs(auth_ctrl["theme"]["h"] - 32) <= 1, f"auth-1440 theme: {auth_ctrl['theme']}"
+    assert auth_ctrl["lang"] and abs(auth_ctrl["lang"]["w"] - 256) <= 1 and abs(auth_ctrl["lang"]["h"] - 32) <= 1, f"auth-1440 lang: {auth_ctrl['lang']}"
+    assert not auth_ctrl["theme"]["clipped"] and not auth_ctrl["lang"]["clipped"], f"auth-1440 clipped: {auth_ctrl}"
+    anon_page.set_viewport_size({"width": 375, "height": 812})
+    inspect_common(anon_page, "auth-375")
     assert not anon_errs, f"auth-1440 errors: {anon_errs}"
     anon_ctx.close()
 
@@ -269,8 +295,33 @@ with sync_playwright() as p:
 
     page.goto(origin + "/", wait_until="networkidle")
     inspect_common(page, "portal-1440")
+    for plang in ("zh", "en", "ja"):
+        page.click(f'.lang-opt[data-lang="{plang}"]')
+        page.wait_for_timeout(40)
+        pctrl = page.evaluate("""() => {
+            const grab = (sel) => {
+                const el = document.querySelector(sel);
+                if (!el) return null;
+                const r = el.getBoundingClientRect();
+                return { w: r.width, h: r.height, clipped: el.scrollWidth > el.clientWidth + 1 };
+            };
+            return { lang: grab('.lang-seg'), theme: grab('#js-theme-btn'), logout: grab('#js-logout-btn') };
+        }""")
+        assert pctrl["lang"] and abs(pctrl["lang"]["w"] - 256) <= 1 and abs(pctrl["lang"]["h"] - 32) <= 1, f"portal-1440 {plang} lang: {pctrl['lang']}"
+        assert pctrl["theme"] and abs(pctrl["theme"]["w"] - 128) <= 1 and abs(pctrl["theme"]["h"] - 32) <= 1, f"portal-1440 {plang} theme: {pctrl['theme']}"
+        assert pctrl["logout"] and abs(pctrl["logout"]["w"] - 128) <= 1 and abs(pctrl["logout"]["h"] - 32) <= 1, f"portal-1440 {plang} logout: {pctrl['logout']}"
+        assert not pctrl["lang"]["clipped"] and not pctrl["theme"]["clipped"] and not pctrl["logout"]["clipped"], f"portal-1440 {plang} clipped: {pctrl}"
     page.set_viewport_size({"width": 375, "height": 812})
     inspect_common(page, "portal-375")
+    pctrl_mob = page.evaluate("""() => {
+        const h = (sel) => {
+            const el = document.querySelector(sel);
+            return el ? el.getBoundingClientRect().height : null;
+        };
+        return { lang: h('.lang-seg'), theme: h('#js-theme-btn'), logout: h('#js-logout-btn') };
+    }""")
+    for k, hv in pctrl_mob.items():
+        assert hv is not None and abs(hv - 32) <= 1, f"portal-375 {k} height={hv} != 32"
 
     # 2. Desktop alignment checks across 1440x900 & 2560x1080 and 3 locales (zh, en, ja)
     for lang in ("zh", "en", "ja"):
