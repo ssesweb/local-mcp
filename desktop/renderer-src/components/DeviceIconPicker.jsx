@@ -1,7 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Upload } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { cn } from "@/lib/utils";
 
 const COPY = {
   zh: {
@@ -13,6 +11,7 @@ const COPY = {
       mac: "Mac",
       linux: "Linux",
       server: "服务器",
+      cloud: "云端",
     },
   },
   en: {
@@ -24,6 +23,7 @@ const COPY = {
       mac: "Mac",
       linux: "Linux",
       server: "Server",
+      cloud: "Cloud",
     },
   },
   ja: {
@@ -35,6 +35,7 @@ const COPY = {
       mac: "Mac",
       linux: "Linux",
       server: "サーバー",
+      cloud: "クラウド",
     },
   },
 };
@@ -100,31 +101,28 @@ export function DeviceIconPicker({ lang = "auto" }) {
   return (
     <div className="flex h-12 items-center justify-between gap-3">
       <span className="text-[14px] text-foreground">{t.label}</span>
-      <div className="inline-flex h-8 shrink-0 items-center gap-0.5 rounded-[2px] border border-border bg-muted/40 p-0.5">
+      <div className="inline-grid h-8 shrink-0 grid-cols-[repeat(6,32px)_64px] items-center rounded-[2px] border border-border bg-muted/40 p-0.5">
         {presets.map((p) => {
           const selected = activeId === p.id;
           const title = t.presets[p.id] || p.id;
           return (
-            <button
+            <Button
               key={p.id}
               type="button"
+              variant={selected ? "default" : "ghost"}
+              size="xs"
               disabled={busy}
               title={title}
               aria-label={title}
+              className="h-full w-full px-0"
               onClick={() => handlePreset(p.id)}
-              className={cn(
-                "flex h-full w-7 items-center justify-center rounded-[2px] transition-colors",
-                selected
-                  ? "bg-primary/20 ring-1 ring-inset ring-primary"
-                  : "hover:bg-background/60"
-              )}
             >
               <img
                 src={p.previewDataUrl}
                 alt={title}
-                className="h-5 w-5 rounded-[2px] object-cover"
+                className="h-4 w-4 rounded-[2px] object-cover"
               />
-            </button>
+            </Button>
           );
         })}
         <Button
@@ -132,19 +130,10 @@ export function DeviceIconPicker({ lang = "auto" }) {
           variant={isCustom ? "default" : "ghost"}
           size="xs"
           disabled={busy}
-          className="h-full gap-1 rounded-[2px] px-2"
+          className="h-full w-full px-1.5"
           onClick={handleUpload}
         >
-          {isCustom && iconState?.previewDataUrl ? (
-            <img
-              src={iconState.previewDataUrl}
-              alt={t.customBtn}
-              className="h-4 w-4 rounded-[2px] object-cover"
-            />
-          ) : (
-            <Upload className="h-3 w-3" />
-          )}
-          <span>{t.customBtn}</span>
+          {t.customBtn}
         </Button>
       </div>
     </div>

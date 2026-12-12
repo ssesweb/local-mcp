@@ -7,7 +7,7 @@ const path = require("node:path");
 const PUBLIC_DIR = path.resolve(__dirname, "../src/ui/public");
 const PRESETS_DIR = path.join(PUBLIC_DIR, "presets");
 
-const PRESET_IDS = ["default", "windows", "mac", "linux", "server"];
+const PRESET_IDS = ["default", "windows", "mac", "linux", "server", "cloud"];
 const TARGET_PNG_SIZE = 128;
 const ICO_SIZES = [32, 48];
 

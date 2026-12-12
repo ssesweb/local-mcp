@@ -14769,7 +14769,7 @@ test("desktop device-icon presets, center-crop compression, and multi-size ICO",
   const init = deviceIcon.getDeviceIconState({ baseDir: tmpDir });
   assert.equal(init.mode, "default");
   assert.equal(init.presetId, "default");
-  assert.equal(init.presets.length, 5);
+  assert.equal(init.presets.length, 6);
   assert.ok(init.previewDataUrl.startsWith("data:image/png;base64,"));
 
   // 2. Preset switch writes custom-icon.png + custom-icon.ico + metadata
