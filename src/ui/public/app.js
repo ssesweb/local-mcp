@@ -164,6 +164,7 @@ function isDrawerRightViewport() {
 const STICKY_BOTTOM_THRESHOLD = 52;
 const LEFT_W_STORAGE_KEY = "lmcp_ui_left_w";
 const RIGHT_W_STORAGE_KEY = "lmcp_ui_right_w";
+const SEAM_MIGRATION_KEY = "lmcp_ui_seam_w_v2";
 
 function readStoredWidth(key) {
   const raw = localStorage.getItem(key);
@@ -172,10 +173,20 @@ function readStoredWidth(key) {
   return Number.isFinite(n) && n > 0 ? Math.round(n) : null;
 }
 
+try {
+  if (!localStorage.getItem(SEAM_MIGRATION_KEY)) {
+    const legacyRight = readStoredWidth(RIGHT_W_STORAGE_KEY);
+    if (legacyRight === 403 || legacyRight === 539) {
+      localStorage.removeItem(RIGHT_W_STORAGE_KEY);
+    }
+    localStorage.setItem(SEAM_MIGRATION_KEY, "1");
+  }
+} catch {}
+
 const MOD_BTN_W = 128;
 const MOD_GRID_GAP = 8;
-const PANE_RESIZER_W = 5;
-const ALIGNED_RIGHT_DEFAULT = MOD_BTN_W * 3 + MOD_GRID_GAP * 3 - PANE_RESIZER_W;
+const PANE_RESIZER_W = 8;
+const ALIGNED_RIGHT_DEFAULT = MOD_BTN_W * 3 + MOD_GRID_GAP * 2 + 16;
 
 function getPaneTierBounds() {
   const vw = window.innerWidth || 1440;
@@ -184,8 +195,8 @@ function getPaneTierBounds() {
       leftDefault: 360,
       leftMin: 240,
       leftMax: Math.min(520, Math.floor(vw * 0.28)),
-      rightDefault: ALIGNED_RIGHT_DEFAULT,
-      rightMin: 360,
+      rightDefault: MOD_BTN_W * 3 + MOD_GRID_GAP * 2 + 24,
+      rightMin: MOD_BTN_W * 2 + MOD_GRID_GAP + 24,
       rightMax: Math.min(920, Math.floor(vw * 0.44)),
       minCenter: 540,
       rightIsOverlay: false,
@@ -208,8 +219,8 @@ function getPaneTierBounds() {
     leftMin: 220,
     leftMax: 440,
     rightDefault: ALIGNED_RIGHT_DEFAULT,
-    rightMin: 300,
-    rightMax: 680,
+    rightMin: MOD_BTN_W * 2 + MOD_GRID_GAP + 16,
+    rightMax: 696,
     minCenter: 480,
     rightIsOverlay: vw < 1280,
   };
@@ -224,7 +235,7 @@ function getEffectivePaneWidths() {
   if (vw >= 960) {
     const leftActive = !state.pcSidebarCollapsed;
     const rightInline = state.rightPanelOpen && !bounds.rightIsOverlay;
-    const resizerBudget = (leftActive ? 5 : 0) + (rightInline ? 5 : 0);
+    const resizerBudget = (leftActive ? PANE_RESIZER_W : 0) + (rightInline ? PANE_RESIZER_W : 0);
     const maxCombined = Math.max(220, vw - resizerBudget - bounds.minCenter);
 
     if (leftActive && rightInline) {
@@ -296,42 +307,27 @@ function dedupePaneSnapTargets(rawTargets, minVal, maxVal) {
 
 function collectPaneSnapTargets({ side, vw, bounds, effLeft, effRight, maxLeft, maxRight }) {
   const targets = [];
-  const detailHeader = document.getElementById("detail-header-region");
-  const detailStyle = detailHeader ? getComputedStyle(detailHeader) : null;
-  const fallbackEdge = vw >= 1920 ? 24 : vw < 1280 ? 14 : 16;
-  const detailPadRight = detailStyle ? parseFloat(detailStyle.paddingRight) || fallbackEdge : fallbackEdge;
 
   if (side === "right") {
     const topbarBtns = Array.from(document.querySelectorAll(".topbar-actions .btn")).filter((el) => {
       const r = el.getBoundingClientRect();
       return r.width > 0 && r.height > 0;
     });
-    let leftmostBtnLeft = Infinity;
     for (const btn of topbarBtns) {
       const r = btn.getBoundingClientRect();
-      if (r.left < leftmostBtnLeft) leftmostBtnLeft = r.left;
-      const alignedW = Math.round(vw - r.right - PANE_RESIZER_W - detailPadRight);
+      // Right-pane starts flush with r.left; 8px resizer fills exact --grid-gap so [工作区] aligns with previous button's right AND [文件] aligns with r.left simultaneously!
+      const alignedW = Math.round(vw - r.left);
       targets.push({
         width: alignedW,
-        guideX: Math.round(r.right),
-        threshold: PANE_SNAP_BTN_THRESHOLD,
-        priority: 1,
-        kind: "topbar-btn",
-      });
-    }
-    if (Number.isFinite(leftmostBtnLeft)) {
-      const extraEdgeX = leftmostBtnLeft - MOD_GRID_GAP;
-      targets.push({
-        width: Math.round(vw - extraEdgeX - PANE_RESIZER_W - detailPadRight),
-        guideX: Math.round(extraEdgeX),
+        guideX: Math.round(r.left - PANE_RESIZER_W / 2),
         threshold: PANE_SNAP_BTN_THRESHOLD,
         priority: 1,
         kind: "topbar-btn",
       });
     }
     targets.push({
-      width: ALIGNED_RIGHT_DEFAULT,
-      guideX: Math.round(vw - ALIGNED_RIGHT_DEFAULT - PANE_RESIZER_W - detailPadRight),
+      width: bounds.rightDefault,
+      guideX: Math.round(vw - bounds.rightDefault - PANE_RESIZER_W / 2),
       threshold: PANE_SNAP_BTN_THRESHOLD,
       priority: 1,
       kind: "default",
@@ -6759,12 +6755,12 @@ function bindPaneResizers() {
 
       const maxLeft =
         state.rightPanelOpen && !bounds.rightIsOverlay
-          ? Math.max(bounds.leftMin, Math.min(bounds.leftMax, vw - effRight - 10 - bounds.minCenter))
-          : Math.max(bounds.leftMin, Math.min(bounds.leftMax, vw - 5 - bounds.minCenter));
+          ? Math.max(bounds.leftMin, Math.min(bounds.leftMax, vw - effRight - PANE_RESIZER_W * 2 - bounds.minCenter))
+          : Math.max(bounds.leftMin, Math.min(bounds.leftMax, vw - PANE_RESIZER_W - bounds.minCenter));
       const maxRight =
         !state.pcSidebarCollapsed && !bounds.rightIsOverlay
-          ? Math.max(bounds.rightMin, Math.min(bounds.rightMax, vw - effLeft - 10 - bounds.minCenter))
-          : Math.max(bounds.rightMin, Math.min(bounds.rightMax, vw - 5 - bounds.minCenter));
+          ? Math.max(bounds.rightMin, Math.min(bounds.rightMax, vw - effLeft - PANE_RESIZER_W * 2 - bounds.minCenter))
+          : Math.max(bounds.rightMin, Math.min(bounds.rightMax, vw - PANE_RESIZER_W - bounds.minCenter));
       const snapTargets = collectPaneSnapTargets({ side, vw, bounds, effLeft, effRight, maxLeft, maxRight });
       const oppositeHandle = bodyEl.querySelector(side === "left" ? ".pane-resizer-right" : ".pane-resizer-left");
 

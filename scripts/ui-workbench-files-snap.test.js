@@ -345,7 +345,8 @@ test("Playwright E2E: bilateral resizer magnetic snap, narrow sidebar graceful h
   assert.ok(tb.barH <= 46, `Files toolbar should stay single-row, got height=${tb.barH}`);
   assert.ok(Math.abs(tb.crumbTop - tb.refreshTop) <= 12, `Refresh wrapped onto second row: ${JSON.stringify(tb)}`);
 
-  // 2. Right resizer magnetic snap: drag left then back near 415px -> snaps cleanly to 403px (ws aligns with quota)
+  // 2. Right resizer bilateral snap: drag left then back near 428px -> snaps cleanly to 416px
+  //    Simultaneously aligns LEFT ([工作区] == [额度]) AND RIGHT ([文件] left == [权限与语言] left, [×] right == [退出] right)!
   const rHandle = await page.locator(".pane-resizer-right").boundingBox();
   assert.ok(rHandle);
   const rx = rHandle.x + rHandle.width / 2;
@@ -360,13 +361,27 @@ test("Playwright E2E: bilateral resizer magnetic snap, narrow sidebar graceful h
   assert.equal(await page.locator("#pane-snap-guide").count(), 0, "Snap guide should clear after drag");
   const aligned1 = await page.evaluate(() => {
     const q = document.querySelector('.topbar-actions [data-action="open-quota"]').getBoundingClientRect();
+    const p = document.querySelector('.topbar-actions [data-action="open-perms"]').getBoundingClientRect();
+    const lo = document.querySelector('.topbar-actions [data-action="logout"]').getBoundingClientRect();
     const w = document.querySelector('.detail-header-actions [data-action="toggle-right-panel"]').getBoundingClientRect();
-    return { stored: localStorage.getItem("lmcp_ui_right_w"), qRight: q.right, wRight: w.right };
+    const f = document.querySelector('#right-pane-region [data-tab="files"]').getBoundingClientRect();
+    const x = document.querySelector('#right-pane-region [data-action="toggle-right-panel"]').getBoundingClientRect();
+    return {
+      stored: localStorage.getItem("lmcp_ui_right_w"),
+      qRight: q.right,
+      wRight: w.right,
+      pLeft: p.left,
+      fLeft: f.left,
+      loRight: lo.right,
+      xRight: x.right,
+    };
   });
-  assert.equal(aligned1.stored, "403", `Expected right snap to 403, got ${JSON.stringify(aligned1)}`);
+  assert.equal(aligned1.stored, "416", `Expected right snap to 416, got ${JSON.stringify(aligned1)}`);
   assert.ok(Math.abs(aligned1.qRight - aligned1.wRight) <= 1, `Expected ws aligned with quota: ${JSON.stringify(aligned1)}`);
+  assert.ok(Math.abs(aligned1.pLeft - aligned1.fLeft) <= 1, `Expected Files tab left aligned with Perms left: ${JSON.stringify(aligned1)}`);
+  assert.ok(Math.abs(aligned1.loRight - aligned1.xRight) <= 1, `Expected close btn right aligned with Logout right: ${JSON.stringify(aligned1)}`);
 
-  // 3. Right resizer magnetic snap to next topbar button (+ 新建会话, 539px)
+  // 3. Right resizer bilateral snap to next topbar slot (552px: [工作区]==[新建会话] AND [文件]==[额度])
   const rHandle2 = await page.locator(".pane-resizer-right").boundingBox();
   const rx2 = rHandle2.x + rHandle2.width / 2;
   await page.mouse.move(rx2, ry);
@@ -376,18 +391,52 @@ test("Playwright E2E: bilateral resizer magnetic snap, narrow sidebar graceful h
   await page.waitForTimeout(80);
   const aligned2 = await page.evaluate(() => {
     const n = document.querySelector('.topbar-actions [data-action="open-create"]').getBoundingClientRect();
+    const q = document.querySelector('.topbar-actions [data-action="open-quota"]').getBoundingClientRect();
     const w = document.querySelector('.detail-header-actions [data-action="toggle-right-panel"]').getBoundingClientRect();
-    return { stored: localStorage.getItem("lmcp_ui_right_w"), nRight: n.right, wRight: w.right };
+    const f = document.querySelector('#right-pane-region [data-tab="files"]').getBoundingClientRect();
+    return {
+      stored: localStorage.getItem("lmcp_ui_right_w"),
+      nRight: n.right,
+      wRight: w.right,
+      qLeft: q.left,
+      fLeft: f.left,
+    };
   });
-  assert.equal(aligned2.stored, "539", `Expected right snap to 539, got ${JSON.stringify(aligned2)}`);
+  assert.equal(aligned2.stored, "552", `Expected right snap to 552, got ${JSON.stringify(aligned2)}`);
   assert.ok(Math.abs(aligned2.nRight - aligned2.wRight) <= 1, `Expected ws aligned with new-session: ${JSON.stringify(aligned2)}`);
+  assert.ok(Math.abs(aligned2.qLeft - aligned2.fLeft) <= 1, `Expected Files tab left aligned with Quota left: ${JSON.stringify(aligned2)}`);
 
-  // Reset right resizer via double-click
+  // 3b. Right resizer bilateral snap to narrow slot (280px: [工作区]==[权限与语言] AND [文件]==[自动])
+  const rHandle2b = await page.locator(".pane-resizer-right").boundingBox();
+  const rx2b = rHandle2b.x + rHandle2b.width / 2;
+  await page.mouse.move(rx2b, ry);
+  await page.mouse.down();
+  await page.mouse.move(rx2b + 266, ry, { steps: 10 });
+  await page.mouse.up();
+  await page.waitForTimeout(80);
+  const aligned2b = await page.evaluate(() => {
+    const p = document.querySelector('.topbar-actions [data-action="open-perms"]').getBoundingClientRect();
+    const th = document.querySelector('.topbar-actions [data-action="toggle-theme"]').getBoundingClientRect();
+    const w = document.querySelector('.detail-header-actions [data-action="toggle-right-panel"]').getBoundingClientRect();
+    const f = document.querySelector('#right-pane-region [data-tab="files"]').getBoundingClientRect();
+    return {
+      stored: localStorage.getItem("lmcp_ui_right_w"),
+      pRight: p.right,
+      wRight: w.right,
+      thLeft: th.left,
+      fLeft: f.left,
+    };
+  });
+  assert.equal(aligned2b.stored, "280", `Expected right snap to 280, got ${JSON.stringify(aligned2b)}`);
+  assert.ok(Math.abs(aligned2b.pRight - aligned2b.wRight) <= 1, `Expected ws aligned with perms: ${JSON.stringify(aligned2b)}`);
+  assert.ok(Math.abs(aligned2b.thLeft - aligned2b.fLeft) <= 1, `Expected Files tab left aligned with Theme left: ${JSON.stringify(aligned2b)}`);
+
+  // Reset right resizer via double-click (back to 416)
   const rHandle3 = await page.locator(".pane-resizer-right").boundingBox();
   await page.mouse.dblclick(rHandle3.x + rHandle3.width / 2, ry);
   await page.waitForTimeout(80);
 
-  // 4. Left resizer magnetic snap (near 403px symmetric / brand-code landmark) & narrow hiding (220px)
+  // 4. Left resizer magnetic snap (near 416px symmetric / brand-code landmark) & narrow hiding (220px)
   const lHandle = await page.locator(".pane-resizer-left").boundingBox();
   const lx = lHandle.x + lHandle.width / 2;
   await page.mouse.move(lx, ry);
@@ -400,7 +449,7 @@ test("Playwright E2E: bilateral resizer magnetic snap, narrow sidebar graceful h
     const stored = Number(localStorage.getItem("lmcp_ui_left_w"));
     const brandCode = document.querySelector(".topbar .brand-code")?.getBoundingClientRect();
     const resizer = document.querySelector(".pane-resizer-left")?.getBoundingClientRect();
-    const resizerCenter = resizer ? resizer.left + resizer.width / 2 : stored + 2.5;
+    const resizerCenter = resizer ? resizer.left + resizer.width / 2 : stored + 4;
     return {
       stored,
       resizerCenter,
@@ -408,8 +457,8 @@ test("Playwright E2E: bilateral resizer magnetic snap, narrow sidebar graceful h
     };
   });
   const alignedToBrand = leftCheck.brandCodeRight !== null && Math.abs(leftCheck.resizerCenter - (leftCheck.brandCodeRight + 4.5)) <= 2;
-  const alignedSymmetric = Math.abs(leftCheck.stored - 403) <= 1;
-  assert.ok(alignedToBrand || alignedSymmetric, `Expected left resizer aligned to topbar landmark or symmetric 403: ${JSON.stringify(leftCheck)}`);
+  const alignedSymmetric = Math.abs(leftCheck.stored - 416) <= 1;
+  assert.ok(alignedToBrand || alignedSymmetric, `Expected left resizer aligned to topbar landmark or symmetric 416: ${JSON.stringify(leftCheck)}`);
 
   // Drag left sidebar down to 220px and assert graceful progressive hiding with zero wrap/clipping
   const lHandle2 = await page.locator(".pane-resizer-left").boundingBox();
@@ -522,6 +571,20 @@ test("Playwright E2E: bilateral resizer magnetic snap, narrow sidebar graceful h
       await page.waitForSelector("#detail-header-region", { timeout: 10000 });
       await page.waitForTimeout(120);
       await inspectCommon(`viewport-${lang}-${vw}x${vh}`);
+      if (vw >= 1280) {
+        const bi = await page.evaluate(() => {
+          const q = document.querySelector('.topbar-actions [data-action="open-quota"]').getBoundingClientRect();
+          const p = document.querySelector('.topbar-actions [data-action="open-perms"]').getBoundingClientRect();
+          const lo = document.querySelector('.topbar-actions [data-action="logout"]').getBoundingClientRect();
+          const w = document.querySelector('.detail-header-actions [data-action="toggle-right-panel"]').getBoundingClientRect();
+          const f = document.querySelector('#right-pane-region [data-tab="files"]').getBoundingClientRect();
+          const x = document.querySelector('#right-pane-region [data-action="toggle-right-panel"]').getBoundingClientRect();
+          return { qRight: q.right, wRight: w.right, pLeft: p.left, fLeft: f.left, loRight: lo.right, xRight: x.right };
+        });
+        assert.ok(Math.abs(bi.qRight - bi.wRight) <= 1, `${lang}-${vw}x${vh} ws vs quota: ${JSON.stringify(bi)}`);
+        assert.ok(Math.abs(bi.pLeft - bi.fLeft) <= 1, `${lang}-${vw}x${vh} files vs perms: ${JSON.stringify(bi)}`);
+        assert.ok(Math.abs(bi.loRight - bi.xRight) <= 1, `${lang}-${vw}x${vh} close vs logout: ${JSON.stringify(bi)}`);
+      }
     }
   }
 

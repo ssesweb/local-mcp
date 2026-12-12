@@ -74,7 +74,7 @@
   - 所有明文密钥显隐开关（连接地址、自定义密钥、通用设置固定密钥、FRP Token）均按容器级作用域（`data-secret-scope`）管理：容器内复制/编辑保持明文，焦点移出容器、点击外部区域、切换导航页或窗口失焦时立即自动恢复遮罩态。
 - **表单回显与遮罩态**：子域名前缀输入框直接根据已绑定完整域名（`cfAuthHostname` 与 `cfAuthZoneName`）推导真实前缀回显；密码与令牌输入框在遮罩态采用无衬线字体加宽字距（`font-sans tracking-wider`），并预留 `pr-8` 右侧显隐图标空间。
 - **远程工作台三栏架构、交互增强与信息流**：
-  - **三档自适应与可拖拽分栏**：桌面端（`>= 1080px`）采用可拖拽左会话栏（`220px–460px`）+ `820px` 居中主对话列 + 可折叠/可拖拽右侧工具栏（`300px–680px`，默认宽与右区 3 颗 `128px` 按钮严格对齐，`ALIGNED_RIGHT_DEFAULT = 403`，含 `文件` / `变更` / `终端` 三签），双击分隔线还原默认宽度并持久化至 `localStorage`；平板端与手机端采用侧滑抽屉与全屏主从视图。
+  - **三档自适应与可拖拽分栏**：桌面端（`>= 1080px`）采用可拖拽左会话栏（`220px–460px`）+ `820px` 居中主对话列 + 可折叠/可拖拽右侧工具栏（`280px–696px`，采用与 `--grid-gap` 一致的 `8px` 分隔轨并在展开态收零缝隙两侧内边距，默认宽与右区 3 颗 `128px` 按钮严格双侧零误差对齐，`ALIGNED_RIGHT_DEFAULT = 416` / 超宽屏 `424`，含 `文件` / `变更` / `终端` 三签），支持双侧磁吸对齐与双击还原默认宽度并持久化至 `localStorage`；平板端与手机端采用侧滑抽屉与全屏主从视图。
   - **零截断筛选与深度链接**：左侧会话筛选使用统一机能风可搜索下拉框（引擎筛选 + 项目筛选），完整消除横向溢出与视觉割裂感；支持 `/remote/chat/{deviceId}/{agent}/session/{id}` 与 `/remote/chat/{agent}/session/{id}` 深度链接直达与浏览器前进/后退同步。
   - **持久化鉴权与直粘链接登录**：支持在登录框直接粘贴完整连接地址（自动提取 `secret-key=` / `#k=`）或纯密钥，签发 30 天持久化 HttpOnly HMAC Cookie（与服务端 `SECRET_KEY` 绑定，重启不掉线、换密钥立即失效），配合 IP 失败限流锁定且更换密钥后自动解封。
   - **DSH 风格集成输入卡与引用追加**：多行输入卡集成 `/` 本地技能选择器（可移除芯片）、标准 `GOAL` 模式开关、真实会话上下文/额度 `tabular-nums` 遥测条（缺失实时数据时以 `—` 占位呈现），以及对话正文划词浮出「引用追加」胶囊。
@@ -92,7 +92,7 @@
 2. **设计令牌、标准组件与双端模数栅格检验**：
    - 核验色彩令牌（`ZENITH` / `ECLIPSE`）、Lucide 图标体系（`ICON_SIZE` / `ICON_STROKE`，含登录页矢量 `<Terminal />` 品牌图标）、全端字号（`>= 13px`）与几何切角圆角（`<= 3px`）严格对齐本文档第 2–3 节；
    - 桌面端核验全部交互控件复用标准 `<Button>` / `<Switch>` / `<Select>` 组件，右侧控件宽度严格对齐 `U = 64px` 整数倍模数（`32px` / `64px` / `128px` / `192px` / `256px` 内宽 / `262px` 外框）与统一 `px-4` 卡片内边距；
-   - 远程工作台核验 `styles.css` 与 `app.js` 严格采用 `--grid-unit: 64px`、`--btn-mod-w: 128px`、`--btn-icon-mod-w: 32px`、`--right-pane-default-w`、`ALIGNED_RIGHT_DEFAULT = 403`、`--btn-h: 32px` 与 5 档响应式 `--edge-x` 基准线。
+   - 远程工作台核验 `styles.css` 与 `app.js` 严格采用 `--grid-unit: 64px`、`--btn-mod-w: 128px`、`--btn-icon-mod-w: 32px`、`--pane-resizer-w: 8px`、`--right-pane-default-w`、`ALIGNED_RIGHT_DEFAULT = 416`、`--btn-h: 32px` 与 5 档响应式 `--edge-x` 基准线。
 3. **跨端门禁脚本、真实浏览器像素验收与读文档哨兵确认**：
    - 执行 `npm run check` 通过通用工程底线校验（`>= 13px` 字号、`<= 3px` 几何圆角、工具 Schema 闭合与体积预算）及 `[SOFT-CHECK]` 软提醒，并执行 `node --test scripts/ui-layout-gate.test.js` 在无头浏览器中实测全视口模数对齐与零溢出；涉及界面、三语文案或设计规范变更提交 `.githooks/pre-commit` 时，在 `LOCALMCP_DOC_ACK` 中携带本节确认口令即可放行。
 - 本节阅读确认口令：`LOCALMCP_DOC_ACK` 包含 `design-grid-ack`

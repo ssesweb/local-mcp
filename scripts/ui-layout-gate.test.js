@@ -82,11 +82,12 @@ test("Web UI gate enforces modular 64px grid tokens, >=13px font floor, <=3px bo
     assert.equal(cssSrc.includes(forbiddenWidth), false, `Forbidden non-modular ${forbiddenWidth} in styles.css`);
   }
 
-  // Modular tokens & right-pane default formula must stay intact
+  // Modular tokens & right-pane bilateral alignment default formula must stay intact
   assert.match(cssSrc, /--btn-mod-w:\s*128px;/);
   assert.match(cssSrc, /--btn-icon-mod-w:\s*32px;/);
   assert.match(cssSrc, /--grid-gap:\s*8px;/);
-  assert.match(cssSrc, /--right-pane-default-w:\s*calc\(var\(--btn-mod-w\)\s*\*\s*3\s*\+\s*var\(--grid-gap\)\s*\*\s*3\s*-\s*var\(--pane-resizer-w\)\);/);
+  assert.match(cssSrc, /--pane-resizer-w:\s*8px;/);
+  assert.match(cssSrc, /--right-pane-default-w:\s*calc\(var\(--btn-mod-w\)\s*\*\s*3\s*\+\s*var\(--grid-gap\)\s*\*\s*2\s*\+\s*var\(--edge-x\)\);/);
 
   // No raw ASCII >_ badge in auth-page
   assert.equal(authSrc.includes("&gt;_"), false, "auth-page.js must use Lucide SVG instead of ASCII >_");
@@ -111,8 +112,8 @@ test("Web UI gate enforces modular 64px grid tokens, >=13px font floor, <=3px bo
     "window",
     `${fnMatch[0]}; return getPaneTierBounds();`
   );
-  assert.equal(evalBounds({ innerWidth: 1440 }).rightDefault, 403);
-  assert.equal(evalBounds({ innerWidth: 2560 }).rightDefault, 403);
+  assert.equal(evalBounds({ innerWidth: 1440 }).rightDefault, 416);
+  assert.equal(evalBounds({ innerWidth: 2560 }).rightDefault, 424);
   assert.equal(evalBounds({ innerWidth: 1180 }).rightIsOverlay, true);
 });
 

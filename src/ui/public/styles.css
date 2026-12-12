@@ -62,8 +62,8 @@
   --grid-gap: 8px;
   --btn-mod-w: 128px;
   --btn-icon-mod-w: 32px;
-  --pane-resizer-w: 5px;
-  --right-pane-default-w: calc(var(--btn-mod-w) * 3 + var(--grid-gap) * 3 - var(--pane-resizer-w));
+  --pane-resizer-w: 8px;
+  --right-pane-default-w: calc(var(--btn-mod-w) * 3 + var(--grid-gap) * 2 + var(--edge-x));
   --chat-col-max: 820px;
   --btn-radius: 2px;
   --btn-h: 32px;
@@ -441,12 +441,12 @@ button {
   min-height: 0;
   overflow: hidden;
   display: grid;
-  grid-template-columns: var(--left-w, 308px) 5px minmax(0, 1fr);
+  grid-template-columns: var(--left-w, 308px) var(--pane-resizer-w) minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
 }
 
 .cockpit-body.right-panel-open {
-  grid-template-columns: var(--left-w, 308px) 5px minmax(0, 1fr) 5px var(--right-w, var(--right-pane-default-w));
+  grid-template-columns: var(--left-w, 308px) var(--pane-resizer-w) minmax(0, 1fr) var(--pane-resizer-w) var(--right-w, var(--right-pane-default-w));
 }
 
 .cockpit-body.pc-sidebar-collapsed {
@@ -454,7 +454,7 @@ button {
 }
 
 .cockpit-body.pc-sidebar-collapsed.right-panel-open {
-  grid-template-columns: 0px 0px minmax(0, 1fr) 5px var(--right-w, var(--right-pane-default-w));
+  grid-template-columns: 0px 0px minmax(0, 1fr) var(--pane-resizer-w) var(--right-w, var(--right-pane-default-w));
 }
 
 .cockpit-body.pc-sidebar-collapsed .session-pane,
@@ -472,7 +472,7 @@ button {
 
 .pane-resizer {
   position: relative;
-  width: 5px;
+  width: var(--pane-resizer-w);
   cursor: col-resize;
   background: transparent;
   z-index: 12;
@@ -480,12 +480,33 @@ button {
   touch-action: none;
 }
 
+.pane-resizer-left {
+  background: linear-gradient(to right, var(--rail) 50%, var(--bg) 50%);
+}
+
+.pane-resizer-right {
+  background: linear-gradient(to right, var(--bg) 50%, var(--rail) 50%);
+}
+
+.pane-resizer::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: var(--pane-head-h);
+  background: var(--rail);
+  border-bottom: 1px solid var(--border);
+  box-sizing: border-box;
+  pointer-events: none;
+}
+
 .pane-resizer::after {
   content: "";
   position: absolute;
   top: 0;
   bottom: 0;
-  left: 2px;
+  left: 3.5px;
   width: 1px;
   background: var(--border);
   transition: background-color 100ms linear, width 100ms linear, left 100ms linear;
@@ -493,20 +514,20 @@ button {
 
 .pane-resizer:hover::after,
 .pane-resizer.is-dragging::after {
-  left: 1px;
+  left: 2.5px;
   width: 3px;
   background: var(--gold);
 }
 
 .pane-resizer.is-snapped::after {
-  left: 1px;
+  left: 2.5px;
   width: 3px;
   background: var(--gold);
   box-shadow: 0 0 0 1px var(--gold-soft);
 }
 
 .pane-resizer.is-sync-match::after {
-  left: 1px;
+  left: 3px;
   width: 2px;
   background: var(--gold);
   opacity: 0.78;
@@ -4618,7 +4639,7 @@ html:not(.dark) .wb-image-checker {
 
   .cockpit-body,
   .cockpit-body.right-panel-open {
-    grid-template-columns: var(--left-w, 300px) 5px minmax(0, 1fr);
+    grid-template-columns: var(--left-w, 300px) var(--pane-resizer-w) minmax(0, 1fr);
   }
 
   .cockpit-body.pc-sidebar-collapsed,
@@ -6214,21 +6235,43 @@ html:not(.dark) .wb-image-checker {
   padding: 0 6px;
 }
 
-.cockpit-body.is-right-compact .right-pane-head {
-  padding: 0 10px;
-}
-
 .cockpit-body.is-right-compact .right-tab-btn {
   padding: 0 7px;
   gap: 4px;
 }
 
-.cockpit-body.is-right-compact .wb-files-toolbar {
-  padding: 6px 10px;
-}
-
 .cockpit-body.is-center-compact .detail-sub-cwd {
   display: none;
+}
+
+@media (min-width: 960px) {
+  .cockpit-body .session-pane {
+    border-right: 0;
+  }
+}
+
+@media (min-width: 1280px) {
+  .cockpit-body.right-panel-open .detail-header {
+    padding-right: 0;
+  }
+
+  .cockpit-body.right-panel-open .right-pane {
+    border-left: 0;
+  }
+
+  .cockpit-body.right-panel-open .right-pane-head {
+    padding-left: 0;
+  }
+
+  .cockpit-body.right-panel-open .wb-files-toolbar,
+  .cockpit-body.right-panel-open .wb-create-row,
+  .cockpit-body.right-panel-open .wb-batch-bar {
+    padding-left: 8px;
+  }
+
+  .cockpit-body.right-panel-open .wb-file-row-wrap .wb-file-row {
+    padding-left: 8px;
+  }
 }
 
 .pane-kicker-btn {
