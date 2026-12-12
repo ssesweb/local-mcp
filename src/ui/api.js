@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { createReadStream, readFileSync } from "node:fs";
-import { chmod, lstat, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -238,6 +238,99 @@ const SECURITY_HEADERS = {
   "X-Frame-Options": "DENY",
   "Cache-Control": "no-cache",
 };
+
+const MAX_WORKSPACE_DELETE_BATCH = 200;
+
+function normalizePathForCompare(rawPath) {
+  let clean = path.resolve(String(rawPath || ""));
+  const root = path.parse(clean).root;
+  while (clean.length > root.length && (clean.endsWith("/") || clean.endsWith("\\"))) {
+    clean = clean.slice(0, -1);
+  }
+  return process.platform === "win32" ? clean.toLowerCase() : clean;
+}
+
+async function resolveNormalizedComparePath(targetPath) {
+  const resolved = path.resolve(String(targetPath || ""));
+  try {
+    return normalizePathForCompare(await realpath(resolved));
+  } catch {
+    const parent = path.dirname(resolved);
+    try {
+      const realParent = await realpath(parent);
+      return normalizePathForCompare(path.join(realParent, path.basename(resolved)));
+    } catch {
+      return normalizePathForCompare(resolved);
+    }
+  }
+}
+
+function isSameOrSubPath(parentNorm, childNorm) {
+  if (!parentNorm || !childNorm) return false;
+  if (parentNorm === childNorm) return true;
+  const rel = path.relative(parentNorm, childNorm);
+  return Boolean(rel && rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function validateWorkspaceEntryRelName(rawName, kind) {
+  if (typeof rawName !== "string") {
+    return { ok: false, error: "Invalid name" };
+  }
+  let cleaned = rawName.trim().replace(/\\/g, "/");
+  if (kind === "dir") {
+    cleaned = cleaned.replace(/\/+$/, "");
+  }
+  if (!cleaned || cleaned.startsWith("/") || /^[A-Za-z]:/.test(cleaned) || /[\x00-\x1f]/.test(cleaned)) {
+    return { ok: false, error: "Invalid name or path" };
+  }
+  const segments = cleaned.split("/");
+  if (segments.length === 0 || segments.length > 24) {
+    return { ok: false, error: "Invalid path depth" };
+  }
+  for (const seg of segments) {
+    if (!seg || seg === "." || seg === ".." || seg.length > 255) {
+      return { ok: false, error: "Invalid path segment" };
+    }
+    if (seg === ".env" || seg.startsWith(".env.")) {
+      return { ok: false, error: "Managing .env files here is not allowed" };
+    }
+    if (process.platform === "win32" && /[<>:"|?*]/.test(seg)) {
+      return { ok: false, error: "Name contains characters not allowed on Windows" };
+    }
+  }
+  return { ok: true, relPath: segments.join("/"), segments };
+}
+
+async function assertSafeWorkspaceDeleteTarget(targetPath, rootDir, config) {
+  const rootNorm = await resolveNormalizedComparePath(rootDir);
+  const targetNorm = normalizePathForCompare(targetPath);
+  const parsedRoot = normalizePathForCompare(path.parse(targetNorm).root);
+  if (targetNorm === parsedRoot) {
+    throw new Error("Refusing to delete filesystem root.");
+  }
+  const homeNorm = await resolveNormalizedComparePath(os.homedir());
+  if (targetNorm === homeNorm) {
+    throw new Error("Refusing to delete user home directory.");
+  }
+  if (targetNorm === rootNorm) {
+    throw new Error("Refusing to delete workspace root directory.");
+  }
+  if (!isSameOrSubPath(rootNorm, targetNorm)) {
+    throw new Error("Target escapes workspace root.");
+  }
+  const roots = Array.isArray(config?.state?.allowedRoots) ? config.state.allowedRoots : [];
+  for (const r of roots) {
+    const allowedNorm = await resolveNormalizedComparePath(r);
+    if (targetNorm === allowedNorm) {
+      throw new Error("Refusing to delete authorized root directory.");
+    }
+  }
+  const baseName = path.basename(targetPath);
+  if (baseName === ".env" || baseName.startsWith(".env.")) {
+    throw new Error("Refusing to delete .env file via workspace explorer.");
+  }
+  return targetNorm;
+}
 
 function buildSessionListQuery(searchParams) {
   const engineFilters = parseSessionFilterValues(searchParams.getAll("engine"), { splitComma: true });
@@ -1163,6 +1256,7 @@ export function createUiRouter({
             entries: visibleEntries,
             totalEntries,
             truncated: totalEntries > visibleEntries.length,
+            writable: Boolean(config.getCapabilities().writes),
           },
           SECURITY_HEADERS
         );
@@ -1357,6 +1451,225 @@ export function createUiRouter({
         );
       } catch (err) {
         sendJson(res, 403, { ok: false, error: err.message || "Failed to save file" }, SECURITY_HEADERS);
+      }
+      return true;
+    }
+
+    if (req.method === "POST" && pathname === "/api/ui/workspace/create") {
+      try {
+        if (!config.getCapabilities().writes) {
+          sendJson(res, 403, { ok: false, error: "File writes are disabled in LocalMCP permissions." }, SECURITY_HEADERS);
+          return true;
+        }
+        let body;
+        try {
+          body = await readJsonBody(req, MAX_TEXT_PREVIEW_BYTES + 16384);
+        } catch (parseErr) {
+          const status = parseErr instanceof RangeError ? 413 : 400;
+          sendJson(res, status, { ok: false, error: parseErr?.message || "Invalid JSON body" }, SECURITY_HEADERS);
+          return true;
+        }
+        const rawCwd = String(body.cwd || "").trim();
+        const rawSub = String(body.sub || "").trim();
+        const kind = body.kind === "dir" ? "dir" : body.kind === "file" ? "file" : "";
+        if (!rawCwd || !kind) {
+          sendJson(res, 400, { ok: false, error: "Missing cwd or valid kind (file|dir)" }, SECURITY_HEADERS);
+          return true;
+        }
+        const nameCheck = validateWorkspaceEntryRelName(body.name, kind);
+        if (!nameCheck.ok) {
+          sendJson(res, 400, { ok: false, code: "INVALID_NAME", error: nameCheck.error }, SECURITY_HEADERS);
+          return true;
+        }
+        const content = kind === "file" && typeof body.content === "string" ? body.content : "";
+        if (kind === "file" && Buffer.byteLength(content, "utf8") > MAX_TEXT_PREVIEW_BYTES) {
+          sendJson(res, 413, { ok: false, error: "Initial file content exceeds 512 KB limit." }, SECURITY_HEADERS);
+          return true;
+        }
+
+        const rootDir = await config.resolveAllowedPath(rawCwd, { mustExist: true, accessMode: "write" });
+        const baseDir = rawSub
+          ? await config.resolveAllowedPath(path.resolve(rootDir, rawSub), { mustExist: true, accessMode: "write" })
+          : rootDir;
+        if (!isPathInside(rootDir, baseDir)) {
+          sendJson(res, 403, { ok: false, error: "Subpath escapes project root" }, SECURITY_HEADERS);
+          return true;
+        }
+        const baseStat = await stat(baseDir);
+        if (!baseStat.isDirectory()) {
+          sendJson(res, 400, { ok: false, error: "Parent path is not a directory" }, SECURITY_HEADERS);
+          return true;
+        }
+
+        const candidate = path.resolve(baseDir, nameCheck.relPath);
+        if (!isPathInside(baseDir, candidate) || !isPathInside(rootDir, candidate)) {
+          sendJson(res, 403, { ok: false, error: "Target escapes workspace directory" }, SECURITY_HEADERS);
+          return true;
+        }
+        const targetPath = await config.resolveAllowedPath(candidate, { mustExist: false, accessMode: "write" });
+        if (!isPathInside(rootDir, targetPath) || normalizePathForCompare(targetPath) === normalizePathForCompare(rootDir)) {
+          sendJson(res, 403, { ok: false, error: "Target escapes project root" }, SECURITY_HEADERS);
+          return true;
+        }
+
+        const existingStat = await lstat(targetPath).catch(() => null);
+        if (existingStat) {
+          sendJson(res, 409, { ok: false, code: "ALREADY_EXISTS", error: "Target already exists" }, SECURITY_HEADERS);
+          return true;
+        }
+
+        if (kind === "dir") {
+          await mkdir(targetPath, { recursive: true });
+        } else {
+          await mkdir(path.dirname(targetPath), { recursive: true });
+          await writeFile(targetPath, content, { encoding: "utf8", flag: "wx" });
+        }
+        const st = await stat(targetPath);
+        const relPath = path.relative(rootDir, targetPath).replace(/\\/g, "/");
+        await audit.record({
+          tool: kind === "dir" ? "ui_dir_create" : "ui_file_create",
+          path: targetPath,
+          ok: true,
+          authKind: "ui-session",
+        });
+        sendJson(
+          res,
+          201,
+          {
+            ok: true,
+            entry: {
+              name: path.basename(targetPath),
+              path: targetPath,
+              relPath,
+              kind,
+              size: st.size,
+              mtimeMs: st.mtimeMs,
+            },
+          },
+          SECURITY_HEADERS
+        );
+      } catch (err) {
+        if (err?.code === "EEXIST") {
+          sendJson(res, 409, { ok: false, code: "ALREADY_EXISTS", error: "Target already exists" }, SECURITY_HEADERS);
+        } else {
+          sendJson(res, 403, { ok: false, error: err?.message || "Failed to create entry" }, SECURITY_HEADERS);
+        }
+      }
+      return true;
+    }
+
+    if (req.method === "POST" && pathname === "/api/ui/workspace/delete") {
+      try {
+        if (!config.getCapabilities().writes) {
+          sendJson(res, 403, { ok: false, error: "File writes are disabled in LocalMCP permissions." }, SECURITY_HEADERS);
+          return true;
+        }
+        let body;
+        try {
+          body = await readJsonBody(req, 131072);
+        } catch (parseErr) {
+          const status = parseErr instanceof RangeError ? 413 : 400;
+          sendJson(res, status, { ok: false, error: parseErr?.message || "Invalid JSON body" }, SECURITY_HEADERS);
+          return true;
+        }
+        const rawCwd = String(body.cwd || "").trim();
+        const rawList = Array.isArray(body.paths)
+          ? body.paths
+          : typeof body.path === "string" && body.path.trim()
+            ? [body.path]
+            : [];
+        if (!rawCwd || rawList.length === 0) {
+          sendJson(res, 400, { ok: false, error: "Missing cwd or paths" }, SECURITY_HEADERS);
+          return true;
+        }
+        if (rawList.length > MAX_WORKSPACE_DELETE_BATCH) {
+          sendJson(
+            res,
+            400,
+            { ok: false, error: `Cannot delete more than ${MAX_WORKSPACE_DELETE_BATCH} items in one request.` },
+            SECURITY_HEADERS
+          );
+          return true;
+        }
+
+        const rootDir = await config.resolveAllowedPath(rawCwd, { mustExist: true, accessMode: "write" });
+        const validated = [];
+        const seenNorm = new Set();
+        for (const item of rawList) {
+          const rawItem = String(item || "").trim();
+          if (!rawItem) continue;
+          const candidate = path.isAbsolute(rawItem) ? path.resolve(rawItem) : path.resolve(rootDir, rawItem);
+          const linkStat = await lstat(candidate).catch(() => null);
+          let resolvedTarget = "";
+          if (linkStat?.isSymbolicLink()) {
+            const realParent = await config.resolveAllowedPath(path.dirname(candidate), {
+              mustExist: true,
+              accessMode: "write",
+            });
+            resolvedTarget = path.join(realParent, path.basename(candidate));
+            config.assertPublicPath(resolvedTarget);
+          } else {
+            resolvedTarget = await config.resolveAllowedPath(candidate, {
+              mustExist: true,
+              accessMode: "write",
+            });
+          }
+          const targetNorm = await assertSafeWorkspaceDeleteTarget(resolvedTarget, rootDir, config);
+          if (seenNorm.has(targetNorm)) continue;
+          seenNorm.add(targetNorm);
+          validated.push({
+            path: resolvedTarget,
+            norm: targetNorm,
+            relPath: path.relative(rootDir, resolvedTarget).replace(/\\/g, "/"),
+          });
+        }
+
+        // Prune descendants when an ancestor directory is also selected in the same batch.
+        validated.sort((a, b) => a.norm.length - b.norm.length);
+        const toDelete = [];
+        for (const entry of validated) {
+          if (toDelete.some((parent) => isSameOrSubPath(parent.norm, entry.norm))) continue;
+          toDelete.push(entry);
+        }
+
+        const deleted = [];
+        const failed = [];
+        for (const entry of toDelete) {
+          try {
+            await rm(entry.path, { recursive: true, force: false });
+            deleted.push({ path: entry.path, relPath: entry.relPath });
+          } catch (delErr) {
+            failed.push({
+              path: entry.path,
+              relPath: entry.relPath,
+              error: delErr?.message || "Failed to delete",
+            });
+          }
+        }
+
+        await audit.record({
+          tool: "ui_workspace_delete",
+          cwd: rootDir,
+          count: deleted.length,
+          failedCount: failed.length,
+          ok: failed.length === 0,
+          authKind: "ui-session",
+        });
+
+        sendJson(
+          res,
+          200,
+          {
+            ok: failed.length === 0,
+            deleted,
+            failed,
+            deletedCount: deleted.length,
+          },
+          SECURITY_HEADERS
+        );
+      } catch (err) {
+        const status = err?.code === "ENOENT" ? 404 : 403;
+        sendJson(res, status, { ok: false, error: err?.message || "Failed to delete target" }, SECURITY_HEADERS);
       }
       return true;
     }

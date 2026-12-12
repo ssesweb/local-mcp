@@ -123,6 +123,9 @@ const ICONS = {
   paperclip: `<svg width="13" height="13" ${ICON_ATTR}><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"></path></svg>`,
   pause: `<svg width="13" height="13" ${ICON_ATTR}><rect x="6" y="4" width="4" height="16" rx="1"></rect><rect x="14" y="4" width="4" height="16" rx="1"></rect></svg>`,
   play: `<svg width="13" height="13" ${ICON_ATTR}><polygon points="6 4 20 12 6 20 6 4"></polygon></svg>`,
+  filePlus: `<svg width="14" height="14" ${ICON_ATTR}><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="12" y1="18" x2="12" y2="12"></line><line x1="9" y1="15" x2="15" y2="15"></line></svg>`,
+  folderPlus: `<svg width="14" height="14" ${ICON_ATTR}><path d="M12 10v6"></path><path d="M9 13h6"></path><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"></path></svg>`,
+  checkSquare: `<svg width="14" height="14" ${ICON_ATTR}><polyline points="9 11 12 14 22 4"></polyline><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"></path></svg>`,
 };
 
 const mqPhone = window.matchMedia("(max-width: 639px)");
@@ -248,12 +251,172 @@ function getEffectivePaneWidths() {
   return { left, right, bounds };
 }
 
+function syncPaneDensityClasses(bodyEl, left, right, bounds) {
+  if (!bodyEl) return;
+  const vw = window.innerWidth || 1440;
+  const isDesktopGrid = vw >= 960;
+  const leftCompact = isDesktopGrid && !state.pcSidebarCollapsed && left < 324;
+  const leftTight = isDesktopGrid && !state.pcSidebarCollapsed && left < 286;
+  const rightInline = isDesktopGrid && state.rightPanelOpen && !bounds?.rightIsOverlay;
+  const rightCompact = rightInline && right < 350;
+  const usedLeft = isDesktopGrid && !state.pcSidebarCollapsed ? left + PANE_RESIZER_W : 0;
+  const usedRight = rightInline ? right + PANE_RESIZER_W : 0;
+  const centerW = vw - usedLeft - usedRight;
+  const centerCompact = isDesktopGrid && centerW < 560;
+  bodyEl.classList.toggle("is-left-compact", leftCompact);
+  bodyEl.classList.toggle("is-left-tight", leftTight);
+  bodyEl.classList.toggle("is-right-compact", rightCompact);
+  bodyEl.classList.toggle("is-center-compact", centerCompact);
+}
+
 function applyEffectivePaneWidths() {
   const bodyEl = document.querySelector(".cockpit-body");
   if (!bodyEl) return;
-  const { left, right } = getEffectivePaneWidths();
+  const { left, right, bounds } = getEffectivePaneWidths();
   bodyEl.style.setProperty("--left-w", `${left}px`);
   bodyEl.style.setProperty("--right-w", `${right}px`);
+  syncPaneDensityClasses(bodyEl, left, right, bounds);
+}
+
+const PANE_SNAP_BTN_THRESHOLD = 18;
+const PANE_SNAP_LANDMARK_THRESHOLD = 14;
+const PANE_SNAP_SYMMETRIC_THRESHOLD = 12;
+
+function dedupePaneSnapTargets(rawTargets, minVal, maxVal) {
+  const sorted = rawTargets
+    .filter((t) => Number.isFinite(t.width) && t.width >= minVal && t.width <= maxVal)
+    .sort((a, b) => a.priority - b.priority || a.width - b.width);
+  const kept = [];
+  for (const item of sorted) {
+    if (kept.some((k) => Math.abs(k.width - item.width) < 16)) continue;
+    kept.push(item);
+  }
+  return kept;
+}
+
+function collectPaneSnapTargets({ side, vw, bounds, effLeft, effRight, maxLeft, maxRight }) {
+  const targets = [];
+  const detailHeader = document.getElementById("detail-header-region");
+  const detailStyle = detailHeader ? getComputedStyle(detailHeader) : null;
+  const fallbackEdge = vw >= 1920 ? 24 : vw < 1280 ? 14 : 16;
+  const detailPadRight = detailStyle ? parseFloat(detailStyle.paddingRight) || fallbackEdge : fallbackEdge;
+
+  if (side === "right") {
+    const topbarBtns = Array.from(document.querySelectorAll(".topbar-actions .btn")).filter((el) => {
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    });
+    let leftmostBtnLeft = Infinity;
+    for (const btn of topbarBtns) {
+      const r = btn.getBoundingClientRect();
+      if (r.left < leftmostBtnLeft) leftmostBtnLeft = r.left;
+      const alignedW = Math.round(vw - r.right - PANE_RESIZER_W - detailPadRight);
+      targets.push({
+        width: alignedW,
+        guideX: Math.round(r.right),
+        threshold: PANE_SNAP_BTN_THRESHOLD,
+        priority: 1,
+        kind: "topbar-btn",
+      });
+    }
+    if (Number.isFinite(leftmostBtnLeft)) {
+      const extraEdgeX = leftmostBtnLeft - MOD_GRID_GAP;
+      targets.push({
+        width: Math.round(vw - extraEdgeX - PANE_RESIZER_W - detailPadRight),
+        guideX: Math.round(extraEdgeX),
+        threshold: PANE_SNAP_BTN_THRESHOLD,
+        priority: 1,
+        kind: "topbar-btn",
+      });
+    }
+    targets.push({
+      width: ALIGNED_RIGHT_DEFAULT,
+      guideX: Math.round(vw - ALIGNED_RIGHT_DEFAULT - PANE_RESIZER_W - detailPadRight),
+      threshold: PANE_SNAP_BTN_THRESHOLD,
+      priority: 1,
+      kind: "default",
+    });
+    if (!state.pcSidebarCollapsed) {
+      targets.push({
+        width: effLeft,
+        guideX: Math.round(vw - effLeft - PANE_RESIZER_W / 2),
+        threshold: PANE_SNAP_SYMMETRIC_THRESHOLD,
+        priority: 2,
+        symmetric: true,
+        kind: "symmetric",
+      });
+    }
+    return dedupePaneSnapTargets(targets, bounds.rightMin, maxRight);
+  }
+
+  // Left pane: snap to topbar brand/code/server landmarks, right-pane symmetry, and tier default
+  const brandGroup = document.querySelector(".topbar .brand-group");
+  const brandGap = brandGroup ? parseFloat(getComputedStyle(brandGroup).columnGap || getComputedStyle(brandGroup).gap) || 9 : 9;
+  const landmarkSelectors = [".topbar .brand-home-link", ".topbar .brand-code", ".topbar .server-name"];
+  for (const sel of landmarkSelectors) {
+    for (const el of document.querySelectorAll(sel)) {
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      const gapCenterX = r.right + brandGap / 2;
+      targets.push({
+        width: Math.round(gapCenterX - PANE_RESIZER_W / 2),
+        guideX: Math.round(gapCenterX),
+        threshold: PANE_SNAP_LANDMARK_THRESHOLD,
+        priority: 1,
+        kind: "topbar-landmark",
+      });
+    }
+  }
+  if (state.rightPanelOpen && !bounds.rightIsOverlay) {
+    targets.push({
+      width: effRight,
+      guideX: Math.round(effRight + PANE_RESIZER_W / 2),
+      threshold: PANE_SNAP_LANDMARK_THRESHOLD,
+      priority: 2,
+      symmetric: true,
+      kind: "symmetric",
+    });
+  }
+  targets.push({
+    width: bounds.leftDefault,
+    guideX: Math.round(bounds.leftDefault + PANE_RESIZER_W / 2),
+    threshold: PANE_SNAP_SYMMETRIC_THRESHOLD,
+    priority: 3,
+    kind: "default",
+  });
+  return dedupePaneSnapTargets(targets, bounds.leftMin, maxLeft);
+}
+
+function findPaneSnapHit(rawWidth, targets, { bypass = false } = {}) {
+  if (bypass || !Array.isArray(targets) || targets.length === 0) return null;
+  let best = null;
+  let bestDist = Infinity;
+  for (const t of targets) {
+    const dist = Math.abs(rawWidth - t.width);
+    if (dist <= t.threshold && (dist < bestDist || (dist === bestDist && t.priority < best.priority))) {
+      best = t;
+      bestDist = dist;
+    }
+  }
+  return best;
+}
+
+function showPaneSnapGuide(guideX) {
+  let el = document.getElementById("pane-snap-guide");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "pane-snap-guide";
+    el.className = "pane-snap-guide";
+    el.setAttribute("aria-hidden", "true");
+    document.body.appendChild(el);
+  }
+  el.style.left = `${Math.round(guideX)}px`;
+  el.hidden = false;
+}
+
+function hidePaneSnapGuide() {
+  const el = document.getElementById("pane-snap-guide");
+  if (el) el.remove();
 }
 
 const MAX_DETAIL_CACHE = 120;
@@ -424,7 +587,17 @@ const state = {
   filesProjectKey: "",
   filesEntries: [],
   filesLoading: false,
+  filesRefreshingSilent: false,
+  filesLastLoadedAt: 0,
   filesError: "",
+  filesCreatingKind: "",
+  filesCreateDraft: "",
+  filesCreateBusy: false,
+  filesCreateError: "",
+  filesSelectMode: false,
+  filesSelectedPaths: new Set(),
+  filesLastSelectAnchor: "",
+  filesDeleteModal: null,
   openFile: null,
   fileViewMode: "preview",
   openFileHighlight: null,
@@ -2512,33 +2685,92 @@ function persistActiveRightWorkspaceState({ projectKeyOverride = "" } = {}) {
   });
 }
 
-async function loadWorkspaceFiles(cwd, sub = "", { preserveScroll = false } = {}) {
+let silentFilesRefreshTimer = null;
+
+function computeWorkspaceEntriesSig(entries) {
+  return (entries || [])
+    .map((e) => `${e.kind}:${e.name}:${e.size}:${Math.round(e.mtimeMs || 0)}:${e.mediaKind || ""}`)
+    .join("|");
+}
+
+function resetWorkspaceFileActionStates({ keepSelectMode = false } = {}) {
+  state.filesCreatingKind = "";
+  state.filesCreateDraft = "";
+  state.filesCreateBusy = false;
+  state.filesCreateError = "";
+  if (!keepSelectMode) {
+    state.filesSelectMode = false;
+  }
+  state.filesSelectedPaths.clear();
+  state.filesLastSelectAnchor = "";
+}
+
+function setSilentRefreshSpin(active) {
+  const btn = document.getElementById("wb-files-refresh-btn");
+  if (btn) btn.classList.toggle("is-spinning", Boolean(active || state.filesLoading));
+}
+
+async function loadWorkspaceFiles(cwd, sub = "", { preserveScroll = false, silent = false } = {}) {
   if (!cwd) {
     state.filesCwd = "";
     state.filesSub = "";
     state.filesEntries = [];
+    state.filesLastLoadedAt = 0;
     state.filesError = wbCopy().filesNoCwd || "No workspace directory";
+    resetWorkspaceFileActionStates();
     patchRightPane();
     return;
   }
   const projKey = state.filesProjectKey || getActiveWorkspaceProjectContextKey();
+  const dirChanged = state.filesCwd !== cwd || state.filesSub !== sub;
+  if (dirChanged) {
+    resetWorkspaceFileActionStates();
+  }
   if (!preserveScroll) {
     state.pendingRightScroll = null;
   }
-  state.filesLoading = true;
-  state.filesError = "";
-  state.filesCwd = cwd;
-  state.filesSub = sub;
-  patchRightPane();
+  const prevSig = computeWorkspaceEntriesSig(state.filesEntries);
+  const prevErr = state.filesError;
+  const prevCwd = state.filesCwd;
+  const prevSub = state.filesSub;
+
+  if (silent) {
+    state.filesRefreshingSilent = true;
+    setSilentRefreshSpin(true);
+  } else {
+    state.filesLoading = true;
+    state.filesError = "";
+    state.filesCwd = cwd;
+    state.filesSub = sub;
+    patchRightPane();
+  }
+
   const params = new URLSearchParams({ cwd });
   if (sub) params.set("sub", sub);
   const res = await apiFetch(`/api/ui/workspace/files?${params.toString()}`);
-  state.filesLoading = false;
+
+  if (silent) {
+    state.filesRefreshingSilent = false;
+    setSilentRefreshSpin(false);
+  } else {
+    state.filesLoading = false;
+  }
+
   if (res.ok) {
-    state.filesCwd = res.data.cwd || cwd;
-    state.filesSub = res.data.relPath || "";
-    state.filesEntries = Array.isArray(res.data.entries) ? res.data.entries : [];
+    const nextCwd = res.data.cwd || cwd;
+    const nextSub = res.data.relPath || "";
+    const nextEntries = Array.isArray(res.data.entries) ? res.data.entries : [];
+    state.filesCwd = nextCwd;
+    state.filesSub = nextSub;
+    state.filesEntries = nextEntries;
     state.filesError = "";
+    state.filesLastLoadedAt = Date.now();
+    if (state.filesSelectedPaths.size > 0) {
+      const validPaths = new Set(nextEntries.map((e) => e.path));
+      for (const p of Array.from(state.filesSelectedPaths)) {
+        if (!validPaths.has(p)) state.filesSelectedPaths.delete(p);
+      }
+    }
     if (projKey && !state.openFile) {
       updateStoredWorkspaceProjectContext(getSafeLocalStorage(), workspaceContextMemMap, projKey, {
         cwd: state.filesCwd,
@@ -2548,11 +2780,224 @@ async function loadWorkspaceFiles(cwd, sub = "", { preserveScroll = false } = {}
         ...(preserveScroll ? {} : { previewScrollTop: 0, previewScrollLeft: 0 }),
       });
     }
+    const nextSig = computeWorkspaceEntriesSig(nextEntries);
+    if (!silent || nextSig !== prevSig || prevErr !== "" || nextCwd !== prevCwd || nextSub !== prevSub) {
+      patchRightPane();
+    }
   } else {
     state.filesEntries = [];
     state.filesError = res.data?.error || wbCopy().filesOutsideRoots || "Access denied";
+    state.filesLastLoadedAt = Date.now();
+    patchRightPane();
   }
+}
+
+function scheduleSilentFilesRefresh({ force = false, minAgeMs = 3000, delayMs = 250 } = {}) {
+  if (
+    !state.authenticated ||
+    document.hidden ||
+    !state.rightPanelOpen ||
+    state.rightTab !== "files" ||
+    state.openFile ||
+    state.filesCreatingKind ||
+    state.filesLoading ||
+    state.filesRefreshingSilent ||
+    state.filesDeleteModal?.deleting
+  ) {
+    return;
+  }
+  const cwd = state.filesCwd || getActiveWorkspaceCwd();
+  if (!cwd) return;
+  if (!force && Date.now() - state.filesLastLoadedAt < minAgeMs) return;
+  clearTimeout(silentFilesRefreshTimer);
+  silentFilesRefreshTimer = setTimeout(() => {
+    silentFilesRefreshTimer = null;
+    if (
+      !state.authenticated ||
+      document.hidden ||
+      !state.rightPanelOpen ||
+      state.rightTab !== "files" ||
+      state.openFile ||
+      state.filesCreatingKind ||
+      state.filesLoading ||
+      state.filesRefreshingSilent
+    ) {
+      return;
+    }
+    const activeCwd = state.filesCwd || getActiveWorkspaceCwd();
+    if (!activeCwd) return;
+    void loadWorkspaceFiles(activeCwd, state.filesSub || "", { preserveScroll: true, silent: true });
+  }, delayMs);
+}
+
+function focusWorkspaceCreateInput() {
+  requestAnimationFrame(() => {
+    const inp = document.getElementById("wb-create-input");
+    if (inp) {
+      inp.focus();
+      inp.select();
+    }
+  });
+}
+
+function startWorkspaceCreate(kind) {
+  const wb = wbCopy();
+  if (!state.capabilities?.writes) {
+    pushToast(wb.filesReadOnly || "Read-only", true);
+    return;
+  }
+  const cwd = state.filesCwd || getActiveWorkspaceCwd();
+  if (!cwd) {
+    pushToast(wb.filesNoCwd || "No workspace directory", true);
+    return;
+  }
+  state.filesSelectMode = false;
+  state.filesSelectedPaths.clear();
+  state.filesLastSelectAnchor = "";
+  state.filesCreatingKind = kind === "dir" ? "dir" : "file";
+  state.filesCreateDraft = "";
+  state.filesCreateError = "";
+  state.filesCreateBusy = false;
   patchRightPane();
+  focusWorkspaceCreateInput();
+}
+
+async function submitWorkspaceCreate() {
+  const wb = wbCopy();
+  const kind = state.filesCreatingKind;
+  if (!kind || state.filesCreateBusy) return;
+  const rawName = String(state.filesCreateDraft || "").trim();
+  if (!rawName) {
+    state.filesCreateError = wb.filesInvalidName || "Invalid name";
+    patchRightPane();
+    focusWorkspaceCreateInput();
+    return;
+  }
+  const cwd = state.filesCwd || getActiveWorkspaceCwd();
+  if (!cwd) return;
+  state.filesCreateBusy = true;
+  state.filesCreateError = "";
+  patchRightPane();
+  const res = await apiFetch("/api/ui/workspace/create", {
+    method: "POST",
+    body: JSON.stringify({
+      cwd,
+      sub: state.filesSub || "",
+      kind,
+      name: rawName,
+    }),
+  });
+  state.filesCreateBusy = false;
+  if (!res.ok) {
+    const code = res.data?.code;
+    state.filesCreateError =
+      code === "ALREADY_EXISTS"
+        ? wb.filesAlreadyExists || "Target already exists"
+        : code === "INVALID_NAME"
+          ? wb.filesInvalidName || "Invalid name"
+          : res.data?.error || wb.filesCreateFailed || "Create failed";
+    patchRightPane();
+    focusWorkspaceCreateInput();
+    return;
+  }
+  const entry = res.data?.entry;
+  const displayName = entry?.name || rawName;
+  state.filesCreatingKind = "";
+  state.filesCreateDraft = "";
+  state.filesCreateError = "";
+  const toastTpl =
+    kind === "dir"
+      ? wb.filesCreatedFolderToast || "Folder created: {name}"
+      : wb.filesCreatedFileToast || "File created: {name}";
+  pushToast(toastTpl.replace("{name}", displayName));
+  await loadWorkspaceFiles(cwd, state.filesSub || "", { preserveScroll: true, silent: true });
+  if (kind === "file" && entry?.path) {
+    await openWorkspaceFile(entry.path, entry.relPath || "", { startEditing: true });
+  }
+}
+
+function openWorkspaceDeleteConfirm(items) {
+  const wb = wbCopy();
+  if (!state.capabilities?.writes) {
+    pushToast(wb.filesReadOnly || "Read-only", true);
+    return;
+  }
+  const cwd = state.filesCwd || getActiveWorkspaceCwd();
+  const cleanItems = (items || []).filter((it) => it && it.path);
+  if (!cwd || cleanItems.length === 0) return;
+  state.filesDeleteModal = {
+    cwd,
+    items: cleanItems,
+    deleting: false,
+  };
+  render();
+}
+
+async function confirmWorkspaceDelete() {
+  const modal = state.filesDeleteModal;
+  if (!modal || modal.deleting) return;
+  const wb = wbCopy();
+  modal.deleting = true;
+  render();
+  const res = await apiFetch("/api/ui/workspace/delete", {
+    method: "POST",
+    body: JSON.stringify({
+      cwd: modal.cwd,
+      paths: modal.items.map((it) => it.path),
+    }),
+  });
+  state.filesDeleteModal = null;
+  if (res.ok || (res.data && Array.isArray(res.data.deleted) && res.data.deleted.length > 0)) {
+    const deletedList = Array.isArray(res.data?.deleted) ? res.data.deleted : [];
+    const failedList = Array.isArray(res.data?.failed) ? res.data.failed : [];
+    const deletedPaths = new Set(deletedList.map((d) => d.path));
+    for (const p of deletedPaths) {
+      state.filesSelectedPaths.delete(p);
+    }
+    if (state.openFile?.path) {
+      const openPath = state.openFile.path;
+      const openWasDeleted = Array.from(deletedPaths).some(
+        (dp) => openPath === dp || openPath.startsWith(`${dp}/`) || openPath.startsWith(`${dp}\\`)
+      );
+      if (openWasDeleted) {
+        disposeWorkspaceMediaState(state.openFile);
+        state.openFile = null;
+        state.openFileHighlight = null;
+        state.fileEditing = false;
+        const projKey = state.filesProjectKey || getActiveWorkspaceProjectContextKey();
+        if (projKey) {
+          updateStoredWorkspaceProjectContext(getSafeLocalStorage(), workspaceContextMemMap, projKey, {
+            openFilePath: "",
+            openFileRelPath: "",
+            previewScrollTop: 0,
+            previewScrollLeft: 0,
+          });
+        }
+      }
+    }
+    if (state.filesSelectedPaths.size === 0 && failedList.length === 0) {
+      state.filesSelectMode = false;
+      state.filesLastSelectAnchor = "";
+    }
+    if (failedList.length > 0) {
+      const tpl = wb.filesDeletePartialToast || "Deleted {deleted}, failed {failed}";
+      pushToast(
+        tpl.replace("{deleted}", String(deletedList.length)).replace("{failed}", String(failedList.length)),
+        true
+      );
+    } else {
+      const tpl = wb.filesDeletedToast || "Deleted {count} item(s)";
+      pushToast(tpl.replace("{count}", String(deletedList.length)));
+    }
+    render();
+    await loadWorkspaceFiles(modal.cwd, state.filesSub || "", { preserveScroll: true, silent: true });
+    if (state.diffCwd && state.diffCwd === modal.cwd) {
+      void loadWorkspaceDiff(modal.cwd);
+    }
+    return;
+  }
+  pushToast(res.data?.error || wb.filesDeleteFailed || "Delete failed", true);
+  render();
 }
 
 async function loadMentionFiles(cwd, sub = "") {
@@ -2858,7 +3303,7 @@ function scrollHighlightedFileLineIntoView() {
 async function openWorkspaceFile(
   filePath,
   relPath = "",
-  { line = 0, endLine = 0, openRightPanel = false, preferredMode = "", preserveScroll = false, silentOnError = false } = {}
+  { line = 0, endLine = 0, openRightPanel = false, preferredMode = "", preserveScroll = false, silentOnError = false, startEditing = false } = {}
 ) {
   disposeWorkspaceMediaState(state.openFile);
   if (openRightPanel) {
@@ -2897,6 +3342,9 @@ async function openWorkspaceFile(
     state.openFileHighlight = line > 0 ? { line, endLine: endLine >= line ? endLine : line } : null;
     state.openFile = { ...res.data, routeKind, relPath: derivedRel };
     state.fileDraft = res.data.kind === "text" ? String(res.data.content || "") : "";
+    if (startEditing && res.data.kind === "text" && res.data.editable) {
+      state.fileEditing = true;
+    }
     if (projKey) {
       state.filesProjectKey = projKey;
       updateStoredWorkspaceProjectContext(getSafeLocalStorage(), workspaceContextMemMap, projKey, {
@@ -2930,6 +3378,9 @@ async function openWorkspaceFile(
   }
   if (state.openFile?.kind !== "image") {
     patchRightPane();
+    if (startEditing && state.fileEditing) {
+      requestAnimationFrame(() => document.getElementById("file-editor-input")?.focus());
+    }
   }
 }
 
@@ -2950,6 +3401,7 @@ async function saveOpenWorkspaceFile() {
       mtimeMs: res.data?.mtimeMs ?? state.openFile.mtimeMs,
     };
     state.fileEditing = false;
+    state.filesLastLoadedAt = 0;
     pushToast(wbCopy().filesSavedToast || "Saved");
   } else {
     pushToast(res.data?.error || wbCopy().filesSaveFailed || "Save failed", true);
@@ -3049,6 +3501,9 @@ async function syncRightPanelForSession({ force = false, reloadFiles = false } =
     const sameProject = Boolean(projKey && state.filesProjectKey === projKey);
     const hasLoadedContext = Boolean(state.openFile || state.filesEntries.length > 0 || state.filesCwd);
     if (!reloadFiles && sameProject && hasLoadedContext) {
+      if (!state.openFile) {
+        scheduleSilentFilesRefresh({ minAgeMs: 3000, delayMs: 60 });
+      }
       return;
     }
     if (state.filesProjectKey && state.filesProjectKey !== projKey) {
@@ -3136,6 +3591,14 @@ async function syncVisibleCockpitState({ reason = "pulse" } = {}) {
     const nextDetailStatus = state.activeDetail?.status || "";
     if (detailChanged || nextListSig !== prevListSig || nextDetailStatus !== prevDetailStatus || nextTurnsSig !== prevTurnsSig) {
       patchLiveRegions({ timelineChanged: nextTurnsSig !== prevTurnsSig });
+    }
+    const turnJustFinished = prevDetailStatus === "running" && nextDetailStatus !== "running";
+    if (reason === "resume" || detailChanged || turnJustFinished) {
+      scheduleSilentFilesRefresh({
+        force: turnJustFinished,
+        minAgeMs: reason === "resume" ? 4000 : 3500,
+        delayMs: turnJustFinished ? 500 : 300,
+      });
     }
     scheduleAdaptiveBackupPoll();
   })().finally(() => {
@@ -5620,6 +6083,11 @@ function renderRightFilesMarkup() {
               ? `<a class="btn btn-icon btn-compact" href="${esc(f.downloadUrl)}" download="${esc(f.name)}" title="${esc(wb.filesDownload || "Download")}" aria-label="${esc(wb.filesDownload || "Download")}">${ICONS.download}</a>`
               : ""
           }
+          ${
+            state.capabilities?.writes
+              ? `<button type="button" class="btn btn-icon btn-compact" data-action="files-delete-open" title="${esc(wb.filesDelete || "Delete")}" aria-label="${esc(wb.filesDelete || "Delete")}">${ICONS.trash}</button>`
+              : ""
+          }
         </div>
       </div>
       ${f.kind === "text" && !canEdit ? `<div class="wb-subbar"><span class="field-hint">${esc(wb.filesReadOnly || "Read-only")}</span></div>` : ""}
@@ -5628,52 +6096,212 @@ function renderRightFilesMarkup() {
   }
 
   const crumb = state.filesSub ? `${shortPath(state.filesCwd)}/${state.filesSub}` : shortPath(state.filesCwd) || "—";
+  const canWrite = Boolean(state.capabilities?.writes);
+  const canCreateHere = canWrite && Boolean(state.filesCwd) && !state.filesError;
+  const selectMode = Boolean(state.filesSelectMode);
+  const selectedCount = state.filesSelectedPaths.size;
+  const hasEntries = state.filesEntries.length > 0;
+  const isSpinning = Boolean(state.filesLoading || state.filesRefreshingSilent);
+  const readOnlyTitle = wb.filesReadOnly || "Read-only";
+
+  const createRowHtml = state.filesCreatingKind
+    ? `
+      <div class="wb-create-row">
+        <form id="wb-create-form" class="wb-create-form">
+          <span class="wb-create-icon">${state.filesCreatingKind === "dir" ? ICONS.folderPlus : ICONS.filePlus}</span>
+          <input
+            type="text"
+            id="wb-create-input"
+            class="wb-create-input"
+            value="${esc(state.filesCreateDraft)}"
+            placeholder="${esc(
+              state.filesCreatingKind === "dir"
+                ? wb.filesCreateFolderPlaceholder || "Folder name (e.g. a/b)"
+                : wb.filesCreateFilePlaceholder || "File name (e.g. a/b.txt)"
+            )}"
+            autocomplete="off"
+            spellcheck="false"
+            ${state.filesCreateBusy ? "disabled" : ""}
+          />
+          <button
+            type="submit"
+            class="btn btn-gold btn-icon btn-compact"
+            title="${esc(wb.filesCreateConfirm || "Create")}"
+            aria-label="${esc(wb.filesCreateConfirm || "Create")}"
+            ${state.filesCreateBusy ? "disabled" : ""}
+          >${ICONS.check}</button>
+          <button
+            type="button"
+            class="btn btn-icon btn-compact"
+            data-action="files-cancel-create"
+            title="${esc(wb.filesCancel || "Cancel")}"
+            aria-label="${esc(wb.filesCancel || "Cancel")}"
+            ${state.filesCreateBusy ? "disabled" : ""}
+          >${ICONS.close}</button>
+        </form>
+        ${state.filesCreateError ? `<div class="wb-create-error">${esc(state.filesCreateError)}</div>` : ""}
+      </div>
+    `
+    : "";
+
   let listHtml = "";
   if (state.filesLoading) {
     listHtml = renderRightListSkeletonMarkup(6);
   } else if (state.filesError) {
     listHtml = `<div class="empty-state"><div class="empty-hint">${esc(state.filesError)}</div></div>`;
-  } else if (state.filesEntries.length === 0) {
-    listHtml = `<div class="empty-state"><div class="empty-hint">${esc(wb.filesEmpty || "Empty")}</div></div>`;
+  } else if (!hasEntries) {
+    listHtml = `
+      <div class="empty-state">
+        <div class="empty-hint">${esc(wb.filesEmpty || "Empty")}</div>
+        ${
+          canCreateHere && !state.filesCreatingKind
+            ? `
+              <div class="wb-empty-actions">
+                <button type="button" class="btn btn-compact" data-action="files-start-create-file">
+                  ${ICONS.filePlus}
+                  <span>${esc(wb.filesNewFile || "New File")}</span>
+                </button>
+                <button type="button" class="btn btn-compact" data-action="files-start-create-dir">
+                  ${ICONS.folderPlus}
+                  <span>${esc(wb.filesNewFolder || "New Folder")}</span>
+                </button>
+              </div>
+            `
+            : ""
+        }
+      </div>
+    `;
   } else {
     listHtml = `
       <div class="wb-file-list">
         ${state.filesEntries
-          .map(
-            (ent) => `
-              <button
-                type="button"
-                class="wb-file-row"
-                data-action="${ent.kind === "dir" ? "files-open-dir" : "files-open-file"}"
-                data-path="${esc(ent.path)}"
-                data-rel="${esc(ent.relPath)}"
-              >
-                <span class="wb-file-left">
-                  <span style="color:${ent.kind === "dir" ? "var(--gold)" : ent.mediaKind ? "var(--gold)" : "var(--muted)"};display:inline-flex;">${renderWorkspaceEntryIcon(ent, ICONS)}</span>
-                  <span class="wb-file-name">${esc(ent.name)}</span>
-                </span>
-                <span class="wb-file-meta">${ent.kind === "dir" ? "/" : esc(formatBytes(ent.size))}</span>
-              </button>
-            `
-          )
+          .map((ent) => {
+            const isSelected = selectMode && state.filesSelectedPaths.has(ent.path);
+            const rowAction = selectMode
+              ? "files-toggle-select"
+              : ent.kind === "dir"
+                ? "files-open-dir"
+                : "files-open-file";
+            return `
+              <div class="wb-file-row-wrap${selectMode ? " is-select-mode" : ""}${isSelected ? " is-selected" : ""}">
+                <button
+                  type="button"
+                  class="wb-file-row"
+                  data-action="${rowAction}"
+                  data-path="${esc(ent.path)}"
+                  data-rel="${esc(ent.relPath)}"
+                  data-name="${esc(ent.name)}"
+                  data-kind="${esc(ent.kind)}"
+                >
+                  <span class="wb-file-left">
+                    ${
+                      selectMode
+                        ? `<span class="wb-file-check" aria-hidden="true">${isSelected ? ICONS.check : ""}</span>`
+                        : ""
+                    }
+                    <span style="color:${ent.kind === "dir" ? "var(--gold)" : ent.mediaKind ? "var(--gold)" : "var(--muted)"};display:inline-flex;">${renderWorkspaceEntryIcon(ent, ICONS)}</span>
+                    <span class="wb-file-name">${esc(ent.name)}</span>
+                  </span>
+                  <span class="wb-file-meta">${ent.kind === "dir" ? "/" : esc(formatBytes(ent.size))}</span>
+                </button>
+                ${
+                  !selectMode && canWrite
+                    ? `<button
+                        type="button"
+                        class="wb-file-del-btn"
+                        data-action="files-delete-one"
+                        data-path="${esc(ent.path)}"
+                        data-rel="${esc(ent.relPath)}"
+                        data-name="${esc(ent.name)}"
+                        data-kind="${esc(ent.kind)}"
+                        title="${esc(wb.filesDelete || "Delete")}"
+                        aria-label="${esc(wb.filesDelete || "Delete")} ${esc(ent.name)}"
+                      >${ICONS.trash}</button>`
+                    : ""
+                }
+              </div>
+            `;
+          })
           .join("")}
       </div>
     `;
   }
 
+  const batchBarHtml = selectMode
+    ? `
+      <div class="wb-batch-bar" id="wb-files-batch-bar">
+        <div class="wb-batch-bar-head">
+          <span>${esc((wb.filesSelectedCount || "{count} selected").replace("{count}", String(selectedCount)))}</span>
+        </div>
+        <div class="wb-batch-bar-actions">
+          <button type="button" class="btn btn-compact" data-action="files-select-all" ${!hasEntries ? "disabled" : ""}>${esc(wb.filesSelectAll || "Select All")}</button>
+          <button type="button" class="btn btn-compact" data-action="files-select-clear" ${selectedCount === 0 ? "disabled" : ""}>${esc(wb.filesSelectClear || "Clear")}</button>
+          ${
+            state.activeDetail?.canReply
+              ? `<button type="button" class="btn btn-compact" data-action="files-batch-cite" ${selectedCount === 0 ? "disabled" : ""}>${esc(wb.filesCiteSelected || "Cite")}</button>`
+              : ""
+          }
+          ${
+            canWrite
+              ? `<button type="button" class="btn btn-danger btn-compact" data-action="files-delete-selected" ${selectedCount === 0 ? "disabled" : ""}>${esc(
+                  (wb.filesDeleteBtn || "Delete ({count})").replace("{count}", String(selectedCount))
+                )}</button>`
+              : ""
+          }
+          <button type="button" class="btn btn-compact" data-action="files-toggle-select-mode">${esc(wb.filesSelectDone || "Done")}</button>
+        </div>
+      </div>
+    `
+    : "";
+
   return `
-    <div class="wb-toolbar">
-      <span class="wb-path-crumb" title="${esc(state.filesCwd)}">${esc(crumb)}</span>
-      <div class="wb-toolbar-actions">
+    <div class="wb-toolbar wb-files-toolbar">
+      <div class="wb-files-path-group">
         ${
           state.filesSub
             ? `<button type="button" class="btn btn-icon btn-compact" data-action="files-go-up" title="${esc(wb.filesUp || "Up")}" aria-label="${esc(wb.filesUp || "Up")}">${ICONS.arrowUp}</button>`
             : ""
         }
-        <button type="button" class="btn btn-icon btn-compact" data-action="files-refresh" title="${esc(wb.filesRefresh || "Refresh")}" aria-label="${esc(wb.filesRefresh || "Refresh")}">${ICONS.refresh}</button>
+        <span class="wb-path-crumb" title="${esc(state.filesCwd)}">${esc(crumb)}</span>
+      </div>
+      <div class="wb-toolbar-actions">
+        <button
+          type="button"
+          class="btn btn-icon btn-compact${state.filesCreatingKind === "file" ? " is-active" : ""}"
+          data-action="files-start-create-file"
+          title="${esc(canWrite ? wb.filesNewFile || "New File" : readOnlyTitle)}"
+          aria-label="${esc(wb.filesNewFile || "New File")}"
+          ${!canCreateHere ? "disabled" : ""}
+        >${ICONS.filePlus}</button>
+        <button
+          type="button"
+          class="btn btn-icon btn-compact${state.filesCreatingKind === "dir" ? " is-active" : ""}"
+          data-action="files-start-create-dir"
+          title="${esc(canWrite ? wb.filesNewFolder || "New Folder" : readOnlyTitle)}"
+          aria-label="${esc(wb.filesNewFolder || "New Folder")}"
+          ${!canCreateHere ? "disabled" : ""}
+        >${ICONS.folderPlus}</button>
+        <button
+          type="button"
+          class="btn btn-icon btn-compact${selectMode ? " is-active" : ""}"
+          data-action="files-toggle-select-mode"
+          title="${esc(selectMode ? wb.filesSelectDone || "Done" : wb.filesSelect || "Select")}"
+          aria-label="${esc(selectMode ? wb.filesSelectDone || "Done" : wb.filesSelect || "Select")}"
+          ${!selectMode && !hasEntries ? "disabled" : ""}
+        >${ICONS.checkSquare}</button>
+        <button
+          type="button"
+          id="wb-files-refresh-btn"
+          class="btn btn-icon btn-compact wb-refresh-btn${isSpinning ? " is-spinning" : ""}"
+          data-action="files-refresh"
+          title="${esc(wb.filesRefresh || "Refresh")}"
+          aria-label="${esc(wb.filesRefresh || "Refresh")}"
+        >${ICONS.refresh}</button>
       </div>
     </div>
+    ${createRowHtml}
     <div class="wb-scroll">${listHtml}</div>
+    ${batchBarHtml}
   `;
 }
 
@@ -6080,21 +6708,43 @@ function bindPaneResizers() {
         !state.pcSidebarCollapsed && !bounds.rightIsOverlay
           ? Math.max(bounds.rightMin, Math.min(bounds.rightMax, vw - effLeft - 10 - bounds.minCenter))
           : Math.max(bounds.rightMin, Math.min(bounds.rightMax, vw - 5 - bounds.minCenter));
+      const snapTargets = collectPaneSnapTargets({ side, vw, bounds, effLeft, effRight, maxLeft, maxRight });
+      const oppositeHandle = bodyEl.querySelector(side === "left" ? ".pane-resizer-right" : ".pane-resizer-left");
 
       const onMove = (ev) => {
         const delta = ev.clientX - startX;
+        const rawW =
+          side === "left"
+            ? Math.max(bounds.leftMin, Math.min(maxLeft, Math.round(startW + delta)))
+            : Math.max(bounds.rightMin, Math.min(maxRight, Math.round(startW - delta)));
+        const snapHit = findPaneSnapHit(rawW, snapTargets, { bypass: Boolean(ev.altKey) });
+        const finalW = snapHit ? snapHit.width : rawW;
+
         if (side === "left") {
-          state.leftWidth = Math.max(bounds.leftMin, Math.min(maxLeft, Math.round(startW + delta)));
+          state.leftWidth = finalW;
           bodyEl.style.setProperty("--left-w", `${state.leftWidth}px`);
+          syncPaneDensityClasses(bodyEl, state.leftWidth, effRight, bounds);
         } else {
-          state.rightWidth = Math.max(bounds.rightMin, Math.min(maxRight, Math.round(startW - delta)));
+          state.rightWidth = finalW;
           bodyEl.style.setProperty("--right-w", `${state.rightWidth}px`);
+          syncPaneDensityClasses(bodyEl, effLeft, state.rightWidth, bounds);
+        }
+        handle.classList.toggle("is-snapped", Boolean(snapHit));
+        if (oppositeHandle) {
+          oppositeHandle.classList.toggle("is-sync-match", Boolean(snapHit?.symmetric));
+        }
+        if (snapHit) {
+          showPaneSnapGuide(snapHit.guideX);
+        } else {
+          hidePaneSnapGuide();
         }
         if (state.openCombo || state.ringPopoverOpen) positionComposerPopovers();
       };
 
       const cleanup = (ev) => {
-        handle.classList.remove("is-dragging");
+        handle.classList.remove("is-dragging", "is-snapped");
+        if (oppositeHandle) oppositeHandle.classList.remove("is-sync-match");
+        hidePaneSnapGuide();
         try {
           if (ev?.pointerId != null) handle.releasePointerCapture?.(ev.pointerId);
         } catch {}
@@ -7322,6 +7972,59 @@ function renderModalsMarkup() {
     `;
   }
 
+  if (state.filesDeleteModal) {
+    const wb = wbCopy();
+    const modal = state.filesDeleteModal;
+    const items = modal.items || [];
+    const hasDir = items.some((it) => it.kind === "dir");
+    const shown = items.slice(0, 8);
+    const remain = Math.max(0, items.length - shown.length);
+    const hintText =
+      items.length === 1
+        ? wb.filesDeleteOneHint || "Permanently delete this item:"
+        : (wb.filesDeleteManyHint || "Permanently delete {count} selected items:").replace("{count}", String(items.length));
+    return `
+      <div class="modal-backdrop" data-action="close-modals">
+        <div class="modal-card" data-stop-prop="1">
+          <div class="modal-head hg-hatch">
+            <div class="modal-head-left">
+              <span class="modal-tag">[ ${esc(wb.filesDeleteModalTag || "FILES // DELETE")} ]</span>
+              <h3 class="modal-title">${esc(wb.filesDeleteModalTitle || "Confirm Delete")}</h3>
+            </div>
+            <button type="button" class="btn btn-icon btn-compact" data-action="close-modals" aria-label="${esc(wb.filesCancel || "Cancel")}" ${modal.deleting ? "disabled" : ""}>${ICONS.close}</button>
+          </div>
+          <div class="modal-body">
+            <div class="field-hint">${esc(hintText)}</div>
+            <div class="wb-delete-list">
+              ${shown
+                .map(
+                  (it) => `
+                    <div class="wb-delete-item" title="${esc(it.relPath || it.path)}">
+                      <span style="color:${it.kind === "dir" ? "var(--gold)" : "var(--muted)"};display:inline-flex;flex-shrink:0;">${it.kind === "dir" ? ICONS.folder : ICONS.fileRead}</span>
+                      <span class="wb-delete-item-path">${esc(it.relPath || it.name)}${it.kind === "dir" ? "/" : ""}</span>
+                    </div>
+                  `
+                )
+                .join("")}
+              ${
+                remain > 0
+                  ? `<div class="wb-delete-item"><span class="field-hint">${esc((wb.filesDeleteMoreCount || "+{count} more...").replace("{count}", String(remain)))}</span></div>`
+                  : ""
+              }
+            </div>
+            ${hasDir ? `<div class="wb-delete-warn">${esc(wb.filesDeleteDirWarn || "Includes folder(s); all nested contents will be permanently removed.")}</div>` : ""}
+          </div>
+          <div class="modal-foot">
+            <button type="button" class="btn" data-action="close-modals" ${modal.deleting ? "disabled" : ""}>${esc(wb.filesCancel || "Cancel")}</button>
+            <button type="button" class="btn btn-danger" data-action="files-confirm-delete" ${modal.deleting ? "disabled" : ""}>${esc(
+      modal.deleting ? wb.filesDeleting || "Deleting..." : wb.filesDelete || "Delete"
+    )}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   return "";
 }
 
@@ -7467,9 +8170,9 @@ function render() {
         <div class="drawer-backdrop" data-action="close-drawers"></div>
         <aside class="session-pane">
           <div class="pane-kicker hg-hatch">
-            <span>[ ${esc(UI_COPY.nav.sessionsTag)} ]</span>
+            <span class="pane-kicker-tag">[ ${esc(UI_COPY.nav.sessionsTag)} ]</span>
             <div class="pane-kicker-right">
-              <span id="session-count-region">${esc(getSessionCountLabel())}</span>
+              <span id="session-count-region" class="pane-kicker-count">${esc(getSessionCountLabel())}</span>
               <button
                 type="button"
                 id="list-pause-btn"
@@ -8371,7 +9074,126 @@ document.addEventListener("click", async (e) => {
   }
 
   if (action === "files-refresh") {
-    await loadWorkspaceFiles(state.filesCwd || getActiveWorkspaceCwd(), state.filesSub);
+    await loadWorkspaceFiles(state.filesCwd || getActiveWorkspaceCwd(), state.filesSub, { preserveScroll: true });
+    return;
+  }
+
+  if (action === "files-start-create-file") {
+    startWorkspaceCreate("file");
+    return;
+  }
+
+  if (action === "files-start-create-dir") {
+    startWorkspaceCreate("dir");
+    return;
+  }
+
+  if (action === "files-cancel-create") {
+    state.filesCreatingKind = "";
+    state.filesCreateDraft = "";
+    state.filesCreateError = "";
+    state.filesCreateBusy = false;
+    patchRightPane();
+    return;
+  }
+
+  if (action === "files-toggle-select-mode") {
+    state.filesCreatingKind = "";
+    state.filesCreateDraft = "";
+    state.filesCreateError = "";
+    state.filesSelectMode = !state.filesSelectMode;
+    state.filesSelectedPaths.clear();
+    state.filesLastSelectAnchor = "";
+    patchRightPane();
+    return;
+  }
+
+  if (action === "files-toggle-select") {
+    const targetPath = actionEl.dataset.path || "";
+    if (!targetPath) return;
+    if (e.shiftKey && state.filesLastSelectAnchor && state.filesLastSelectAnchor !== targetPath) {
+      const paths = state.filesEntries.map((ent) => ent.path);
+      const a = paths.indexOf(state.filesLastSelectAnchor);
+      const b = paths.indexOf(targetPath);
+      if (a >= 0 && b >= 0) {
+        const start = Math.min(a, b);
+        const end = Math.max(a, b);
+        const shouldSelect = !state.filesSelectedPaths.has(targetPath);
+        for (let idx = start; idx <= end; idx += 1) {
+          if (shouldSelect) state.filesSelectedPaths.add(paths[idx]);
+          else state.filesSelectedPaths.delete(paths[idx]);
+        }
+        state.filesLastSelectAnchor = targetPath;
+        patchRightPane();
+        return;
+      }
+    }
+    if (state.filesSelectedPaths.has(targetPath)) {
+      state.filesSelectedPaths.delete(targetPath);
+    } else {
+      state.filesSelectedPaths.add(targetPath);
+    }
+    state.filesLastSelectAnchor = targetPath;
+    patchRightPane();
+    return;
+  }
+
+  if (action === "files-select-all") {
+    for (const ent of state.filesEntries) {
+      if (ent?.path) state.filesSelectedPaths.add(ent.path);
+    }
+    patchRightPane();
+    return;
+  }
+
+  if (action === "files-select-clear") {
+    state.filesSelectedPaths.clear();
+    state.filesLastSelectAnchor = "";
+    patchRightPane();
+    return;
+  }
+
+  if (action === "files-batch-cite") {
+    const selected = state.filesEntries.filter((ent) => state.filesSelectedPaths.has(ent.path) && ent.relPath);
+    if (selected.length > 0) {
+      const refs = selected.map((ent) => `\`@${ent.relPath}\``).join(" ");
+      appendToComposerDraft(`${refs} `);
+      pushToast(wbCopy().quotedToast || "Inserted");
+    }
+    return;
+  }
+
+  if (action === "files-delete-one") {
+    const targetPath = actionEl.dataset.path || "";
+    const relPath = actionEl.dataset.rel || "";
+    const name = actionEl.dataset.name || "";
+    const kind = actionEl.dataset.kind === "dir" ? "dir" : "file";
+    if (targetPath) {
+      openWorkspaceDeleteConfirm([{ path: targetPath, relPath: relPath || name, name: name || relPath, kind }]);
+    }
+    return;
+  }
+
+  if (action === "files-delete-open") {
+    const f = state.openFile;
+    if (f?.path) {
+      openWorkspaceDeleteConfirm([{ path: f.path, relPath: f.relPath || f.name, name: f.name, kind: "file" }]);
+    }
+    return;
+  }
+
+  if (action === "files-delete-selected") {
+    const selected = state.filesEntries
+      .filter((ent) => state.filesSelectedPaths.has(ent.path))
+      .map((ent) => ({ path: ent.path, relPath: ent.relPath || ent.name, name: ent.name, kind: ent.kind }));
+    if (selected.length > 0) {
+      openWorkspaceDeleteConfirm(selected);
+    }
+    return;
+  }
+
+  if (action === "files-confirm-delete") {
+    await confirmWorkspaceDelete();
     return;
   }
 
@@ -8879,10 +9701,12 @@ document.addEventListener("click", async (e) => {
   }
 
   if (action === "close-modals") {
+    if (state.filesDeleteModal?.deleting) return;
     state.showCreateModal = false;
     state.showProjectModal = false;
     state.showPermsModal = false;
     state.showQuotaModal = false;
+    state.filesDeleteModal = null;
     closeEnvSecretModalState();
     render();
   }
@@ -8944,6 +9768,13 @@ document.addEventListener("input", async (e) => {
     syncCodeEditorDirtyCrumb();
   } else if (e.target.id === "shell-cmd-input") {
     state.shellCmdDraft = e.target.value;
+  } else if (e.target.id === "wb-create-input") {
+    state.filesCreateDraft = e.target.value;
+    if (state.filesCreateError) {
+      state.filesCreateError = "";
+      const errEl = document.querySelector(".wb-create-error");
+      if (errEl) errEl.remove();
+    }
   } else if (e.target.id === "create-prompt") {
     state.createPrompt = e.target.value;
   } else if (e.target.id === "project-name-input") {
@@ -9062,13 +9893,26 @@ document.addEventListener("keydown", (e) => {
       patchRingWrapOnly();
     } else if (state.openCombo) {
       dismissOpenComboInPlace();
-    } else if (state.showCreateModal || state.showProjectModal || state.showPermsModal || state.showQuotaModal || state.showEnvSecretModal) {
+    } else if (state.showCreateModal || state.showProjectModal || state.showPermsModal || state.showQuotaModal || state.showEnvSecretModal || state.filesDeleteModal) {
+      if (state.filesDeleteModal?.deleting) return;
       state.showCreateModal = false;
       state.showProjectModal = false;
       state.showPermsModal = false;
       state.showQuotaModal = false;
+      state.filesDeleteModal = null;
       closeEnvSecretModalState();
       render();
+    } else if (state.filesCreatingKind) {
+      state.filesCreatingKind = "";
+      state.filesCreateDraft = "";
+      state.filesCreateError = "";
+      state.filesCreateBusy = false;
+      patchRightPane();
+    } else if (state.filesSelectMode) {
+      state.filesSelectMode = false;
+      state.filesSelectedPaths.clear();
+      state.filesLastSelectAnchor = "";
+      patchRightPane();
     } else if (state.batchMode) {
       state.batchMode = false;
       state.selectedBatchIds.clear();
@@ -9156,6 +10000,12 @@ async function sendSessionPrompt(sid, promptText, { includeComposerExtras = true
 }
 
 document.addEventListener("submit", async (e) => {
+  if (e.target.id === "wb-create-form") {
+    e.preventDefault();
+    await submitWorkspaceCreate();
+    return;
+  }
+
   if (e.target.id === "shell-input-form" && state.activeShellId) {
     e.preventDefault();
     const cmd = String(state.shellCmdDraft || "").trim();
