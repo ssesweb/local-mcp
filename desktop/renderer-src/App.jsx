@@ -5537,21 +5537,9 @@ export default function App() {
                     </div>
 
                     <div className="flex flex-col divide-y divide-border border-t border-border px-5">
-                      <div className="flex min-h-12 items-center justify-between gap-3 py-2">
-                        <div className="flex min-w-0 flex-col">
-                          <span className="text-[14px] text-foreground">{dCopy.about.policyLabel}</span>
-                          <span className="truncate text-[12.5px] text-muted-foreground">
-                            {(() => {
-                              const p =
-                                state.settings.updatePolicy ||
-                                (state.settings.autoUpdate === false ? "notify_only" : "auto_hot_notify_restart");
-                              if (p === "disabled") return dCopy.about.policyDisabledDesc;
-                              if (p === "notify_only") return dCopy.about.policyNotifyOnlyDesc;
-                              return dCopy.about.policyAutoDesc;
-                            })()}
-                          </span>
-                        </div>
-                        <div className="inline-grid h-8 shrink-0 grid-flow-col auto-cols-[86px] items-center rounded-[2px] border border-border bg-muted/40 p-0.5">
+                      <div className="flex h-11 items-center justify-between gap-3">
+                        <span className="text-[14px] text-foreground">{dCopy.about.policyLabel}</span>
+                        <div className="inline-flex h-8 shrink-0 items-center rounded-[2px] border border-border bg-muted/40 p-0.5">
                           {[
                             { id: "auto_hot_notify_restart", label: dCopy.about.policyAuto },
                             { id: "notify_only", label: dCopy.about.policyNotifyOnly },
@@ -5566,7 +5554,7 @@ export default function App() {
                                 type="button"
                                 variant={activePolicy === opt.id ? "default" : "ghost"}
                                 size="xs"
-                                className="h-full w-full px-1.5"
+                                className="h-full whitespace-nowrap px-2.5"
                                 onClick={() => {
                                   void updateSetting({ updatePolicy: opt.id });
                                   pushToast(dCopy.about.policyUpdatedToast.replace("{policy}", opt.label));
