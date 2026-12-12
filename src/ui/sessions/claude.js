@@ -67,12 +67,22 @@ function processClaudeLine(line, state, isTailOrFull = true) {
     const content = obj.message.content;
     if (Array.isArray(content) && state.needFull) {
       for (const c of content) {
-        if (c?.type === "tool_result" && c.tool_use_id) {
-          const target = state.toolMap.get(String(c.tool_use_id));
+        const isResultBlock =
+          c?.type === "tool_result" ||
+          c?.type === "server_tool_result" ||
+          c?.type === "web_search_tool_result" ||
+          c?.type === "mcp_tool_result" ||
+          c?.type === "tool_call_result" ||
+          c?.type === "function_call_output" ||
+          (typeof c?.type === "string" && /(?:tool_result|call_output)$/i.test(c.type));
+        const refId = String(c?.tool_use_id || c?.call_id || "");
+        if (isResultBlock && refId) {
+          const target = state.toolMap.get(refId);
           if (target) {
-            const outStr = extractContentText(c.content) || String(c.content || "");
+            const rawOut = c.content ?? c.output ?? c.result ?? "";
+            const outStr = extractContentText(rawOut) || (typeof rawOut === "string" ? rawOut : JSON.stringify(rawOut));
             enrichToolStepWithOutput(target, outStr, {
-              isError: Boolean(c.is_error),
+              isError: Boolean(c.is_error || c.error),
               sanitize: sanitizeSensitiveText,
             });
           }
@@ -80,7 +90,15 @@ function processClaudeLine(line, state, isTailOrFull = true) {
       }
     }
     const isToolResultOnly =
-      Array.isArray(content) && content.length > 0 && content.every((c) => c?.type === "tool_result");
+      Array.isArray(content) &&
+      content.length > 0 &&
+      content.every(
+        (c) =>
+          c?.type === "tool_result" ||
+          c?.type === "server_tool_result" ||
+          c?.type === "mcp_tool_result" ||
+          (typeof c?.type === "string" && /(?:tool_result|call_output)$/i.test(c.type))
+      );
     if (!isToolResultOnly) {
       const txt = stripInjectedXml(extractContentText(content));
       if (txt) {
@@ -105,14 +123,23 @@ function processClaudeLine(line, state, isTailOrFull = true) {
     }
     const content = obj.message.content;
     if (Array.isArray(content)) {
-      const hasToolUse = content.some((b) => b?.type === "tool_use");
+      const isClaudeToolUseBlock = (b) =>
+        b?.type === "tool_use" ||
+        b?.type === "server_tool_use" ||
+        b?.type === "mcp_tool_use" ||
+        b?.type === "tool_call" ||
+        b?.type === "function_call" ||
+        (typeof b?.type === "string" && /(?:tool_use|tool_call|function_call)$/i.test(b.type));
+      const hasToolUse = content.some(isClaudeToolUseBlock);
       for (const block of content) {
-        if (block?.type === "thinking" && block.thinking && state.needFull) {
-          state.rawItems.push({ kind: "thinking", text: block.thinking, time });
-        } else if (block?.type === "tool_use") {
+        if ((block?.type === "thinking" || block?.type === "redacted_thinking") && (block.thinking || block.text) && state.needFull) {
+          state.rawItems.push({ kind: "thinking", text: block.thinking || block.text, time });
+        } else if (isClaudeToolUseBlock(block)) {
+          const toolName = block.name || block.tool_name || block.function?.name || block.type || "tool";
+          const toolArgs = block.input ?? block.arguments ?? block.args ?? block.function?.arguments ?? {};
           state.lastTurnRole = "tool_use";
           if (state.outboundCollabHints.length < 12) {
-            for (const cHint of extractCollabHintsFromCall(block.name, block.input)) {
+            for (const cHint of extractCollabHintsFromCall(toolName, toolArgs)) {
               if (state.outboundCollabHints.length >= 12) break;
               if (cHint?.targetRef && !state.seenOutRefs.has(cHint.targetRef)) {
                 state.seenOutRefs.add(cHint.targetRef);
@@ -123,9 +150,9 @@ function processClaudeLine(line, state, isTailOrFull = true) {
           if (state.needFull) {
             const step = normalizeToolStep(
               {
-                id: block.id || "",
-                name: block.name || "tool",
-                arguments: block.input || {},
+                id: block.id || block.call_id || "",
+                name: toolName,
+                arguments: toolArgs,
                 time,
               },
               state.cwd

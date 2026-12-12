@@ -351,6 +351,7 @@ export function createCodexAdapter({
             transport: "codex_queue",
             foregroundVisible: true,
             queued: true,
+            remoteStopSupported: false,
             output: output || `Queued message for Codex thread ${targetId}`,
           };
         } catch {
@@ -367,6 +368,7 @@ export function createCodexAdapter({
         delivered: true,
         transport: "codex_exec_resume",
         foregroundVisible: false,
+        remoteStopSupported: true,
         pid: child.pid || null,
       };
     },

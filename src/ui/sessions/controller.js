@@ -11,7 +11,13 @@ import { createQuotaService } from "../engine-quota.js";
 import { hydrateDshEntryIfNeeded, paginateSessionsIndex } from "../session-index.js";
 import { createStepDetailStore } from "../step-details.js";
 import { openUiDb } from "../ui-db.js";
-import { attachReplyCapabilities, formatEngineViews, resolveSourceFingerprint, stripInternalSession } from "./controller-helpers.js";
+import {
+  attachReplyCapabilities,
+  formatEngineViews,
+  resolveSessionStopCapability,
+  resolveSourceFingerprint,
+  stripInternalSession,
+} from "./controller-helpers.js";
 import { createDetailLoader } from "./detail-loader.js";
 import { summarizeTitle } from "./io-cache.js";
 import { createSnapshotStore } from "./snapshot-store.js";
@@ -245,6 +251,10 @@ export function createSessionController({ config, agentHub, homeDir = os.homedir
             queuedCount: (followUpQueues.get(s.id) || []).length,
             canReply: live.canReply,
             canStop: live.canStop,
+            ...(live.stopMode ? { stopMode: live.stopMode } : {}),
+            ...(typeof live.remoteStopSupported === "boolean"
+              ? { remoteStopSupported: live.remoteStopSupported }
+              : {}),
             activeTaskId: live.activeTaskId || s.activeTaskId,
             pendingPermission: live.pendingPermission ?? s.pendingPermission ?? null,
             pendingQuestion: (live.status || s.status) === "waiting" ? live.pendingQuestion ?? s.pendingQuestion ?? null : null,
@@ -327,8 +337,24 @@ export function createSessionController({ config, agentHub, homeDir = os.homedir
         ...(cleanMode ? { mode: cleanMode } : {}),
         from_agent: "web-ui",
       });
-      emitChange({ type: "session_dispatched", sessionId: session.id });
-      return res;
+      const t = res?.task || {};
+      const stopCap = resolveSessionStopCapability({
+        engine: t.engine || session.engine,
+        status: "running",
+        transport: res?.transport || t.transport || session.transport || "",
+        activeTask: t,
+        probe: agentHub.providers.get(t.engine || session.engine)?.probe?.() || null,
+        hasAlivePid: Boolean(t.pid && isPidAlive(t.pid)),
+        isLiveAcp: Boolean(t.taskId && agentHub.acpManager?.hasTask?.(t.taskId)),
+      });
+      emitChange({ type: "session_dispatched", sessionId: session.id, taskId: t.taskId });
+      return {
+        ...res,
+        ...(t.taskId ? { taskId: t.taskId } : {}),
+        stopMode: stopCap.stopMode,
+        remoteStopSupported: stopCap.remoteStopSupported,
+        canStop: stopCap.canStop,
+      };
     }
 
     const provider = agentHub.providers.get(session.engine);
@@ -352,12 +378,25 @@ export function createSessionController({ config, agentHub, homeDir = os.homedir
         from_agent: "web-ui",
       });
       emitChange({ type: "session_dispatched", sessionId: session.id, taskId: res?.task?.taskId, transport: "acp" });
-      return res;
+      return {
+        ...res,
+        ...(res?.task?.taskId ? { taskId: res.task.taskId } : {}),
+        transport: "acp",
+        stopMode: "hard",
+        remoteStopSupported: true,
+        canStop: true,
+      };
     }
     if (!provider || !probe?.available || typeof provider.pushMessage !== "function") {
       throw new Error(probe?.nextStep || "当前工具不支持直接继续对话");
     }
 
+    const initialStopCap = resolveSessionStopCapability({
+      engine: session.engine,
+      status: "running",
+      transport: session.transport || probe?.transport || "",
+      probe,
+    });
     const initialBaselineMtimeMs = Number(session.sourceMtimeMs || session.mtimeMs || 0);
     const task = agentHub.store.createTask({
       engine: session.engine,
@@ -367,7 +406,7 @@ export function createSessionController({ config, agentHub, homeDir = os.homedir
       title: summarizeTitle(cleanPrompt, session.title),
       prompt: cleanPrompt,
       cwd,
-      remoteStopSupported: true,
+      remoteStopSupported: initialStopCap.remoteStopSupported,
       dispatchedAtMs: Date.now(),
       ...(initialBaselineMtimeMs > 0 ? { baselineMtimeMs: initialBaselineMtimeMs } : {}),
     });
@@ -383,21 +422,44 @@ export function createSessionController({ config, agentHub, homeDir = os.homedir
       taskId: task.taskId,
       store: agentHub.store,
     });
-    if (pushRes?.pid) {
-      agentHub.store.updateTask(task.taskId, { pid: pushRes.pid, remoteStopSupported: true });
+    const latestTask = agentHub.store.getTask?.(task.taskId) || task;
+    const effectiveTransport = pushRes?.transport || latestTask.transport || session.transport || probe?.transport || "";
+    const finalStopCap = resolveSessionStopCapability({
+      engine: session.engine,
+      status: "running",
+      transport: effectiveTransport,
+      activeTask: {
+        ...latestTask,
+        transport: effectiveTransport,
+        ...(typeof pushRes?.remoteStopSupported === "boolean"
+          ? { remoteStopSupported: pushRes.remoteStopSupported }
+          : {}),
+      },
+      probe,
+      hasAlivePid: Boolean((pushRes?.pid || latestTask.pid) && isPidAlive(pushRes?.pid || latestTask.pid)),
+      isLiveAcp: Boolean(agentHub.acpManager?.hasTask?.(task.taskId)),
+    });
+    if (pushRes?.pid || latestTask.remoteStopSupported !== finalStopCap.remoteStopSupported) {
+      agentHub.store.updateTask(task.taskId, {
+        ...(pushRes?.pid ? { pid: pushRes.pid } : {}),
+        remoteStopSupported: finalStopCap.remoteStopSupported,
+      });
     }
     emitChange({
       type: "session_dispatched",
       sessionId: session.id,
       taskId: task.taskId,
-      transport: pushRes?.transport,
+      transport: effectiveTransport || undefined,
       foregroundVisible: pushRes?.foregroundVisible,
     });
     return {
       ok: true,
       queued: Boolean(pushRes?.queued),
       taskId: task.taskId,
-      ...(pushRes?.transport ? { transport: pushRes.transport } : {}),
+      stopMode: finalStopCap.stopMode,
+      remoteStopSupported: finalStopCap.remoteStopSupported,
+      canStop: finalStopCap.canStop,
+      ...(effectiveTransport ? { transport: effectiveTransport } : {}),
       ...(typeof pushRes?.foregroundVisible === "boolean" ? { foregroundVisible: pushRes.foregroundVisible } : {}),
     };
   }
@@ -539,8 +601,25 @@ export function createSessionController({ config, agentHub, homeDir = os.homedir
       };
       list.push(entry);
       followUpQueues.set(id, list);
+      const queuedStopCap = resolveSessionStopCapability({
+        engine: session.engine,
+        status: session.status,
+        transport: session.transport || engineMeta?.transport || "",
+        activeTask: session.activeTaskId ? agentHub.store.getTask?.(session.activeTaskId) || null : null,
+        probe: engineMeta,
+        hasAlivePid: Boolean(session.pid && isPidAlive(session.pid)),
+        isLiveAcp: isAcpSession,
+        queuedCount: list.length,
+      });
       emitChange({ type: "session_queued", sessionId: id });
-      return { ok: true, queued: true, queuedCount: list.length };
+      return {
+        ok: true,
+        queued: true,
+        queuedCount: list.length,
+        stopMode: queuedStopCap.stopMode,
+        remoteStopSupported: queuedStopCap.remoteStopSupported,
+        canStop: queuedStopCap.canStop,
+      };
     }
 
     return dispatchFollowUpNow(session, cleanPrompt, { model, effort, mode });
@@ -556,6 +635,7 @@ export function createSessionController({ config, agentHub, homeDir = os.homedir
     if (!config.state.allowAgents) {
       throw new Error("电脑端已关闭「智能体调度」权限");
     }
+    const clearedQueueCount = (followUpQueues.get(id) || []).length;
     followUpQueues.delete(id);
     const { session } = resolveSessionTarget(id);
     if (!session) throw new Error("未找到对应会话");
@@ -566,14 +646,32 @@ export function createSessionController({ config, agentHub, homeDir = os.homedir
         action: "cancel",
         message: "Stopped from Web UI",
       });
-      emitChange({ type: "session_stopped", sessionId: id });
-      return { ok: true, stopped: true, detail: res.task?.statusMessage || "" };
+      const remoteStopSupported = Boolean(res?.remoteStopSupported || res?.processKilled);
+      const stopped = Boolean(res?.processKilled || (remoteStopSupported && res?.task?.status === "cancelled"));
+      const stopMode = stopped || remoteStopSupported ? "hard" : clearedQueueCount > 0 ? "queue_only" : "unsupported";
+      if (stopped || clearedQueueCount > 0) {
+        emitChange({ type: stopped ? "session_stopped" : "queue_cleared", sessionId: id });
+      }
+      return {
+        ok: true,
+        stopped,
+        stopMode,
+        remoteStopSupported,
+        clearedQueueCount,
+        detail: res.task?.statusMessage || "",
+      };
     }
 
     if (session.pid && isPidAlive(session.pid)) {
       const killed = await killProcessTree(session.pid);
       emitChange({ type: "session_stopped", sessionId: id });
-      return { ok: true, stopped: killed };
+      return {
+        ok: true,
+        stopped: killed,
+        stopMode: "hard",
+        remoteStopSupported: true,
+        clearedQueueCount,
+      };
     }
 
     const provider = agentHub?.providers?.get?.(session.engine);
@@ -589,20 +687,33 @@ export function createSessionController({ config, agentHub, homeDir = os.homedir
       };
       const cancelRes = await provider.cancel(cancelTask, "Stopped from Web UI");
       const stopped = Boolean(cancelRes?.processKilled || cancelRes?.cancelled || cancelRes?.stopped);
-      if (stopped) {
-        emitChange({ type: "session_stopped", sessionId: id });
+      const remoteStopSupported =
+        cancelRes?.remoteStopSupported !== undefined ? Boolean(cancelRes.remoteStopSupported) : stopped;
+      const stopMode =
+        stopped || remoteStopSupported ? "hard" : clearedQueueCount > 0 ? "queue_only" : "unsupported";
+      if (stopped || clearedQueueCount > 0) {
+        emitChange({ type: stopped ? "session_stopped" : "queue_cleared", sessionId: id });
       }
       return {
         ok: true,
         stopped,
+        stopMode,
+        remoteStopSupported,
+        clearedQueueCount,
         ...(cancelRes?.transport ? { transport: cancelRes.transport } : {}),
-        ...(cancelRes?.remoteStopSupported !== undefined
-          ? { remoteStopSupported: Boolean(cancelRes.remoteStopSupported) }
-          : {}),
       };
     }
 
-    return { ok: true, stopped: false };
+    if (clearedQueueCount > 0) {
+      emitChange({ type: "queue_cleared", sessionId: id });
+    }
+    return {
+      ok: true,
+      stopped: false,
+      stopMode: clearedQueueCount > 0 ? "queue_only" : "unsupported",
+      remoteStopSupported: false,
+      clearedQueueCount,
+    };
   }
 
   async function respondToPermission({ id = "", taskId = "", requestId = "", optionId = "", allow, cancelled = false } = {}) {

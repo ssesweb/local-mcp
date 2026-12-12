@@ -104,13 +104,14 @@ export function createDesktopIdeAdapter({
       });
       return applyAvailabilityToProbe(baseProbe, availability);
     },
-    async dispatch({ prompt, cwd, strictProjectWindow, title = "", foreground = false, taskId, store }) {
+    async dispatch({ prompt, cwd, model = "", strictProjectWindow, title = "", foreground = false, taskId, store }) {
       const targetCwd = resolveCwdPath(cwd);
+      const cleanModel = String(model || "").trim();
       const enforceProject = strictProjectWindow !== undefined ? strictProjectWindow : Boolean(targetCwd);
       const cli = findHeadlessCli();
       if (!foreground && cli && taskId && store) {
         await guardMacAppQuarantine({ engine, bin: cli, checkQuarantine, allowCuaFallback: false });
-        const args = ["-p", prompt, "--output-format", "stream-json"];
+        const args = ["-p", prompt, ...(cleanModel ? ["--model", cleanModel] : []), "--output-format", "stream-json"];
         const child = runSpawnCli({ bin: cli, args, cwd: targetCwd || cwd, taskId, store });
         return {
           pid: child.pid || null,

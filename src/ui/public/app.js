@@ -640,6 +640,7 @@ const state = {
   envSecretSaving: false,
   envSecretDetected: null,
   updateStatus: null,
+  modelsLoading: false,
   uiUpdatePending: false,
   uiUpdateAutoReloading: false,
   toasts: [],
@@ -654,8 +655,16 @@ const workspaceContextMemMap = loadWorkspaceContextsMap(getSafeLocalStorage());
 
 let sseSource = null;
 let sseSubscribedSessionId = "";
+let sseHadConnectedOnce = false;
+let sseReconnectAttempts = 0;
+let sseReconnectTimer = null;
+let sseWatchdogTimer = null;
+let sseLastMessageAt = 0;
+let lastFocusSyncAt = 0;
+let postSendFallbackTimer = null;
 let pendingSelectionDeltaDetail = null;
-let loadSeq = 0;
+let listLoadSeq = 0;
+let detailLoadSeq = 0;
 let detailAbort = null;
 let olderAbort = null;
 let activePrefetchCtl = null;
@@ -1871,23 +1880,10 @@ async function bootstrap() {
     }
   }
 
-  const check = await apiFetch("/api/ui/session-check");
-  state.serverName = check.data?.serverName || "";
-  state.deviceId = check.data?.deviceId || "";
-  state.connectionMode = check.data?.connectionMode || "tunnel";
-  if (check.data?.language) {
-    state.serverLanguage = check.data.language;
-    syncLanguage();
-  }
-  if (!check.data?.authenticated) {
-    state.authenticated = false;
-    window.location.reload();
+  const loaded = await loadCockpitData({ initial: true });
+  if (!loaded) {
     return;
   }
-
-  state.authenticated = true;
-  canonicalizeChatBaseUrl();
-  await loadCockpitData({ initial: true });
   state.booting = false;
   render();
   if (state.rightPanelOpen) {
@@ -1953,14 +1949,10 @@ function syncCreateModelSelection(engine, { resetFromSaved = true } = {}) {
     state.createEffort = "";
     return;
   }
-  const models = resolveModelOptionsForEngine(eng);
-  let nextModel = resetFromSaved ? getSavedModelPref(eng) : state.createModel;
-  if (nextModel && models.length > 0 && !models.some((m) => m.id === nextModel)) {
-    nextModel = "";
-  }
+  const nextModel = resetFromSaved ? getSavedModelPref(eng) : state.createModel;
   const efforts = resolveEffortOptionsForEngine(eng, nextModel);
   let nextEffort = resetFromSaved ? getSavedEffortPref(eng) : state.createEffort;
-  if (nextEffort && !efforts.includes(nextEffort)) {
+  if (nextEffort && efforts.length > 0 && !efforts.includes(nextEffort)) {
     nextEffort = "";
   }
   state.createModel = nextModel;
@@ -1968,22 +1960,35 @@ function syncCreateModelSelection(engine, { resetFromSaved = true } = {}) {
 }
 
 async function refreshModelsCatalog({ refresh = false } = {}) {
-  const res = await apiFetch(`/api/ui/models${refresh ? "?refresh=1" : ""}`);
-  if (res.ok && res.data?.modelsByEngine) {
-    state.modelsByEngine = res.data.modelsByEngine;
-    if (state.showCreateModal || state.openCombo === "composer-model") {
-      if (state.showCreateModal) syncCreateModelSelection(state.createEngine, { resetFromSaved: false });
-      render();
-    } else if (state.activeDetail) {
-      patchLiveRegions();
-      const wrap = document.getElementById("composer-form");
-      const mBtn = wrap?.querySelector('[data-combo="composer-model"]');
-      if (mBtn) {
-        const tmp = document.createElement("div");
-        tmp.innerHTML = renderComposerModelSelectorsMarkup(state.activeDetail);
-        const nextBtn = tmp.querySelector('[data-combo="composer-model"]');
-        if (nextBtn) mBtn.outerHTML = nextBtn.outerHTML;
+  state.modelsLoading = true;
+  if (state.showCreateModal && state.openCombo === "create-model") {
+    const listEl = document.getElementById("combo-list-region");
+    if (listEl) listEl.innerHTML = renderComboListMarkup("create-model");
+  }
+  try {
+    const res = await apiFetch(`/api/ui/models${refresh ? "?refresh=1" : ""}`);
+    if (res.ok && res.data?.modelsByEngine) {
+      state.modelsByEngine = res.data.modelsByEngine;
+      if (state.showCreateModal || state.openCombo === "composer-model") {
+        if (state.showCreateModal) syncCreateModelSelection(state.createEngine, { resetFromSaved: false });
+        render();
+      } else if (state.activeDetail) {
+        patchLiveRegions();
+        const wrap = document.getElementById("composer-form");
+        const mBtn = wrap?.querySelector('[data-combo="composer-model"]');
+        if (mBtn) {
+          const tmp = document.createElement("div");
+          tmp.innerHTML = renderComposerModelSelectorsMarkup(state.activeDetail);
+          const nextBtn = tmp.querySelector('[data-combo="composer-model"]');
+          if (nextBtn) mBtn.outerHTML = nextBtn.outerHTML;
+        }
       }
+    }
+  } finally {
+    state.modelsLoading = false;
+    if (state.showCreateModal && state.openCombo === "create-model") {
+      const listEl = document.getElementById("combo-list-region");
+      if (listEl) listEl.innerHTML = renderComboListMarkup("create-model");
     }
   }
 }
@@ -2070,18 +2075,40 @@ function mergeDetailPreservingPrefix(prev, incoming) {
 }
 
 async function loadCockpitData({ initial = false, targetId = state.selectedId, keepExtra = false } = {}) {
-  const seq = ++loadSeq;
+  const seq = ++listLoadSeq;
   const params = buildSessionListQueryParams();
+  let requestedInlineDetailId = "";
+  if (initial && state.pendingRoute?.engine && state.pendingRoute?.sessionId) {
+    requestedInlineDetailId = `${state.pendingRoute.engine}:${state.pendingRoute.sessionId}`;
+  } else if (targetId) {
+    requestedInlineDetailId = targetId;
+  }
+  if (requestedInlineDetailId) {
+    params.set("detailId", requestedInlineDetailId);
+    params.set("detailLimit", String(DEFAULT_DETAIL_LIMIT));
+  } else if (initial && !isPhoneViewport()) {
+    params.set("autoDetail", "1");
+    params.set("detailLimit", String(DEFAULT_DETAIL_LIMIT));
+  }
 
   const boot = await apiFetch(`/api/ui/bootstrap?${params.toString()}`);
-  if (!boot.ok || seq !== loadSeq) return false;
+  if (boot.status === 401) {
+    state.authenticated = false;
+    window.location.reload();
+    return false;
+  }
+  if (!boot.ok || seq !== listLoadSeq) return false;
 
+  state.authenticated = true;
   state.serverName = boot.data.serverName || "";
   if (boot.data.deviceId !== undefined) state.deviceId = boot.data.deviceId || "";
   state.connectionMode = boot.data.connectionMode || "tunnel";
   if (boot.data.language) {
     state.serverLanguage = boot.data.language;
     syncLanguage();
+  }
+  if (initial) {
+    canonicalizeChatBaseUrl();
   }
   state.allowedRoots = boot.data.allowedRoots || [];
   state.capabilities = boot.data.capabilities || {};
@@ -2151,7 +2178,20 @@ async function loadCockpitData({ initial = false, targetId = state.selectedId, k
   if (effectiveTargetId) {
     const savedAnchor = getSessionReadingAnchor(effectiveTargetId);
     state.stickyBottom = savedAnchor ? savedAnchor.stickyBottom !== false : true;
-    await fetchSessionDetail(effectiveTargetId, { parentSeq: seq, silent: keepExtra });
+    const inlined = boot.data?.initialDetail;
+    if (inlined && inlined.id === effectiveTargetId) {
+      const prev =
+        state.activeDetail?.id === effectiveTargetId
+          ? state.activeDetail
+          : getDetailCache(effectiveTargetId)?.session || null;
+      const merged = mergeDetailPreservingPrefix(prev, inlined);
+      putDetailCache(effectiveTargetId, { session: merged });
+      if (state.selectedId === effectiveTargetId) {
+        state.activeDetail = merged;
+      }
+    } else {
+      await fetchSessionDetail(effectiveTargetId, { silent: keepExtra });
+    }
   }
   return true;
 }
@@ -2249,12 +2289,12 @@ function scheduleDeferredListFlush(delayMs = 150) {
 }
 
 async function refreshSessionsSlice({ skipPatch = false, background = false } = {}) {
-  const seq = ++loadSeq;
+  const seq = ++listLoadSeq;
   const hasAny = state.sessions.length > 0;
   let skelTimer = null;
   if (!hasAny) {
     skelTimer = setTimeout(() => {
-      if (seq === loadSeq && state.sessions.length === 0) {
+      if (seq === listLoadSeq && state.sessions.length === 0) {
         state.listLoading = true;
         patchSessionListOnly({ force: true });
       }
@@ -2263,7 +2303,7 @@ async function refreshSessionsSlice({ skipPatch = false, background = false } = 
   try {
     const params = buildSessionListQueryParams();
     const res = await apiFetch(`/api/ui/sessions?${params.toString()}`);
-    if (!res.ok || seq !== loadSeq) return;
+    if (!res.ok || seq !== listLoadSeq) return;
     state.listLoading = false;
     const incoming = {
       sessions: res.data.sessions || [],
@@ -2349,8 +2389,9 @@ function abortOlderLoad() {
 }
 
 async function fetchSessionDetail(sessionId, opts = {}) {
-  const parentSeq = typeof opts === "number" ? opts : opts.parentSeq ?? loadSeq;
+  const seq = ++detailLoadSeq;
   const silent = typeof opts === "object" ? Boolean(opts.silent) : false;
+  const forceFresh = typeof opts === "object" ? Boolean(opts.forceFresh) : false;
   const limit = typeof opts === "object" && opts.limit > 0 ? opts.limit : DEFAULT_DETAIL_LIMIT;
   if (!sessionId) return { unchanged: false };
 
@@ -2362,10 +2403,11 @@ async function fetchSessionDetail(sessionId, opts = {}) {
   detailAbort = ctl;
 
   const cachedEntry = getDetailCache(sessionId);
-  const knownVersion =
-    (state.activeDetail?.id === sessionId ? state.activeDetail.version : "") ||
-    cachedEntry?.session?.version ||
-    "";
+  const knownVersion = forceFresh
+    ? ""
+    : (state.activeDetail?.id === sessionId ? state.activeDetail.version : "") ||
+      cachedEntry?.session?.version ||
+      "";
 
   if (!silent && !cachedEntry?.session) {
     state.loadingDetailFor = sessionId;
@@ -2386,7 +2428,7 @@ async function fetchSessionDetail(sessionId, opts = {}) {
     const detail = await apiFetch(`/api/ui/sessions?${qs.toString()}`, {
       signal: ctl.signal,
     });
-    if (ctl.signal.aborted || parentSeq !== loadSeq) return { aborted: true };
+    if (ctl.signal.aborted || seq !== detailLoadSeq) return { aborted: true };
     clearTimeout(detailSkeletonTimer);
     if (state.loadingDetailFor === sessionId) state.loadingDetailFor = "";
     if (state.showDetailSkeleton === sessionId) state.showDetailSkeleton = "";
@@ -2573,6 +2615,70 @@ async function fetchStepDetail(sessionId, stepId, { force = false } = {}) {
   patchLiveRegions({ forceTimeline: true });
 }
 
+function patchDetailPaneOnly() {
+  const detailPane = document.getElementById("detail-pane-region");
+  if (!detailPane) {
+    render();
+    return;
+  }
+  const shell = document.getElementById("cockpit-shell");
+  if (shell) {
+    shell.classList.toggle("mobile-detail", Boolean(state.mobileDetailOpen));
+    shell.classList.toggle("tablet-drawer-open", Boolean(state.tabletDrawerOpen));
+  }
+  const listEl = document.getElementById("session-list-region");
+  if (listEl) {
+    for (const item of listEl.querySelectorAll(".session-item.is-selected")) {
+      if (item.dataset.id !== state.selectedId) item.classList.remove("is-selected");
+    }
+    if (state.selectedId) {
+      const targetBtn = Array.from(listEl.querySelectorAll(".session-item")).find(
+        (el) => el.dataset.id === state.selectedId
+      );
+      if (targetBtn) targetBtn.classList.add("is-selected");
+    }
+  }
+  detailPane.innerHTML = renderDetailPaneMarkup();
+  const timeline = document.getElementById("timeline-region");
+  if (timeline) {
+    let lastTop = timeline.scrollTop;
+    let anchorTimer = null;
+    timeline.__setLastTop = (v) => {
+      lastTop = v;
+    };
+    timeline.addEventListener("scroll", () => {
+      const curTop = timeline.scrollTop;
+      const distBottom = timeline.scrollHeight - curTop - timeline.clientHeight;
+      if (curTop < lastTop - 4 && distBottom > STICKY_BOTTOM_THRESHOLD) {
+        state.stickyBottom = false;
+      } else if (distBottom <= STICKY_BOTTOM_THRESHOLD) {
+        state.stickyBottom = true;
+      }
+      lastTop = curTop;
+      updateScrollBottomPill();
+      if (curTop <= 140 && state.activeDetail?.hasOlder && state.loadingOlderFor !== state.activeDetail.id) {
+        void loadOlderTurns(state.activeDetail.id);
+      }
+      clearTimeout(anchorTimer);
+      anchorTimer = setTimeout(() => {
+        captureAndPersistActiveTimelineAnchor();
+      }, 140);
+    }, { passive: true });
+    if (state.activeDetail) {
+      const savedAnchor = getSessionReadingAnchor(state.activeDetail.id);
+      if (!state.stickyBottom && savedAnchor?.anchorKey) {
+        restoreTimelineReadingPosition(timeline, savedAnchor);
+      } else {
+        timeline.scrollTop = timeline.scrollHeight;
+      }
+      lastTop = timeline.scrollTop;
+      updateScrollBottomPill();
+    }
+  }
+  const composerEl = document.getElementById("composer-input");
+  if (composerEl) autoResizeComposer(composerEl);
+}
+
 async function selectSessionById(id) {
   if (!id) return;
   if (state.selectedId && state.selectedId !== id) {
@@ -2581,6 +2687,7 @@ async function selectSessionById(id) {
   }
   abortOlderLoad();
   clearTimeout(detailSkeletonTimer);
+  clearTimeout(postSendFallbackTimer);
   state.loadingDetailFor = "";
   state.showDetailSkeleton = "";
 
@@ -2601,7 +2708,7 @@ async function selectSessionById(id) {
     state.activeDetail = cached.session;
     state.stickyBottom = savedAnchor ? savedAnchor.stickyBottom !== false : cached.stickyBottom !== false;
     syncSessionUrl(cached.session);
-    render();
+    patchDetailPaneOnly();
     if (state.rightPanelOpen) void syncRightPanelForSession();
     const res = await fetchSessionDetail(id, { silent: true });
     if (!res?.unchanged && !res?.aborted && state.selectedId === id) {
@@ -2617,7 +2724,7 @@ async function selectSessionById(id) {
     syncSessionUrl(summaryMatch);
     if (!state.activeDetail || state.activeDetail.id !== id) {
       state.activeDetail = { ...summaryMatch, timeline: [] };
-      render();
+      patchDetailPaneOnly();
     }
   }
   if (state.rightPanelOpen && summaryMatch) {
@@ -2626,7 +2733,7 @@ async function selectSessionById(id) {
   const res = await fetchSessionDetail(id);
   if (res?.aborted || state.selectedId !== id) return;
   if (state.activeDetail) syncSessionUrl(state.activeDetail, { replace: true });
-  render();
+  patchDetailPaneOnly();
   if (state.rightPanelOpen) {
     void syncRightPanelForSession();
   }
@@ -3563,7 +3670,8 @@ function hasAnyActiveSession() {
 function scheduleAdaptiveBackupPoll() {
   clearTimeout(backupPollTimer);
   if (!state.authenticated || document.hidden) return;
-  const intervalMs = hasAnyActiveSession() ? 6_000 : 25_000;
+  const sseHealthy = Boolean(sseSource && sseSource.readyState === 1);
+  const intervalMs = !sseHealthy ? 3_500 : hasAnyActiveSession() ? 5_000 : 20_000;
   backupPollTimer = setTimeout(() => {
     if (!state.authenticated || document.hidden) return;
     void syncVisibleCockpitState({ reason: sseSource?.readyState === 1 ? "pulse" : "poll" });
@@ -3573,7 +3681,14 @@ function scheduleAdaptiveBackupPoll() {
 async function syncVisibleCockpitState({ reason = "pulse" } = {}) {
   if (!state.authenticated || document.hidden) return;
   const now = Date.now();
-  if (reason === "pulse" && !hasAnyActiveSession() && now - lastListSyncAt < 18_000) {
+  const sseHealthy = Boolean(sseSource && sseSource.readyState === 1);
+  const hasSelectedTimeline = Boolean(
+    !state.selectedId ||
+      (state.activeDetail?.id === state.selectedId &&
+        Array.isArray(state.activeDetail.timeline) &&
+        state.activeDetail.timeline.length > 0)
+  );
+  if (reason === "pulse" && sseHealthy && !hasAnyActiveSession() && hasSelectedTimeline && now - lastListSyncAt < 12_000) {
     scheduleAdaptiveBackupPoll();
     return;
   }
@@ -3585,18 +3700,29 @@ async function syncVisibleCockpitState({ reason = "pulse" } = {}) {
     const prevTurnsSig = document.getElementById("timeline-region")?.dataset.turnsSig || "";
     const prevDetailStatus = state.activeDetail?.status || "";
 
-    await refreshSessionsSlice({ skipPatch: true, background: true });
+    const forceDetail =
+      reason === "resume" || reason === "sse_reconnect" || reason === "sse_watchdog" || reason === "delta_init";
+    const listPromise = refreshSessionsSlice({ skipPatch: true, background: true });
     let detailChanged = false;
     if (state.selectedId) {
-      const detailRes = await fetchSessionDetail(state.selectedId, { silent: true });
+      const detailRes = await fetchSessionDetail(state.selectedId, { silent: true, forceFresh: forceDetail });
       detailChanged = Boolean(detailRes && !detailRes.unchanged && !detailRes.aborted);
     }
+    await listPromise;
 
     const nextListSig = state.sessions.map((s) => `${s.id}:${s.status}:${s.updatedAt}`).join("|");
     const nextTurnsSig = state.activeDetail ? computeTurnsSignature(state.activeDetail) : "";
+    const nextRenderedSig = state.activeDetail ? computeTimelineSignature(state.activeDetail) : "";
+    const prevRenderedSig = document.getElementById("timeline-region")?.dataset.renderedSig || "";
     const nextDetailStatus = state.activeDetail?.status || "";
-    if (detailChanged || nextListSig !== prevListSig || nextDetailStatus !== prevDetailStatus || nextTurnsSig !== prevTurnsSig) {
-      patchLiveRegions({ timelineChanged: nextTurnsSig !== prevTurnsSig });
+    if (
+      detailChanged ||
+      nextListSig !== prevListSig ||
+      nextDetailStatus !== prevDetailStatus ||
+      nextTurnsSig !== prevTurnsSig ||
+      nextRenderedSig !== prevRenderedSig
+    ) {
+      patchLiveRegions({ timelineChanged: detailChanged || nextTurnsSig !== prevTurnsSig });
     }
     const turnJustFinished = prevDetailStatus === "running" && nextDetailStatus !== "running";
     if (reason === "resume" || detailChanged || turnJustFinished) {
@@ -3770,6 +3896,22 @@ function bindVisibilitySyncEngine() {
     startSse();
     void syncVisibleCockpitState({ reason: "resume" });
   });
+  window.addEventListener("focus", () => {
+    if (!state.authenticated || document.hidden) return;
+    const now = Date.now();
+    if (now - lastFocusSyncAt < 2000) return;
+    lastFocusSyncAt = now;
+    if (!sseSource || sseSource.readyState !== 1) {
+      startSse();
+    }
+    void syncVisibleCockpitState({ reason: "resume" });
+  });
+  window.addEventListener("online", () => {
+    if (!state.authenticated || document.hidden) return;
+    sseReconnectAttempts = 0;
+    startSse();
+    void syncVisibleCockpitState({ reason: "resume" });
+  });
 }
 
 function buildSseStreamUrl() {
@@ -3784,35 +3926,57 @@ function buildSseStreamUrl() {
   return suffix ? `/api/ui/stream?${suffix}` : "/api/ui/stream";
 }
 
-const STOP_SUPPORTED_ENGINES = new Set(["antigravity", "dsh", "codex", "claude", "opencode", "zcode", "gemini"]);
-
 function applyOptimisticSendState(sid, promptText = "", sendData = null) {
   const cur = state.activeDetail;
   if (!cur || cur.id !== sid) return;
   const eng = String(cur.engine || "").toLowerCase();
-  const canStop = Boolean(cur.canStop || sendData?.remoteStopSupported || sendData?.taskId || STOP_SUPPORTED_ENGINES.has(eng));
+  const engMeta = (state.engines || []).find((e) => e.engine === eng);
+  const stopMode =
+    sendData?.stopMode ||
+    (sendData?.remoteStopSupported === true
+      ? "hard"
+      : sendData?.remoteStopSupported === false
+      ? "unsupported"
+      : cur.stopMode || engMeta?.stopMode || "unsupported");
+  const remoteStopSupported =
+    typeof sendData?.remoteStopSupported === "boolean"
+      ? sendData.remoteStopSupported
+      : stopMode === "hard";
+  const canStop =
+    typeof sendData?.canStop === "boolean"
+      ? sendData.canStop
+      : stopMode === "hard" || Number(cur.queuedCount || 0) > 0;
   const prevTimeline = Array.isArray(cur.timeline) ? cur.timeline : [];
   const lastRealSeq = prevTimeline.reduce((acc, it) => (!it?._optimistic && Number(it?.seq) > acc ? Number(it.seq) : acc), 0);
   const cleanPrompt = String(promptText || "").trim();
-  const nextTimeline = cleanPrompt
-    ? [
-        ...prevTimeline,
-        {
-          kind: "user",
-          text: cleanPrompt,
-          seq: lastRealSeq + 1,
-          time: new Date().toISOString(),
-          _optimistic: true,
-        },
-      ]
-    : prevTimeline;
+  const alreadyHasOptimistic =
+    cleanPrompt &&
+    prevTimeline.length > 0 &&
+    prevTimeline[prevTimeline.length - 1]?._optimistic &&
+    prevTimeline[prevTimeline.length - 1]?.text === cleanPrompt;
+  const nextTimeline =
+    cleanPrompt && !alreadyHasOptimistic
+      ? [
+          ...prevTimeline,
+          {
+            kind: "user",
+            text: cleanPrompt,
+            seq: lastRealSeq + 1,
+            time: new Date().toISOString(),
+            _optimistic: true,
+          },
+        ]
+      : prevTimeline;
 
   const updated = {
     ...cur,
     status: "running",
     canStop,
+    stopMode,
+    remoteStopSupported,
     pendingQuestion: null,
     ...(sendData?.taskId ? { activeTaskId: sendData.taskId } : {}),
+    ...(sendData?.transport ? { transport: sendData.transport } : {}),
     timeline: nextTimeline,
     totalTurns: Math.max(Number(cur.totalTurns || 0), nextTimeline.length),
   };
@@ -3827,6 +3991,8 @@ function applyOptimisticSendState(sid, promptText = "", sendData = null) {
       ...state.sessions[listIdx],
       status: "running",
       canStop,
+      stopMode,
+      remoteStopSupported,
       updatedAt: new Date().toISOString(),
     };
   }
@@ -3835,6 +4001,8 @@ function applyOptimisticSendState(sid, promptText = "", sendData = null) {
 
 function applySessionDelta(delta) {
   if (!delta || !delta.sessionId || delta.sessionId !== state.selectedId) return;
+  clearTimeout(postSendFallbackTimer);
+  postSendFallbackTimer = null;
   const cur = state.activeDetail;
   if (!cur || cur.id !== delta.sessionId) {
     void syncVisibleCockpitState({ reason: "delta_init" });
@@ -3868,6 +4036,11 @@ function applySessionDelta(delta) {
 
   const prevStatus = cur.status;
   const nextStatus = delta.status || cur.status;
+  const nextStopMode = delta.stopMode || cur.stopMode || "";
+  const nextRemoteStopSupported =
+    typeof delta.remoteStopSupported === "boolean"
+      ? delta.remoteStopSupported
+      : cur.remoteStopSupported;
   const nextCanStop =
     delta.canStop !== undefined
       ? Boolean(delta.canStop)
@@ -3892,6 +4065,8 @@ function applySessionDelta(delta) {
     version: delta.version || cur.version,
     canReply: delta.canReply !== undefined ? Boolean(delta.canReply) : cur.canReply,
     canStop: nextCanStop,
+    ...(nextStopMode ? { stopMode: nextStopMode } : {}),
+    ...(typeof nextRemoteStopSupported === "boolean" ? { remoteStopSupported: nextRemoteStopSupported } : {}),
     pendingPermission: delta.pendingPermission ?? null,
     pendingQuestion: nextPendingQuestion,
     queuedCount: Number(delta.queuedCount ?? cur.queuedCount ?? 0),
@@ -3912,6 +4087,7 @@ function applySessionDelta(delta) {
     if (
       existingListSess.status !== updated.status ||
       Boolean(existingListSess.canStop) !== Boolean(updated.canStop) ||
+      String(existingListSess.stopMode || "") !== String(updated.stopMode || "") ||
       Number(existingListSess.queuedCount || 0) !== Number(updated.queuedCount || 0)
     ) {
       if (state.listRefreshPaused) {
@@ -3921,6 +4097,10 @@ function applySessionDelta(delta) {
           ...existingListSess,
           status: updated.status,
           canStop: updated.canStop,
+          ...(updated.stopMode ? { stopMode: updated.stopMode } : {}),
+          ...(typeof updated.remoteStopSupported === "boolean"
+            ? { remoteStopSupported: updated.remoteStopSupported }
+            : {}),
           queuedCount: updated.queuedCount,
           pendingPermission: updated.pendingPermission,
         };
@@ -3935,13 +4115,61 @@ function applySessionDelta(delta) {
   }
 }
 
+function scheduleSseReconnect() {
+  clearTimeout(sseReconnectTimer);
+  if (!state.authenticated || document.hidden) return;
+  const delay = Math.min(10_000, 1000 * Math.pow(2, Math.min(sseReconnectAttempts, 4)));
+  sseReconnectAttempts += 1;
+  sseReconnectTimer = setTimeout(() => {
+    sseReconnectTimer = null;
+    if (!state.authenticated || document.hidden) return;
+    startSse();
+  }, delay);
+}
+
+function startSseWatchdog() {
+  clearInterval(sseWatchdogTimer);
+  sseWatchdogTimer = setInterval(() => {
+    if (!state.authenticated || document.hidden) return;
+    const silentMs = Date.now() - sseLastMessageAt;
+    if (sseSource && sseSource.readyState === 1 && silentMs > 22_000) {
+      startSse();
+      void syncVisibleCockpitState({ reason: "sse_watchdog" });
+    }
+  }, 8_000);
+}
+
 function startSse() {
   stopSse();
-  if (document.hidden) return;
+  if (document.hidden || !state.authenticated) return;
   try {
     sseSubscribedSessionId = state.selectedId || "";
-    sseSource = new EventSource(buildSseStreamUrl(), { withCredentials: true });
-    sseSource.onmessage = async (ev) => {
+    sseLastMessageAt = Date.now();
+    const src = new EventSource(buildSseStreamUrl(), { withCredentials: true });
+    sseSource = src;
+    src.onopen = () => {
+      if (sseSource !== src) return;
+      sseLastMessageAt = Date.now();
+      const wasReconnect = sseHadConnectedOnce;
+      sseHadConnectedOnce = true;
+      sseReconnectAttempts = 0;
+      clearTimeout(sseReconnectTimer);
+      sseReconnectTimer = null;
+      scheduleAdaptiveBackupPoll();
+      if (wasReconnect) {
+        void syncVisibleCockpitState({ reason: "sse_reconnect" });
+      }
+    };
+    src.onerror = () => {
+      if (sseSource !== src) return;
+      try { src.close(); } catch {}
+      sseSource = null;
+      scheduleAdaptiveBackupPoll();
+      scheduleSseReconnect();
+    };
+    src.onmessage = async (ev) => {
+      if (sseSource !== src) return;
+      sseLastMessageAt = Date.now();
       try {
         if (document.hidden) return;
         const msg = JSON.parse(ev.data || "{}");
@@ -3949,7 +4177,11 @@ function startSse() {
           void checkUiVersionUpdate(msg.uiVersion);
         }
         if (msg.type === "connected") {
+          sseReconnectAttempts = 0;
           scheduleAdaptiveBackupPoll();
+          if (state.selectedId && (!state.activeDetail || state.activeDetail.id !== state.selectedId)) {
+            void syncVisibleCockpitState({ reason: "sse_reconnect" });
+          }
           return;
         }
         if (msg.type === "auth_revoked") {
@@ -3977,13 +4209,20 @@ function startSse() {
         await syncVisibleCockpitState({ reason });
       } catch {}
     };
-  } catch {}
+    startSseWatchdog();
+  } catch {
+    scheduleSseReconnect();
+  }
   scheduleAdaptiveBackupPoll();
 }
 
 function stopSse() {
   clearTimeout(backupPollTimer);
   backupPollTimer = null;
+  clearTimeout(sseReconnectTimer);
+  sseReconnectTimer = null;
+  clearInterval(sseWatchdogTimer);
+  sseWatchdogTimer = null;
   sseSubscribedSessionId = "";
   if (sseSource) {
     try { sseSource.close(); } catch {}
@@ -4244,6 +4483,7 @@ function renderComboListMarkup(kind) {
     const defaultLabel =
       defaultSub && defaultSub !== baseDefaultLabel ? `${baseDefaultLabel} · ${defaultSub}` : baseDefaultLabel;
     const defaultTag = UI_COPY.session.quotaDefaultTag || "默认";
+    const rawQuery = String(state.comboQuery || "").trim();
     const allItems = [
       {
         id: "",
@@ -4270,13 +4510,31 @@ function renderComboListMarkup(kind) {
         String(it.id || "").toLowerCase().includes(q) ||
         String(it.sub || "").toLowerCase().includes(q)
     );
+    const hasExactMatch = Boolean(
+      rawQuery &&
+        (models.some((m) => String(m.id || "").toLowerCase() === rawQuery.toLowerCase()) ||
+          String(defaultRaw || "").toLowerCase() === rawQuery.toLowerCase())
+    );
+    if (rawQuery && !/\s/.test(rawQuery) && !hasExactMatch) {
+      allItems.push({
+        id: rawQuery,
+        label: String(UI_COPY.session.modelCustomUse || "Use custom model: {model}").replace("{model}", rawQuery),
+        sub: rawQuery,
+        badge: "",
+      });
+    }
+    const loadingRow =
+      state.modelsLoading && models.length === 0
+        ? `<div class="combo-empty">${esc(UI_COPY.session.modelLoading || "Loading models...")}</div>`
+        : "";
     if (allItems.length === 0) {
-      return `<div class="combo-empty">${esc(wbCopy().noFilterMatch || "No matches")}</div>`;
+      return loadingRow || `<div class="combo-empty">${esc(wbCopy().noFilterMatch || "No matches")}</div>`;
     }
     const actionName = isCreate ? "pick-create-model" : "pick-composer-model";
-    return allItems
-      .map(
-        (it) => `
+    return (
+      allItems
+        .map(
+          (it) => `
           <button type="button" class="combo-item${curVal === it.id ? " is-active" : ""}" data-action="${actionName}" data-model="${esc(it.id)}">
             <div class="combo-item-top">
               <span class="combo-item-name">${esc(it.label)}</span>
@@ -4289,8 +4547,9 @@ function renderComboListMarkup(kind) {
             ${it.sub ? `<div class="combo-item-sub">${esc(it.sub)}</div>` : ""}
           </button>
         `
-      )
-      .join("");
+        )
+        .join("") + loadingRow
+    );
   }
 
   if (kind === "create-effort") {
@@ -4950,14 +5209,20 @@ function patchTimelineHistoryBar() {
 function computeTurnsSignature(detail) {
   if (!detail) return "";
   const items = Array.isArray(detail.timeline) ? detail.timeline : [];
-  const tailItem = items[items.length - 1];
-  const lastStep = Array.isArray(tailItem?.steps) && tailItem.steps.length > 0
-    ? tailItem.steps[tailItem.steps.length - 1]
-    : null;
-  const tailHash = tailItem
-    ? `${tailItem.seq ?? ""}:${tailItem.kind || ""}:${(tailItem.text || "").length}:${tailItem.steps?.length || 0}:${tailItem.count || 0}:${tailItem.active ? 1 : 0}:${tailItem.latestSummary?.text || ""}:${lastStep?.stepKind || ""}:${lastStep?.variant || ""}:${lastStep?.name || ""}:${lastStep?.status || ""}`
-    : "";
-  return `${detail.id}|${detail.oldestSeq || 0}-${detail.newestSeq || 0}|${items.length}|${detail.hasOlder ? 1 : 0}|${tailHash}`;
+  const tailSlice = items.slice(-8);
+  const tailParts = tailSlice.map((it) => {
+    if (!it) return "";
+    const stepsSig = Array.isArray(it.steps)
+      ? it.steps
+          .map(
+            (st) =>
+              `${st.stepId || ""}:${st.stepKind || ""}:${st.variant || ""}:${st.name || ""}:${st.status || ""}:${st.hasDetail ? 1 : 0}:${hashTextFnv1a(st.text || st.preview || st.summary || "")}:${hashTextFnv1a(st.outputPreview || "")}`
+          )
+          .join(",")
+      : "";
+    return `${it.seq ?? ""}:${it.kind || ""}:${it._optimistic ? 1 : 0}:${it.active ? 1 : 0}:${it.settled ? 1 : 0}:${it.hasFinalOutput ? 1 : 0}:${hashTextFnv1a(it.text || "")}:${hashTextFnv1a(it.latestSummary?.text || "")}:${it.count || 0}:${stepsSig}`;
+  });
+  return `${detail.id}|${detail.oldestSeq || 0}-${detail.newestSeq || 0}|${items.length}|${detail.hasOlder ? 1 : 0}|${hashTextFnv1a(tailParts.join("|"))}`;
 }
 
 function computeTimelineSignature(detail) {
@@ -5569,12 +5834,66 @@ function openEnvSecretModal() {
   }
 }
 
+function resolveClientStopCapability(detail) {
+  if (!detail) return { stopMode: "unsupported", canStop: false, remoteStopSupported: false };
+  const status = String(detail.status || "ready");
+  const isActive = status === "running" || status === "waiting";
+  const queuedCount = Math.max(0, Number(detail.queuedCount || 0));
+  const rawMode = String(detail.stopMode || "").trim();
+  if (rawMode === "hard") {
+    return {
+      stopMode: "hard",
+      remoteStopSupported: true,
+      canStop: Boolean(detail.canStop || isActive || queuedCount > 0),
+    };
+  }
+  if (rawMode === "queue_only") {
+    return {
+      stopMode: queuedCount > 0 ? "queue_only" : "unsupported",
+      remoteStopSupported: false,
+      canStop: queuedCount > 0,
+    };
+  }
+  if (rawMode === "unsupported") {
+    if (queuedCount > 0) {
+      return { stopMode: "queue_only", remoteStopSupported: false, canStop: true };
+    }
+    return { stopMode: "unsupported", remoteStopSupported: false, canStop: false };
+  }
+  if (detail.canStop || detail.remoteStopSupported) {
+    return {
+      stopMode: "hard",
+      remoteStopSupported: true,
+      canStop: Boolean(detail.canStop),
+    };
+  }
+  if (queuedCount > 0) {
+    return { stopMode: "queue_only", remoteStopSupported: false, canStop: true };
+  }
+  return { stopMode: "unsupported", remoteStopSupported: false, canStop: false };
+}
+
 function renderComposerStopButtonMarkup(detail) {
-  const isStoppable = detail?.status === "running" || detail?.status === "waiting";
-  if (!isStoppable || !detail?.canStop) return "";
-  const label = state.stopping ? UI_COPY.session.stopping : UI_COPY.session.stopShort;
-  const title = state.stopping ? UI_COPY.session.stopping : UI_COPY.session.stop;
-  return `<button type="button" class="btn btn-danger composer-stop-btn" data-action="stop-session" ${state.stopping ? "disabled" : ""} title="${esc(title)}" aria-label="${esc(title)}">${ICONS.stop}<span>${esc(label)}</span></button>`;
+  if (!detail) return "";
+  const isRunning = detail.status === "running";
+  const isStoppable = isRunning || detail.status === "waiting";
+  const stopCap = resolveClientStopCapability(detail);
+  if (stopCap.stopMode === "hard" && stopCap.canStop && isStoppable) {
+    const label = state.stopping ? UI_COPY.session.stopping : UI_COPY.session.stopShort;
+    const title = state.stopping ? UI_COPY.session.stopping : UI_COPY.session.stop;
+    return `<button type="button" class="btn btn-danger composer-stop-btn" data-action="stop-session" data-stop-mode="hard" ${state.stopping ? "disabled" : ""} title="${esc(title)}" aria-label="${esc(title)}">${ICONS.stop}<span>${esc(label)}</span></button>`;
+  }
+  if (stopCap.stopMode === "queue_only" && Number(detail.queuedCount || 0) > 0) {
+    const label = state.stopping ? UI_COPY.session.stopping : UI_COPY.session.stopQueueOnlyShort || UI_COPY.session.stopShort;
+    const title = state.stopping ? UI_COPY.session.stopping : UI_COPY.session.stopQueueOnly || UI_COPY.session.stop;
+    return `<button type="button" class="btn btn-stop-queue composer-stop-btn" data-action="stop-session" data-stop-mode="queue_only" ${state.stopping ? "disabled" : ""} title="${esc(title)}" aria-label="${esc(title)}">${ICONS.stop}<span>${esc(label)}</span></button>`;
+  }
+  if (isRunning && stopCap.stopMode === "unsupported") {
+    const label = UI_COPY.session.stopUnsupportedShort || "No Stop";
+    const title = UI_COPY.session.stopUnsupported || "Remote stop is not supported on this engine";
+    return `<button type="button" class="btn btn-stop-unsupported composer-stop-btn" data-stop-mode="unsupported" disabled title="${esc(title)}" aria-label="${esc(title)}">${ICONS.stop}<span>${esc(label)}</span></button>`;
+  }
+  return "";
 }
 
 function renderComposerSendButtonMarkup(detail) {
@@ -5582,13 +5901,26 @@ function renderComposerSendButtonMarkup(detail) {
   const isStoppable = isRunning || detail?.status === "waiting";
   const willQueue = isRunning && detail?.engine !== "antigravity";
   const hasPayload = typeof hasComposerPayload === "function" ? hasComposerPayload(detail?.id) : false;
+  const stopCap = resolveClientStopCapability(detail);
 
   if (state.sending) {
     return `<button type="submit" class="btn btn-gold btn-icon composer-send-btn" disabled title="${esc(UI_COPY.session.sending)}" aria-label="${esc(UI_COPY.session.sending)}"><span class="spin-glyph" style="display:inline-flex;">${ICONS.loader}</span></button>`;
   }
   if (isStoppable && detail?.canStop && !hasPayload) {
+    if (stopCap.stopMode === "queue_only" && Number(detail?.queuedCount || 0) > 0) {
+      const qTitle = state.stopping ? UI_COPY.session.stopping : UI_COPY.session.stopQueueOnly || UI_COPY.session.stopShort;
+      return `<button type="button" class="btn btn-icon composer-send-btn is-stop-queue" data-action="stop-session" data-stop-mode="queue_only" ${state.stopping ? "disabled" : ""} title="${esc(qTitle)}" aria-label="${esc(qTitle)}">${ICONS.stop}</button>`;
+    }
     const stopTitle = state.stopping ? UI_COPY.session.stopping : UI_COPY.session.stopShort || UI_COPY.session.stop;
-    return `<button type="button" class="btn btn-icon composer-send-btn is-stop" data-action="stop-session" ${state.stopping ? "disabled" : ""} title="${esc(stopTitle)}" aria-label="${esc(stopTitle)}">${ICONS.stop}</button>`;
+    return `<button type="button" class="btn btn-icon composer-send-btn is-stop" data-action="stop-session" data-stop-mode="hard" ${state.stopping ? "disabled" : ""} title="${esc(stopTitle)}" aria-label="${esc(stopTitle)}">${ICONS.stop}</button>`;
+  }
+  if (!hasPayload && stopCap.stopMode === "queue_only" && Number(detail?.queuedCount || 0) > 0) {
+    const qTitle = state.stopping ? UI_COPY.session.stopping : UI_COPY.session.stopQueueOnly || UI_COPY.session.stopShort;
+    return `<button type="button" class="btn btn-icon composer-send-btn is-stop-queue" data-action="stop-session" data-stop-mode="queue_only" ${state.stopping ? "disabled" : ""} title="${esc(qTitle)}" aria-label="${esc(qTitle)}">${ICONS.stop}</button>`;
+  }
+  if (!hasPayload && isRunning && stopCap.stopMode === "unsupported") {
+    const unsupTitle = UI_COPY.session.stopUnsupported || "Remote stop is not supported on this engine";
+    return `<button type="button" class="btn btn-icon composer-send-btn is-stop-unsupported" data-stop-mode="unsupported" disabled title="${esc(unsupTitle)}" aria-label="${esc(unsupTitle)}">${ICONS.stop}</button>`;
   }
   const sendLabel = willQueue ? UI_COPY.session.queueSend : UI_COPY.session.send;
   return `<button type="submit" class="btn btn-gold btn-icon composer-send-btn${willQueue ? " is-queue" : ""}" title="${esc(sendLabel)}" aria-label="${esc(sendLabel)}">${ICONS.arrowUp}</button>`;
@@ -5762,8 +6094,7 @@ function renderRightListSkeletonMarkup(count = 6) {
   `;
 }
 
-function renderDetailPaneMarkup() {
-  const detail = state.activeDetail;
+function renderDetailHeaderInnerMarkup(detail) {
   const rightBtnHtml = `
     <button
       type="button"
@@ -5779,19 +6110,88 @@ function renderDetailPaneMarkup() {
 
   if (!detail) {
     return `
-      <div class="detail-header" id="detail-header-region">
-        <div class="detail-header-left">
-          <button type="button" class="btn tablet-drawer-btn" data-action="toggle-tablet-drawer">
-            ${ICONS.sidebar}
-            <span>${esc(UI_COPY.nav.toggleSidebar)}</span>
-          </button>
-          ${
-            state.pcSidebarCollapsed
-              ? `<button type="button" class="btn btn-icon pc-collapse-btn" data-action="toggle-pc-sidebar" title="${esc(UI_COPY.nav.expandSidebar)}">${ICONS.sidebar}</button>`
-              : ""
-          }
+      <div class="detail-header-left">
+        <button type="button" class="btn tablet-drawer-btn" data-action="toggle-tablet-drawer">
+          ${ICONS.sidebar}
+          <span>${esc(UI_COPY.nav.toggleSidebar)}</span>
+        </button>
+        ${
+          state.pcSidebarCollapsed
+            ? `<button type="button" class="btn btn-icon pc-collapse-btn" data-action="toggle-pc-sidebar" title="${esc(UI_COPY.nav.expandSidebar)}">${ICONS.sidebar}</button>`
+            : ""
+        }
+      </div>
+      <div class="detail-header-actions">${rightBtnHtml}</div>
+    `;
+  }
+
+  const stClass = `status-${esc(detail.status || "ready")}`;
+  const agentsAllowed = Boolean(state.capabilities?.agents);
+  const stopBtnHtml = agentsAllowed ? renderComposerStopButtonMarkup(detail) : "";
+
+  return `
+    <div class="detail-header-left">
+      <button type="button" class="btn btn-icon mobile-back-btn" data-action="back-list" aria-label="${esc(UI_COPY.nav.backToList)}">
+        ${ICONS.back}
+      </button>
+      <button type="button" class="btn tablet-drawer-btn" data-action="toggle-tablet-drawer">
+        ${ICONS.sidebar}
+        <span>${esc(UI_COPY.nav.toggleSidebar)}</span>
+      </button>
+      ${
+        state.pcSidebarCollapsed
+          ? `<button type="button" class="btn btn-icon pc-collapse-btn" data-action="toggle-pc-sidebar" title="${esc(UI_COPY.nav.expandSidebar)}">${ICONS.sidebar}</button>`
+          : ""
+      }
+      <div class="detail-heading-wrap">
+        ${
+          state.editingSessionId === detail.id && state.editingSessionScope === "header"
+            ? `
+              <div class="detail-rename-box" data-action="noop-rename-box">
+                <input type="text" class="detail-rename-input" id="detail-rename-input" value="${esc(state.editingSessionDraft)}" placeholder="${esc(UI_COPY.session.renamePlaceholder)}" maxlength="200" ${state.renamingSession ? "disabled" : ""} />
+                <button type="button" class="session-rename-ok" data-action="commit-rename-session" title="${esc(UI_COPY.session.renameSave)}" aria-label="${esc(UI_COPY.session.renameSave)}" ${state.renamingSession ? "disabled" : ""}>${ICONS.check}</button>
+                <button type="button" class="session-rename-cancel" data-action="cancel-rename-session" title="${esc(UI_COPY.session.renameCancel)}" aria-label="${esc(UI_COPY.session.renameCancel)}" ${state.renamingSession ? "disabled" : ""}>${ICONS.close}</button>
+              </div>
+            `
+            : `
+              <div class="detail-title-row">
+                <h2 class="detail-title" data-full-title="${esc(detail.title || UI_COPY.session.untitled)}" data-original-title="${esc(detail.originalTitle || "")}" data-rename-id="${esc(detail.id)}">${esc(detail.title || UI_COPY.session.untitled)}</h2>
+                <div class="detail-title-actions">
+                  <button type="button" class="detail-title-btn" data-action="start-rename-session" data-scope="header" data-id="${esc(detail.id)}" title="${esc(UI_COPY.session.rename)}" aria-label="${esc(UI_COPY.session.rename)}">${ICONS.fileEdit}</button>
+                  <button type="button" class="detail-title-btn" data-action="copy-session-title" data-id="${esc(detail.id)}" title="${esc(UI_COPY.session.copyTitle)}" aria-label="${esc(UI_COPY.session.copyTitle)}">${ICONS.copy}</button>
+                </div>
+              </div>
+            `
+        }
+        <div class="detail-sub">
+          <span>${esc(engineLabel(detail.engine))}</span>
+          <span class="status-pill ${stClass}">
+            <span class="status-dot"></span>
+            <span>${esc(statusLabel(detail.status))}</span>
+          </span>
+          ${detail.cwd ? `<span class="detail-sub-cwd" title="${esc(detail.cwd)}">${esc(shortPath(detail.cwd))}</span>` : ""}
         </div>
-        <div class="detail-header-actions">${rightBtnHtml}</div>
+      </div>
+    </div>
+    <div class="detail-header-actions">
+      ${stopBtnHtml}
+      ${rightBtnHtml}
+      ${
+        agentsAllowed
+          ? `<button type="button" class="btn btn-icon mobile-only-btn" data-action="open-create" aria-label="${esc(UI_COPY.nav.newSession)}">${ICONS.plus}</button>`
+          : ""
+      }
+    </div>
+  `;
+}
+
+function renderDetailPaneMarkup() {
+  const detail = state.activeDetail;
+  if (!detail) {
+    const emptyHeaderHtml = renderDetailHeaderInnerMarkup(null);
+    return `
+      <div class="detail-header" id="detail-header-region" data-header-sig="${esc(hashTextFnv1a(emptyHeaderHtml))}">
+        ${emptyHeaderHtml}
       </div>
       <div class="empty-state">
         <div class="empty-hint">${esc(UI_COPY.session.selectHint)}</div>
@@ -5804,16 +6204,10 @@ function renderDetailPaneMarkup() {
     `;
   }
 
-  const stClass = `status-${esc(detail.status || "ready")}`;
-  const isRunning = detail.status === "running";
-  const isStoppable = isRunning || detail.status === "waiting";
-  const willQueue = isRunning && detail.engine !== "antigravity";
   const draft = state.draftBySession.get(detail.id) || "";
   const agentsAllowed = Boolean(state.capabilities?.agents);
-  const queuedItems = detail.queuedItems || [];
   const pickedSkills = state.selectedSkillsBySession.get(detail.id) || [];
   const pickedCaps = state.selectedCapabilitiesBySession.get(detail.id) || [];
-  const capDefs = new Map(getEngineQuickCapabilities(detail.engine).map((c) => [c.id, c]));
   const totalToolsSelected =
     pickedSkills.length +
     pickedCaps.length +
@@ -5825,7 +6219,7 @@ function renderDetailPaneMarkup() {
   if (!agentsAllowed) {
     composerHtml = `<div class="readonly-bar">${esc(UI_COPY.session.agentsDisabledHint)}</div>`;
   } else if (!detail.canReply) {
-    composerHtml = `<div class="readonly-bar"><span>${esc(UI_COPY.session.readOnlyHint)}</span>${isStoppable && detail.canStop ? renderComposerStopButtonMarkup(detail) : ""}</div>`;
+    composerHtml = `<div class="readonly-bar"><span>${esc(UI_COPY.session.readOnlyHint)}</span>${renderComposerStopButtonMarkup(detail)}</div>`;
   } else {
     const placeholder = resolveComposerPlaceholder(detail);
     const chipsHtml = renderComposerChipsMarkup(detail);
@@ -5892,70 +6286,11 @@ function renderDetailPaneMarkup() {
   }
 
   const permissionHtml = renderPermissionBannerMarkup(detail);
+  const headerHtml = renderDetailHeaderInnerMarkup(detail);
 
   return `
-    <div class="detail-header" id="detail-header-region">
-      <div class="detail-header-left">
-        <button type="button" class="btn btn-icon mobile-back-btn" data-action="back-list" aria-label="${esc(UI_COPY.nav.backToList)}">
-          ${ICONS.back}
-        </button>
-        <button type="button" class="btn tablet-drawer-btn" data-action="toggle-tablet-drawer">
-          ${ICONS.sidebar}
-          <span>${esc(UI_COPY.nav.toggleSidebar)}</span>
-        </button>
-        ${
-          state.pcSidebarCollapsed
-            ? `<button type="button" class="btn btn-icon pc-collapse-btn" data-action="toggle-pc-sidebar" title="${esc(UI_COPY.nav.expandSidebar)}">${ICONS.sidebar}</button>`
-            : ""
-        }
-        <div class="detail-heading-wrap">
-          ${
-            state.editingSessionId === detail.id && state.editingSessionScope === "header"
-              ? `
-                <div class="detail-rename-box" data-action="noop-rename-box">
-                  <input type="text" class="detail-rename-input" id="detail-rename-input" value="${esc(state.editingSessionDraft)}" placeholder="${esc(UI_COPY.session.renamePlaceholder)}" maxlength="200" ${state.renamingSession ? "disabled" : ""} />
-                  <button type="button" class="session-rename-ok" data-action="commit-rename-session" title="${esc(UI_COPY.session.renameSave)}" aria-label="${esc(UI_COPY.session.renameSave)}" ${state.renamingSession ? "disabled" : ""}>${ICONS.check}</button>
-                  <button type="button" class="session-rename-cancel" data-action="cancel-rename-session" title="${esc(UI_COPY.session.renameCancel)}" aria-label="${esc(UI_COPY.session.renameCancel)}" ${state.renamingSession ? "disabled" : ""}>${ICONS.close}</button>
-                </div>
-              `
-              : `
-                <div class="detail-title-row">
-                  <h2 class="detail-title" data-full-title="${esc(detail.title || UI_COPY.session.untitled)}" data-original-title="${esc(detail.originalTitle || "")}" data-rename-id="${esc(detail.id)}">${esc(detail.title || UI_COPY.session.untitled)}</h2>
-                  <div class="detail-title-actions">
-                    <button type="button" class="detail-title-btn" data-action="start-rename-session" data-scope="header" data-id="${esc(detail.id)}" title="${esc(UI_COPY.session.rename)}" aria-label="${esc(UI_COPY.session.rename)}">${ICONS.fileEdit}</button>
-                    <button type="button" class="detail-title-btn" data-action="copy-session-title" data-id="${esc(detail.id)}" title="${esc(UI_COPY.session.copyTitle)}" aria-label="${esc(UI_COPY.session.copyTitle)}">${ICONS.copy}</button>
-                  </div>
-                </div>
-              `
-          }
-          <div class="detail-sub">
-            <span>${esc(engineLabel(detail.engine))}</span>
-            <span class="status-pill ${stClass}">
-              <span class="status-dot"></span>
-              <span>${esc(statusLabel(detail.status))}</span>
-            </span>
-            ${detail.cwd ? `<span class="detail-sub-cwd" title="${esc(detail.cwd)}">${esc(shortPath(detail.cwd))}</span>` : ""}
-          </div>
-        </div>
-      </div>
-      <div class="detail-header-actions">
-        ${
-          detail.canStop && agentsAllowed
-            ? `
-              <button type="button" class="btn btn-danger" data-action="stop-session" ${state.stopping ? "disabled" : ""}>
-                ${ICONS.stop}
-                <span>${esc(state.stopping ? UI_COPY.session.stopping : UI_COPY.session.stopShort)}</span>
-              </button>
-            `
-            : ""
-        }
-        ${rightBtnHtml}
-        ${
-          agentsAllowed
-            ? `<button type="button" class="btn btn-icon mobile-only-btn" data-action="open-create" aria-label="${esc(UI_COPY.nav.newSession)}">${ICONS.plus}</button>`
-            : ""
-        }
-      </div>
+    <div class="detail-header" id="detail-header-region" data-header-sig="${esc(hashTextFnv1a(headerHtml))}">
+      ${headerHtml}
     </div>
     <div class="timeline-stage">
       <div class="timeline-scroll" id="timeline-region" data-rendered-sig="${esc(computeTimelineSignature(detail))}" data-turns-sig="${esc(computeTurnsSignature(detail))}">
@@ -6921,11 +7256,19 @@ function patchSessionListOnly({ force = false } = {}) {
   const listEl = document.getElementById("session-list-region");
   const countEl = document.getElementById("session-count-region");
   if (listEl) {
-    const prevTop = listEl.scrollTop;
-    listEl.innerHTML = renderSessionListMarkup();
-    listEl.scrollTop = prevTop;
+    const nextHtml = renderSessionListMarkup();
+    const nextSig = hashTextFnv1a(nextHtml);
+    if (force || listEl.dataset.listSig !== nextSig) {
+      const prevTop = listEl.scrollTop;
+      listEl.innerHTML = nextHtml;
+      listEl.dataset.listSig = nextSig;
+      listEl.scrollTop = prevTop;
+    }
   }
-  if (countEl) countEl.textContent = getSessionCountLabel();
+  if (countEl) {
+    const nextCount = getSessionCountLabel();
+    if (countEl.textContent !== nextCount) countEl.textContent = nextCount;
+  }
   const batchEl = document.getElementById("batch-bar-region");
   if (batchEl && state.batchMode) {
     batchEl.outerHTML = renderBatchBarMarkup();
@@ -7149,17 +7492,47 @@ function patchTimelineIncremental(timelineEl, detail, { forceTimeline = false } 
     }
   }
 
+  const matchesItemKind = (el, kind) => {
+    if (!el) return false;
+    if (kind === "user") return el.classList.contains("turn-user");
+    if (kind === "assistant") return el.classList.contains("turn-assistant");
+    if (kind === "process_group" || kind === "tool_group") return el.classList.contains("process-group");
+    return true;
+  };
+
   for (let idx = 0; idx < items.length; idx += 1) {
     const item = items[idx];
     if (!item) continue;
     const seqStr = String(item.seq ?? "");
-    const existingEl = seqStr ? existingBySeq.get(seqStr) : null;
+    let existingEl = seqStr ? existingBySeq.get(seqStr) : null;
     const anchorEl = inner.querySelector(":scope > .ask-question-card") || inner.querySelector(":scope > .timeline-running-bar");
+
+    if (existingEl && !matchesItemKind(existingEl, item.kind)) {
+      const created = htmlToElement(renderSingleTimelineItemMarkup(detail.id, item, idx));
+      if (created) {
+        existingEl.replaceWith(created);
+        if (seqStr) existingBySeq.set(seqStr, created);
+      } else {
+        existingEl.remove();
+        if (seqStr) existingBySeq.delete(seqStr);
+      }
+      continue;
+    }
 
     if (!existingEl) {
       const created = htmlToElement(renderSingleTimelineItemMarkup(detail.id, item, idx));
       if (created) {
-        inner.insertBefore(created, anchorEl || null);
+        let insertBeforeEl = anchorEl || null;
+        for (let nextIdx = idx + 1; nextIdx < items.length; nextIdx += 1) {
+          const nextSeq = String(items[nextIdx]?.seq ?? "");
+          const nextNode = nextSeq ? existingBySeq.get(nextSeq) : null;
+          if (nextNode && nextNode.parentNode === inner) {
+            insertBeforeEl = nextNode;
+            break;
+          }
+        }
+        inner.insertBefore(created, insertBeforeEl);
+        if (seqStr) existingBySeq.set(seqStr, created);
       }
       continue;
     }
@@ -7245,11 +7618,18 @@ if (typeof document !== "undefined" && !document.documentElement.dataset.selDelt
   });
 }
 
+function patchRegionHtmlIfChanged(el, nextHtml) {
+  if (!el) return;
+  const sig = hashTextFnv1a(nextHtml);
+  if (el.dataset.patchSig === sig) return;
+  el.innerHTML = nextHtml;
+  el.dataset.patchSig = sig;
+}
+
 function patchLiveRegions({ timelineChanged = false, forceTimeline = false, forceList = false } = {}) {
   patchSessionListOnly({ force: forceList });
   if (!state.openCombo || state.openCombo === "skills") {
-    const comboEl = document.getElementById("filter-combos-region");
-    if (comboEl) comboEl.innerHTML = renderFilterCombosMarkup();
+    patchRegionHtmlIfChanged(document.getElementById("filter-combos-region"), renderFilterCombosMarkup());
   }
 
   const timelineEl = document.getElementById("timeline-region");
@@ -7272,31 +7652,26 @@ function patchLiveRegions({ timelineChanged = false, forceTimeline = false, forc
       patchTimelineIncremental(timelineEl, state.activeDetail, { forceTimeline });
     }
   }
-  const permEl = document.getElementById("permission-region");
-  if (permEl && state.activeDetail) {
-    permEl.innerHTML = renderPermissionBannerMarkup(state.activeDetail);
-  }
   if (state.activeDetail) {
+    patchRegionHtmlIfChanged(document.getElementById("permission-region"), renderPermissionBannerMarkup(state.activeDetail));
     patchRingWrapOnly();
-  }
-  const queueEl = document.getElementById("composer-queue-region");
-  if (queueEl && state.activeDetail) {
-    queueEl.innerHTML = renderQueueBannerMarkup(state.activeDetail);
-  }
-  const modeEl = document.getElementById("composer-mode-region");
-  if (modeEl && state.activeDetail) {
-    modeEl.innerHTML = renderComposerModeHintMarkup(state.activeDetail);
-  }
-  const secretEl = document.getElementById("composer-secret-region");
-  if (secretEl && state.activeDetail) {
-    secretEl.innerHTML = renderComposerSecretBannerMarkup(state.activeDetail);
+    patchRegionHtmlIfChanged(document.getElementById("composer-queue-region"), renderQueueBannerMarkup(state.activeDetail));
+    patchRegionHtmlIfChanged(document.getElementById("composer-mode-region"), renderComposerModeHintMarkup(state.activeDetail));
+    patchRegionHtmlIfChanged(document.getElementById("composer-secret-region"), renderComposerSecretBannerMarkup(state.activeDetail));
   }
   const modelBtnEl = document.querySelector('#composer-form [data-combo="composer-model"]');
   if (modelBtnEl && state.activeDetail && state.openCombo !== "composer-model") {
-    const tmpModel = document.createElement("div");
-    tmpModel.innerHTML = renderComposerModelSelectorsMarkup(state.activeDetail);
-    const nextModelBtn = tmpModel.querySelector('[data-combo="composer-model"]');
-    if (nextModelBtn) modelBtnEl.outerHTML = nextModelBtn.outerHTML;
+    const nextSelectorHtml = renderComposerModelSelectorsMarkup(state.activeDetail);
+    const nextModelSig = hashTextFnv1a(nextSelectorHtml);
+    if (modelBtnEl.dataset.patchSig !== nextModelSig) {
+      const tmpModel = document.createElement("div");
+      tmpModel.innerHTML = nextSelectorHtml;
+      const nextModelBtn = tmpModel.querySelector('[data-combo="composer-model"]');
+      if (nextModelBtn) {
+        nextModelBtn.dataset.patchSig = nextModelSig;
+        modelBtnEl.outerHTML = nextModelBtn.outerHTML;
+      }
+    }
   }
   if (state.activeDetail?.canReply && !state.sending) {
     const inp = document.getElementById("composer-input");
@@ -7308,15 +7683,19 @@ function patchLiveRegions({ timelineChanged = false, forceTimeline = false, forc
   } else if (state.activeDetail && !state.activeDetail.canReply) {
     const roEl = document.querySelector("#composer-region .readonly-bar");
     if (roEl && state.capabilities?.agents) {
-      const isStoppable = state.activeDetail.status === "running" || state.activeDetail.status === "waiting";
-      roEl.innerHTML = `<span>${esc(UI_COPY.session.readOnlyHint)}</span>${isStoppable && state.activeDetail.canStop ? renderComposerStopButtonMarkup(state.activeDetail) : ""}`;
+      patchRegionHtmlIfChanged(
+        roEl,
+        `<span>${esc(UI_COPY.session.readOnlyHint)}</span>${renderComposerStopButtonMarkup(state.activeDetail)}`
+      );
     }
   }
   if (headerEl && state.activeDetail) {
-    const tmp = document.createElement("div");
-    tmp.innerHTML = renderDetailPaneMarkup();
-    const nextHeader = tmp.querySelector("#detail-header-region");
-    if (nextHeader) headerEl.innerHTML = nextHeader.innerHTML;
+    const nextHeaderHtml = renderDetailHeaderInnerMarkup(state.activeDetail);
+    const nextHeaderSig = hashTextFnv1a(nextHeaderHtml);
+    if (headerEl.dataset.headerSig !== nextHeaderSig) {
+      headerEl.innerHTML = nextHeaderHtml;
+      headerEl.dataset.headerSig = nextHeaderSig;
+    }
   }
 }
 
@@ -7325,44 +7704,43 @@ function renderCreateModelFieldsMarkup() {
   if (!eng) return "";
   const cat = resolveEngineCatalog(eng);
   const models = resolveModelOptionsForEngine(eng);
-  const hasModels = models.length > 0 || Boolean(cat?.defaultModel);
   const efforts = resolveEffortOptionsForEngine(eng, state.createModel);
   const showEffort = Boolean(cat?.supportsEffort && efforts.length > 0);
-  if (!hasModels && !showEffort) return "";
   const baseDefaultLabel = UI_COPY.session.modelDefault || "Default";
   const defaultModelDisplay = cat?.defaultModel ? modelDisplayLabel(eng, cat.defaultModel) : "";
   const modelLabel = state.createModel
     ? modelDisplayLabel(eng, state.createModel)
+    : state.modelsLoading && models.length === 0 && !defaultModelDisplay
+    ? UI_COPY.session.modelLoading || "Loading models..."
     : defaultModelDisplay && defaultModelDisplay !== baseDefaultLabel
     ? `${baseDefaultLabel} · ${defaultModelDisplay}`
     : baseDefaultLabel;
   const effLabel = effortDisplayLabel(state.createEffort);
 
   return `
-    <div class="create-model-grid${hasModels && showEffort ? "" : " is-single"}">
-      ${
-        hasModels
-          ? `<div class="field-group">
-              <label class="field-label">${esc(UI_COPY.session.modelLabel || "Model")}</label>
-              <div class="combo-wrap is-modal-combo" data-combo-root="create-model">
-                <button type="button" class="combo-trigger is-modal-trigger${state.openCombo === "create-model" ? " is-open" : ""}" data-action="toggle-combo" data-combo="create-model">
-                  <span class="combo-trigger-text"><span>${esc(modelLabel)}</span></span>
-                  <span class="combo-caret">${ICONS.chevronDown}</span>
-                </button>
-                ${
-                  state.openCombo === "create-model"
-                    ? `<div class="combo-popover combo-popover-modal" data-combo-popover="create-model">
-                        <div class="combo-search-wrap">
-                          <input type="search" id="combo-search-input" class="combo-search-input" value="${esc(state.comboQuery)}" placeholder="${esc(UI_COPY.session.modelSearchPlaceholder || "Search model...")}" autocomplete="off" />
-                        </div>
-                        <div class="combo-list" id="combo-list-region">${renderComboListMarkup("create-model")}</div>
-                      </div>`
-                    : ""
-                }
-              </div>
-            </div>`
-          : ""
-      }
+    <div class="create-model-grid${showEffort ? "" : " is-single"}">
+      <div class="field-group">
+        <label class="field-label">${esc(UI_COPY.session.modelLabel || "Model")}</label>
+        <div class="combo-wrap is-modal-combo" data-combo-root="create-model">
+          <button type="button" class="combo-trigger is-modal-trigger${state.openCombo === "create-model" ? " is-open" : ""}" data-action="toggle-combo" data-combo="create-model">
+            <span class="combo-trigger-text"><span>${esc(modelLabel)}</span></span>
+            <span class="combo-caret">${ICONS.chevronDown}</span>
+          </button>
+          ${
+            state.openCombo === "create-model"
+              ? `<div class="combo-popover combo-popover-modal" data-combo-popover="create-model">
+                  <div class="create-model-popover-head">
+                    <div class="combo-search-wrap">
+                      <input type="search" id="combo-search-input" class="combo-search-input" value="${esc(state.comboQuery)}" placeholder="${esc(UI_COPY.session.modelSearchPlaceholder || "Search or type model ID...")}" autocomplete="off" />
+                    </div>
+                    <button type="button" class="btn btn-icon btn-compact create-model-refresh-btn" data-action="refresh-create-models" title="${esc(UI_COPY.session.modelRefresh || "Refresh models")}" aria-label="${esc(UI_COPY.session.modelRefresh || "Refresh models")}" ${state.modelsLoading ? "disabled" : ""}>${ICONS.refresh}</button>
+                  </div>
+                  <div class="combo-list" id="combo-list-region">${renderComboListMarkup("create-model")}</div>
+                </div>`
+              : ""
+          }
+        </div>
+      </div>
       ${
         showEffort
           ? `<div class="field-group">
@@ -8954,6 +9332,15 @@ document.addEventListener("click", async (e) => {
     state.openCombo = "";
     state.comboQuery = "";
     render();
+    const cat = resolveEngineCatalog(state.createEngine);
+    if (!cat || !Array.isArray(cat.models) || cat.models.length === 0 || cat.modelsIncomplete) {
+      void refreshModelsCatalog({ refresh: false });
+    }
+    return;
+  }
+
+  if (action === "refresh-create-models") {
+    await refreshModelsCatalog({ refresh: true });
     return;
   }
 
@@ -9676,20 +10063,67 @@ document.addEventListener("click", async (e) => {
   }
 
   if (action === "stop-session" && state.activeDetail) {
+    const sid = state.activeDetail.id;
     state.stopping = true;
-    render();
+    patchLiveRegions();
     const res = await apiFetch("/api/ui/sessions/stop", {
       method: "POST",
-      body: JSON.stringify({ id: state.activeDetail.id }),
+      body: JSON.stringify({ id: sid }),
     });
     state.stopping = false;
     if (res.ok) {
-      pushToast(UI_COPY.session.stoppedToast);
-      await loadCockpitData();
+      const data = res.data || {};
+      const cleared = Number(data.clearedQueueCount || 0);
+      if (data.stopped) {
+        pushToast(UI_COPY.session.stoppedToast);
+        if (state.activeDetail?.id === sid) {
+          state.activeDetail = {
+            ...state.activeDetail,
+            status: "ready",
+            canStop: false,
+            queuedCount: 0,
+            queuedItems: [],
+          };
+          putDetailCache(sid, { session: state.activeDetail });
+        }
+      } else if (cleared > 0) {
+        pushToast(String(UI_COPY.session.stopQueueClearedToast || "Cleared {n} queued message(s)").replace("{n}", String(cleared)));
+        if (state.activeDetail?.id === sid) {
+          state.activeDetail = {
+            ...state.activeDetail,
+            queuedCount: 0,
+            queuedItems: [],
+            canStop: Boolean(data.remoteStopSupported && state.activeDetail.status === "running"),
+            stopMode: data.remoteStopSupported ? "hard" : "unsupported",
+            remoteStopSupported: Boolean(data.remoteStopSupported),
+          };
+          putDetailCache(sid, { session: state.activeDetail });
+        }
+      } else if (data.remoteStopSupported === false) {
+        pushToast(UI_COPY.session.stopUnsupported || UI_COPY.session.stopFailed, true);
+        if (state.activeDetail?.id === sid) {
+          state.activeDetail = {
+            ...state.activeDetail,
+            canStop: false,
+            stopMode: "unsupported",
+            remoteStopSupported: false,
+          };
+          putDetailCache(sid, { session: state.activeDetail });
+        }
+      } else {
+        pushToast(UI_COPY.session.stoppedToast);
+      }
+      patchLiveRegions({ timelineChanged: false, forceList: true });
+      void fetchSessionDetail(sid, { silent: true, forceFresh: true }).then((dRes) => {
+        if (dRes && !dRes.unchanged && !dRes.aborted && state.selectedId === sid) {
+          patchLiveRegions({ timelineChanged: true });
+        }
+      });
+      void refreshSessionsSlice({ background: true });
     } else {
       pushToast(res.data?.error || UI_COPY.session.stopFailed, true);
+      patchLiveRegions();
     }
-    render();
     return;
   }
 
@@ -10023,9 +10457,9 @@ async function sendSessionPrompt(sid, promptText, { includeComposerExtras = true
   const prompt = String(promptText || "").trim();
   const atts = includeComposerExtras ? getSessionAttachments(sid) : [];
   const snips = includeComposerExtras ? getSessionSnippets(sid) : [];
-  const skills = includeComposerExtras ? state.selectedSkillsBySession.get(sid) || [] : [];
-  const capabilities = includeComposerExtras ? state.selectedCapabilitiesBySession.get(sid) || [] : [];
-  const presets = includeComposerExtras ? state.selectedPresetsBySession.get(sid) || [] : [];
+  const skills = includeComposerExtras ? [...(state.selectedSkillsBySession.get(sid) || [])] : [];
+  const capabilities = includeComposerExtras ? [...(state.selectedCapabilitiesBySession.get(sid) || [])] : [];
+  const presets = includeComposerExtras ? [...(state.selectedPresetsBySession.get(sid) || [])] : [];
   if (includeComposerExtras && atts.some((a) => a.uploading)) {
     pushToast(wbCopy().uploadingFile || "Uploading...", false);
     return false;
@@ -10037,14 +10471,64 @@ async function sendSessionPrompt(sid, promptText, { includeComposerExtras = true
   const rawEffort = getSavedEffortPref(eng);
   const effort = rawEffort && effOpts.includes(rawEffort) ? rawEffort : "";
 
+  const prevDraft = state.draftBySession.get(sid) || "";
+  const prevSkills = includeComposerExtras ? [...skills] : null;
+  const prevCaps = includeComposerExtras ? [...capabilities] : null;
+  const prevPresets = includeComposerExtras ? [...presets] : null;
+  const prevAtts = includeComposerExtras ? [...atts] : null;
+  const prevSnips = includeComposerExtras ? [...snips] : null;
+  const prevDetail = { ...detail, timeline: Array.isArray(detail.timeline) ? [...detail.timeline] : [] };
+  const prevVersion = String(detail.version || "");
+  const listIdx = state.sessions.findIndex((s) => s.id === sid);
+  const prevListRow = listIdx >= 0 ? { ...state.sessions[listIdx] } : null;
+
+  const isRunningOrWaiting = detail.status === "running" || detail.status === "waiting";
+  const engMeta = (state.engines || []).find((e) => e.engine === eng);
+  const likelyQueue = Boolean(
+    isRunningOrWaiting &&
+      detail.transport !== "acp" &&
+      engMeta?.transport !== "acp" &&
+      !(eng !== "antigravity" && (detail.foregroundPush || detail.queueSupported || engMeta?.foregroundPush || engMeta?.queueSupported))
+  );
+  const optimisticText =
+    prompt || (presets.length > 0 ? presets.map((p) => `/${p}`).join(" ") : atts.length > 0 || snips.length > 0 ? "[附件]" : "");
+
   state.sending = true;
   state.stickyBottom = true;
   persistSessionReadingAnchor(sid, { stickyBottom: true, anchorKey: "", anchorOffset: 0 });
+  if (state.openCombo) dismissOpenComboInPlace();
   state.openCombo = "";
   state.openComboFromPlus = false;
   state.ringPopoverOpen = false;
   state.ringPopoverPinned = false;
-  render();
+
+  if (includeComposerExtras) {
+    state.draftBySession.set(sid, "");
+    state.selectedSkillsBySession.set(sid, []);
+    state.selectedCapabilitiesBySession.set(sid, []);
+    state.selectedPresetsBySession.set(sid, []);
+    state.attachmentsBySession.set(sid, []);
+    state.pastedSnippetsBySession.set(sid, []);
+    const inp = document.getElementById("composer-input");
+    if (inp) {
+      inp.value = "";
+      autoResizeComposer(inp);
+    }
+    patchComposerAttachmentTray();
+  }
+
+  if (likelyQueue) {
+    state.activeDetail = {
+      ...state.activeDetail,
+      queuedCount: Number(state.activeDetail.queuedCount || 0) + 1,
+    };
+    patchLiveRegions({ timelineChanged: false });
+  } else {
+    applyOptimisticSendState(sid, optimisticText, null);
+    patchLiveRegions({ timelineChanged: true });
+  }
+  patchComposerSendButton();
+
   const res = await apiFetch("/api/ui/sessions/send", {
     method: "POST",
     body: JSON.stringify({
@@ -10061,33 +10545,73 @@ async function sendSessionPrompt(sid, promptText, { includeComposerExtras = true
   });
   state.sending = false;
   if (res.ok) {
-    if (includeComposerExtras) {
-      state.draftBySession.set(sid, "");
-      state.selectedSkillsBySession.set(sid, []);
-      state.selectedCapabilitiesBySession.set(sid, []);
-      state.selectedPresetsBySession.set(sid, []);
-      clearSessionComposerExtras(sid);
+    if (includeComposerExtras && prevAtts) {
+      for (const a of prevAtts) {
+        if (a?.localPreviewUrl) {
+          try { URL.revokeObjectURL(a.localPreviewUrl); } catch {}
+        }
+      }
     }
-    if (res.data?.queued) {
-      if (state.activeDetail?.id === sid) {
+    const ack = res.data || {};
+    if (state.activeDetail?.id === sid) {
+      if (ack.queued) {
+        const cleanTl = (state.activeDetail.timeline || []).filter((t) => !t?._optimistic);
         state.activeDetail = {
           ...state.activeDetail,
-          queuedCount: Number(res.data.queuedCount || (state.activeDetail.queuedCount || 0) + 1),
+          timeline: cleanTl,
+          queuedCount: Number(ack.queuedCount || Math.max(1, Number(prevDetail.queuedCount || 0) + 1)),
+          ...(ack.stopMode ? { stopMode: ack.stopMode } : {}),
+          ...(typeof ack.remoteStopSupported === "boolean" ? { remoteStopSupported: ack.remoteStopSupported } : {}),
+          ...(typeof ack.canStop === "boolean" ? { canStop: ack.canStop } : {}),
         };
+        putDetailCache(sid, { session: state.activeDetail });
+        patchLiveRegions({ timelineChanged: !likelyQueue });
+      } else {
+        applyOptimisticSendState(sid, optimisticText, ack);
+        patchLiveRegions({ timelineChanged: false });
       }
-    } else {
-      applyOptimisticSendState(sid, prompt || (atts.length > 0 || snips.length > 0 ? "[附件]" : ""), res.data);
     }
-    render();
-    void loadCockpitData({ targetId: sid }).then((ok) => {
-      if (ok && state.selectedId === sid) {
-        patchLiveRegions({ timelineChanged: true });
+    patchComposerSendButton();
+
+    clearTimeout(postSendFallbackTimer);
+    postSendFallbackTimer = setTimeout(() => {
+      postSendFallbackTimer = null;
+      if (state.selectedId === sid && String(state.activeDetail?.version || "") === prevVersion) {
+        void fetchSessionDetail(sid, { silent: true, forceFresh: true }).then((dRes) => {
+          if (dRes && !dRes.unchanged && !dRes.aborted && state.selectedId === sid) {
+            patchLiveRegions({ timelineChanged: true });
+          }
+        });
       }
-    });
+    }, 1200);
     return true;
   }
+
+  // Clean rollback on failure: restore composer input, attachments, and previous timeline state
+  if (includeComposerExtras) {
+    state.draftBySession.set(sid, prevDraft);
+    if (prevSkills) state.selectedSkillsBySession.set(sid, prevSkills);
+    if (prevCaps) state.selectedCapabilitiesBySession.set(sid, prevCaps);
+    if (prevPresets) state.selectedPresetsBySession.set(sid, prevPresets);
+    if (prevAtts) state.attachmentsBySession.set(sid, prevAtts);
+    if (prevSnips) state.pastedSnippetsBySession.set(sid, prevSnips);
+    const inp = document.getElementById("composer-input");
+    if (inp) {
+      inp.value = prevDraft;
+      autoResizeComposer(inp);
+    }
+    patchComposerAttachmentTray();
+  }
+  if (state.activeDetail?.id === sid) {
+    state.activeDetail = prevDetail;
+    putDetailCache(sid, { session: prevDetail });
+  }
+  if (prevListRow && listIdx >= 0 && state.sessions[listIdx]?.id === sid) {
+    state.sessions[listIdx] = prevListRow;
+  }
   pushToast(res.data?.error || UI_COPY.session.sendFailed, true);
-  render();
+  patchLiveRegions({ timelineChanged: true });
+  patchComposerSendButton();
   return false;
 }
 
@@ -10171,15 +10695,19 @@ document.addEventListener("submit", async (e) => {
     if (!prompt || state.creating) return;
     state.creating = true;
     render();
-    const effOpts = resolveEffortOptionsForEngine(state.createEngine, state.createModel);
+    const chosenEngine = state.createEngine;
+    const chosenModel = String(state.createModel || "").trim();
+    const effOpts = resolveEffortOptionsForEngine(chosenEngine, chosenModel);
     const effort = state.createEffort && effOpts.includes(state.createEffort) ? state.createEffort : "";
+    setSavedModelPref(chosenEngine, chosenModel);
+    setSavedEffortPref(chosenEngine, effort);
     const res = await apiFetch("/api/ui/sessions/create", {
       method: "POST",
       body: JSON.stringify({
-        engine: state.createEngine,
+        engine: chosenEngine,
         cwd: state.createCwd,
         newSession: true,
-        model: state.createModel || "",
+        model: chosenModel,
         effort,
         prompt,
       }),
@@ -10189,11 +10717,16 @@ document.addEventListener("submit", async (e) => {
       state.showCreateModal = false;
       state.createPrompt = "";
       if (res.data?.sessionKey) {
-        state.selectedId = res.data.sessionKey;
+        const nextKey = res.data.sessionKey;
+        state.selectedId = nextKey;
         state.stickyBottom = true;
-        persistSessionReadingAnchor(res.data.sessionKey, { stickyBottom: true, anchorKey: "", anchorOffset: 0 });
+        persistSessionReadingAnchor(nextKey, { stickyBottom: true, anchorKey: "", anchorOffset: 0 });
         state.mobileDetailOpen = true;
         state.tabletDrawerOpen = false;
+        render();
+        await selectSessionById(nextKey);
+        void refreshSessionsSlice({ background: false });
+        return;
       }
       await loadCockpitData({ targetId: state.selectedId });
       if (state.activeDetail) syncSessionUrl(state.activeDetail);

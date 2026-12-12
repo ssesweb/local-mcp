@@ -96,8 +96,16 @@ function buildZCodeSessionRecord({
         const role = mObj.role;
         const mTime = mObj.time?.created ? new Date(Number(mObj.time.created)).toISOString() : "";
         const mParts = partsByMsg.get(mr.id) || [];
+        const isZCodeToolPart = (p) =>
+          p?.type === "tool" ||
+          p?.type === "tool-call" ||
+          p?.type === "tool_use" ||
+          p?.type === "tool_call" ||
+          p?.type === "function_call" ||
+          p?.type === "mcp_tool_use" ||
+          (typeof p?.type === "string" && /(?:tool[-_]call|tool[-_]use|function[-_]call)$/i.test(p.type));
         const hasTools = mParts.some((pr) => {
-          try { return JSON.parse(pr.data || "{}")?.type === "tool"; } catch { return false; }
+          try { return isZCodeToolPart(JSON.parse(pr.data || "{}")); } catch { return false; }
         });
 
         for (const pr of mParts) {
@@ -118,15 +126,15 @@ function buildZCodeSessionRecord({
               if (clean) {
                 rawItems.push({ kind: "assistant", text: clean, isStageReply: hasTools, time: mTime });
               }
-            } else if (pObj.type === "tool") {
+            } else if (isZCodeToolPart(pObj)) {
               const state = pObj.state || {};
               const step = normalizeToolStep(
                 {
-                  id: pObj.callID || pr.id,
-                  name: pObj.tool || "tool",
-                  arguments: state.input || {},
-                  output: typeof state.output === "string" ? state.output : "",
-                  isError: state.status === "error",
+                  id: pObj.callID || pObj.callId || pObj.id || pr.id,
+                  name: pObj.tool || pObj.name || pObj.function?.name || pObj.type || "tool",
+                  arguments: state.input ?? pObj.input ?? pObj.arguments ?? pObj.args ?? pObj.function?.arguments ?? {},
+                  output: state.output ?? pObj.output ?? pObj.result ?? "",
+                  isError: state.status === "error" || Boolean(pObj.isError || pObj.error),
                   time: mTime,
                 },
                 cwd

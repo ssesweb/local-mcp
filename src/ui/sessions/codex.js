@@ -123,15 +123,40 @@ function processCodexLine(line, state) {
       p.type === "custom_tool_call" ||
       p.type === "function_call" ||
       p.type === "local_shell_call" ||
-      p.type === "web_search_call"
+      p.type === "web_search_call" ||
+      p.type === "mcp_call" ||
+      p.type === "mcp_tool_call" ||
+      p.type === "tool_call" ||
+      p.type === "tool_use" ||
+      p.type === "computer_call" ||
+      p.type === "code_interpreter_call" ||
+      p.type === "file_search_call" ||
+      p.type === "image_generation_call" ||
+      (typeof p.type === "string" &&
+        !p.type.endsWith("_output") &&
+        !p.type.endsWith("_result") &&
+        /(?:_call|_tool_use|tool_call|function_call)$/i.test(p.type))
     ) {
       state.lastMeaningfulType = "tool_call";
+      const toolName =
+        p.name ||
+        p.tool_name ||
+        p.tool ||
+        p.function?.name ||
+        (p.type === "local_shell_call"
+          ? "local_shell_call"
+          : p.type === "web_search_call"
+          ? "web_search"
+          : p.type || "tool");
       const argsVal =
         p.arguments ??
+        p.args ??
         p.input ??
+        p.parameters ??
+        p.function?.arguments ??
         (p.action?.command ? { command: p.action.command, workdir: p.action.working_directory } : p.action || "");
       if (state.outboundCollabHints.length < 12) {
-        for (const cHint of extractCollabHintsFromCall(p.name, argsVal)) {
+        for (const cHint of extractCollabHintsFromCall(toolName, argsVal)) {
           if (state.outboundCollabHints.length >= 12) break;
           if (cHint?.targetRef && !state.seenOutRefs.has(cHint.targetRef)) {
             state.seenOutRefs.add(cHint.targetRef);
@@ -142,9 +167,11 @@ function processCodexLine(line, state) {
       if (state.needFull) {
         const step = normalizeToolStep(
           {
-            id: p.call_id || p.id || "",
-            name: p.name || (p.type === "local_shell_call" ? "local_shell_call" : p.type === "web_search_call" ? "web_search" : "tool"),
+            id: p.call_id || p.tool_use_id || p.id || "",
+            name: toolName,
             arguments: argsVal,
+            output: p.output ?? p.result ?? "",
+            isError: Boolean(p.is_error || p.error),
             time,
           },
           state.cwd
@@ -157,11 +184,18 @@ function processCodexLine(line, state) {
       state.needFull &&
       (p.type === "custom_tool_call_output" ||
         p.type === "function_call_output" ||
-        p.type === "local_shell_call_output")
+        p.type === "local_shell_call_output" ||
+        p.type === "mcp_call_output" ||
+        p.type === "mcp_tool_call_output" ||
+        p.type === "tool_call_output" ||
+        p.type === "tool_result" ||
+        p.type === "computer_call_output" ||
+        (typeof p.type === "string" && /(?:_call_output|_tool_result|tool_result)$/i.test(p.type)))
     ) {
-      const target = state.callMap.get(String(p.call_id || ""));
+      const target = state.callMap.get(String(p.call_id || p.tool_use_id || p.id || ""));
       if (target) {
-        enrichToolStepWithOutput(target, p.output, {
+        enrichToolStepWithOutput(target, p.output ?? p.result ?? p.content ?? "", {
+          isError: Boolean(p.is_error || p.error),
           sanitize: sanitizeSensitiveText,
         });
       }

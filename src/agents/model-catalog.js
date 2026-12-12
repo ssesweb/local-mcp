@@ -681,6 +681,71 @@ function discoverZCodeCatalog(homeDir) {
   };
 }
 
+function discoverGeminiCatalog(homeDir, probe) {
+  const settings = readJsonSafe(path.join(homeDir, ".gemini", "settings.json")) || {};
+  const rawModel = typeof settings.model === "string" ? settings.model : settings.model?.name || settings.defaultModel || "";
+  const defaultModel = String(rawModel || "").trim();
+  const models = [];
+  const seen = new Set();
+  if (defaultModel) {
+    addUniqueModel(models, seen, { id: defaultModel, label: defaultModel });
+  }
+  if (probe?.cliInstalled || probe?.installed || probe?.available || existsSync(path.join(homeDir, ".gemini"))) {
+    for (const [id, label] of [
+      ["gemini-2.5-pro", "Gemini 2.5 Pro"],
+      ["gemini-2.5-flash", "Gemini 2.5 Flash"],
+      ["gemini-2.5-flash-lite", "Gemini 2.5 Flash-Lite"],
+    ]) {
+      addUniqueModel(models, seen, { id, label });
+    }
+  }
+  return {
+    engine: "gemini",
+    defaultModel,
+    defaultEffort: "",
+    models,
+    efforts: [],
+    supportsEffort: false,
+    effortType: "none",
+  };
+}
+
+function discoverWorkBuddyCatalog(homeDir) {
+  const models = [];
+  const seen = new Set();
+  let defaultModel = "";
+  for (const rel of [
+    path.join(".codebuddy", "settings.json"),
+    path.join(".workbuddy", "settings.json"),
+    path.join(".codebuddy", "config.json"),
+  ]) {
+    const cfg = readJsonSafe(path.join(homeDir, rel));
+    if (!cfg || typeof cfg !== "object") continue;
+    const def = String(cfg.defaultModel || cfg.model || "").trim();
+    if (def && !defaultModel) defaultModel = def;
+    if (def) addUniqueModel(models, seen, { id: def, label: def });
+    if (Array.isArray(cfg.models)) {
+      for (const m of cfg.models) {
+        if (typeof m === "string" && m.trim()) {
+          addUniqueModel(models, seen, { id: m.trim(), label: m.trim() });
+        } else if (m && typeof m === "object") {
+          const mid = String(m.id || m.modelId || m.model || "").trim();
+          if (mid) addUniqueModel(models, seen, { id: mid, label: String(m.label || m.name || mid).trim() });
+        }
+      }
+    }
+  }
+  return {
+    engine: "workbuddy",
+    defaultModel,
+    defaultEffort: "",
+    models,
+    efforts: [],
+    supportsEffort: false,
+    effortType: "none",
+  };
+}
+
 function mergeAcpSessionOptions(catalogByEngine, acpManager) {
   if (!acpManager?.clients) return;
   for (const entry of acpManager.clients.values()) {
@@ -768,6 +833,8 @@ export function getEngineModelCatalogSync({ homeDir = os.homedir(), probes = [],
     opencode: discoverOpenCodeCatalog(homeDir),
     pi: discoverPiCatalog(homeDir),
     zcode: discoverZCodeCatalog(homeDir),
+    gemini: discoverGeminiCatalog(homeDir, probeMap.get("gemini")),
+    workbuddy: discoverWorkBuddyCatalog(homeDir),
   };
 
   for (const p of Array.isArray(probes) ? probes : []) {

@@ -952,6 +952,7 @@ button {
   text-align: left;
   padding: 12px var(--edge-x);
   border: 0;
+  contain: layout style;
   border-bottom: 1px solid var(--border);
   background: transparent;
   cursor: pointer;
@@ -1451,6 +1452,12 @@ button {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+.turn-user:not(:last-child),
+.turn-assistant:not(:last-child) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 96px;
 }
 
 .turn-assistant.is-stage {
@@ -3015,6 +3022,50 @@ html.dark .sh-bool {
   background: var(--err-soft);
   border-color: var(--err);
   color: var(--err);
+}
+
+.composer-send-btn.is-stop-queue,
+.btn-stop-queue {
+  background: var(--card);
+  border-color: var(--border-strong);
+  color: var(--gold);
+}
+
+.composer-send-btn.is-stop-queue:hover:not(:disabled),
+.btn-stop-queue:hover:not(:disabled) {
+  background: var(--gold-soft);
+  border-color: var(--gold);
+  color: var(--fg);
+}
+
+.composer-send-btn.is-stop-unsupported,
+.btn-stop-unsupported {
+  background: var(--card);
+  border-color: var(--border);
+  color: var(--muted);
+  opacity: 0.62;
+  cursor: not-allowed;
+}
+
+.create-model-popover-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-right: 6px;
+  border-bottom: 1px solid var(--border);
+}
+
+.create-model-popover-head .combo-search-wrap {
+  flex: 1;
+  min-width: 0;
+  border-bottom: 0;
+}
+
+.create-model-refresh-btn {
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  padding: 0;
 }
 
 .composer-popover,

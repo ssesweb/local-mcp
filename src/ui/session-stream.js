@@ -1,9 +1,20 @@
-import { existsSync, statSync, watch } from "node:fs";
+import { existsSync, watch } from "node:fs";
 import path from "node:path";
 
+import { SQLITE_FILE_RE, statSourceFingerprint } from "./sessions/controller-helpers.js";
 import { DEFAULT_DETAIL_PAGE_LIMIT, readByteSlice } from "./sessions/io-cache.js";
 
 const APPEND_TAIL_RE = /\.(?:jsonl|log|txt)$/i;
+
+function hashStrFnv1a(str) {
+  let h = 2166136261;
+  const s = String(str || "");
+  for (let i = 0; i < s.length; i += 1) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return `${(h >>> 0).toString(36)}:${s.length}`;
+}
 
 export function computeSessionDeltaSignature(session) {
   if (!session) return "";
@@ -16,19 +27,20 @@ export function computeSessionDeltaSignature(session) {
         ? it.steps
             .map(
               (st) =>
-                `${st.stepId || ""}:${st.status || ""}:${(st.text || "").length}:${(st.preview || "").length}:${(st.outputPreview || "").length}`
+                `${st.stepId || ""}:${st.stepKind || ""}:${st.status || ""}:${st.hasDetail ? 1 : 0}:${hashStrFnv1a(st.summary || st.target || "")}:${hashStrFnv1a(st.text || st.preview || "")}:${hashStrFnv1a(st.outputPreview || "")}`
             )
             .join(",")
         : "";
       const txt = String(it.text || "");
-      return `${it.seq ?? ""}:${it.kind || ""}:${it.active ? 1 : 0}:${it.settled ? 1 : 0}:${it.hasFinalOutput ? 1 : 0}:${txt.length}:${txt.slice(-32)}:${stepsSig}`;
+      const latestTxt = it.latestSummary?.text || "";
+      return `${it.seq ?? ""}:${it.kind || ""}:${it.active ? 1 : 0}:${it.settled ? 1 : 0}:${it.hasFinalOutput ? 1 : 0}:${hashStrFnv1a(txt)}:${hashStrFnv1a(latestTxt)}:${stepsSig}`;
     })
     .join("|");
   const permId = session.pendingPermission?.requestId || "";
   const askSig = session.pendingQuestion
     ? `${session.pendingQuestion.stepId || ""}:${(session.pendingQuestion.questions || []).length}:${(session.pendingQuestion.questions?.[0]?.question || "").slice(0, 24)}`
     : "";
-  return `${session.version || ""}|${session.status || ""}|${session.canStop ? 1 : 0}|${permId}|${askSig}|${session.queuedCount || 0}|${session.totalTurns || 0}|${session.oldestSeq || 0}-${session.newestSeq || 0}|${tailSig}`;
+  return `${session.version || ""}|${session.status || ""}|${session.canStop ? 1 : 0}|${session.stopMode || ""}|${permId}|${askSig}|${session.queuedCount || 0}|${session.totalTurns || 0}|${session.oldestSeq || 0}-${session.newestSeq || 0}|${tailSig}`;
 }
 
 export function buildSessionDeltaEvent(session, reason = "delta") {
@@ -41,6 +53,10 @@ export function buildSessionDeltaEvent(session, reason = "delta") {
     status: session.status || "ready",
     canReply: Boolean(session.canReply),
     canStop: Boolean(session.canStop),
+    ...(session.stopMode ? { stopMode: session.stopMode } : {}),
+    ...(typeof session.remoteStopSupported === "boolean"
+      ? { remoteStopSupported: session.remoteStopSupported }
+      : {}),
     pendingPermission: session.pendingPermission || null,
     pendingQuestion: session.pendingQuestion || null,
     queuedCount: Number(session.queuedCount || 0),
@@ -94,18 +110,34 @@ export function createSessionStreamManager({
     closeFsWatcher(w);
     if (!cleanPath || closed) return;
 
-    const targetToWatch = existsSync(cleanPath)
+    const isSqlite = SQLITE_FILE_RE.test(cleanPath);
+    const parentDir = path.dirname(cleanPath);
+    const baseName = path.basename(cleanPath);
+    const sqliteNames = isSqlite ? new Set([baseName, `${baseName}-wal`, `${baseName}-shm`]) : null;
+    const fp = statSourceFingerprint(cleanPath);
+    const targetToWatch = isSqlite
+      ? existsSync(parentDir)
+        ? parentDir
+        : existsSync(cleanPath)
+        ? cleanPath
+        : ""
+      : fp.exists
       ? cleanPath
-      : existsSync(path.dirname(cleanPath))
-      ? path.dirname(cleanPath)
+      : existsSync(parentDir)
+      ? parentDir
       : "";
     if (!targetToWatch) return;
 
     try {
       const watcher = watch(targetToWatch, { persistent: false }, (_eventType, filename) => {
         if (closed) return;
-        if (targetToWatch !== cleanPath && filename && path.basename(cleanPath) !== String(filename)) {
-          return;
+        if (filename) {
+          const fname = String(filename);
+          if (sqliteNames) {
+            if (!sqliteNames.has(fname)) return;
+          } else if (!fp.isDirectory && targetToWatch !== cleanPath && fname !== baseName) {
+            return;
+          }
         }
         w.lastActivityAt = Date.now();
         scheduleImmediateCheck(w, { forceBypassCache: true, reason: "fs_watch" });
@@ -114,7 +146,7 @@ export function createSessionStreamManager({
       w.fsWatcher = watcher;
       w.watchedPath = cleanPath;
     } catch {
-      // Ignore platforms/files where fs.watch is unavailable; 250ms stat+tail polling handles it.
+      // Ignore platforms/files where fs.watch is unavailable; adaptive stat+tail polling handles it.
     }
   }
 
@@ -172,11 +204,15 @@ export function createSessionStreamManager({
       }
 
       let fileChanged = false;
-      if (sourcePath && existsSync(sourcePath)) {
-        try {
-          const st = statSync(sourcePath);
+      let isSqliteSource = false;
+      let isDirSource = false;
+      if (sourcePath) {
+        const st = statSourceFingerprint(sourcePath);
+        isSqliteSource = Boolean(st.isSqlite);
+        isDirSource = Boolean(st.isDirectory);
+        if (st.exists) {
           if (st.size !== w.lastSize || Math.abs(st.mtimeMs - w.lastMtimeMs) > 0.5) {
-            if (APPEND_TAIL_RE.test(sourcePath)) {
+            if (!st.isSqlite && !st.isDirectory && APPEND_TAIL_RE.test(sourcePath)) {
               if (st.size < w.lastOffset) {
                 w.lastOffset = 0;
               }
@@ -196,19 +232,34 @@ export function createSessionStreamManager({
             w.lastMtimeMs = st.mtimeMs;
             w.lastActivityAt = Date.now();
           }
-        } catch {}
+        }
       }
 
+      const now = Date.now();
       const activeStatus = sourceInfo?.status === "running" || sourceInfo?.status === "waiting";
-      isHot = Boolean(activeStatus || sourceInfo?.activeTaskId || Date.now() - w.lastActivityAt < 15_000);
+      isHot = Boolean(activeStatus || sourceInfo?.activeTaskId || now - w.lastActivityAt < 15_000);
 
-      const shouldQueryDetail =
-        fileChanged || forceBypassCache || !w.lastSentSig || Boolean(sourceInfo?.activeTaskId);
+      // Periodic lightweight detail recheck catches external desktop writes, newly materialized files,
+      // and directory-backed/HTTP engines even when single-file stat does not change.
+      const periodicIntervalMs =
+        !sourcePath || isDirSource || activeStatus ? 2000 : isSqliteSource ? 3000 : 5000;
+      const periodicDue = now - (w.lastDetailCheckAt || 0) >= periodicIntervalMs;
+
+      const shouldQueryDetail = Boolean(
+        fileChanged ||
+          forceBypassCache ||
+          !w.lastSentSig ||
+          targetRes ||
+          sourceInfo?.activeTaskId ||
+          periodicDue
+      );
       if (shouldQueryDetail) {
+        w.lastDetailCheckAt = now;
+        const bypass = Boolean(fileChanged || forceBypassCache || isDirSource);
         const detailRes = sessionCtl.getSessionDetail(w.sessionId, {
           limit: DEFAULT_DETAIL_PAGE_LIMIT,
-          bypassTurnCache: Boolean(fileChanged || forceBypassCache),
-          version: fileChanged || forceBypassCache ? "" : w.lastVersion,
+          bypassTurnCache: bypass,
+          version: bypass || targetRes ? "" : w.lastVersion,
         });
         const session = detailRes?.session;
         if (session) {
@@ -217,18 +268,18 @@ export function createSessionStreamManager({
           );
           const nextSig = computeSessionDeltaSignature(session);
           w.lastVersion = session.version || w.lastVersion;
-          if (nextSig !== w.lastSentSig) {
+          if (targetRes) {
             w.lastSentSig = nextSig;
             const ev = buildSessionDeltaEvent(session, reason);
-            if (targetRes) {
-              try {
-                targetRes.write(`data: ${JSON.stringify(ev)}\n\n`);
-              } catch {
-                unsubscribe(targetRes);
-              }
-            } else {
-              writeDeltaToSubscribers(w, ev);
+            try {
+              targetRes.write(`data: ${JSON.stringify(ev)}\n\n`);
+            } catch {
+              unsubscribe(targetRes);
             }
+          } else if (nextSig !== w.lastSentSig) {
+            w.lastSentSig = nextSig;
+            const ev = buildSessionDeltaEvent(session, reason);
+            writeDeltaToSubscribers(w, ev);
           }
         }
       }
@@ -269,6 +320,7 @@ export function createSessionStreamManager({
         lastVersion: "",
         lastSentSig: "",
         lastActivityAt: Date.now(),
+        lastDetailCheckAt: 0,
         pollTimer: null,
         debounceTimer: null,
         checking: false,
@@ -286,18 +338,21 @@ export function createSessionStreamManager({
     if (isFirstSub) {
       try {
         const sourceInfo = sessionCtl.getSessionSourceInfo?.(cleanId);
-        if (sourceInfo?.sourcePath && existsSync(sourceInfo.sourcePath)) {
-          const st = statSync(sourceInfo.sourcePath);
-          w.lastSize = st.size;
-          w.lastMtimeMs = st.mtimeMs;
-          w.lastOffset = st.size;
+        if (sourceInfo?.sourcePath) {
+          const st = statSourceFingerprint(sourceInfo.sourcePath);
+          if (st.exists) {
+            w.lastSize = st.size;
+            w.lastMtimeMs = st.mtimeMs;
+            w.lastOffset = st.size;
+          }
           bindFsWatcher(w, sourceInfo.sourcePath);
         }
-        const initialRes = sessionCtl.getSessionDetail(cleanId, { limit: 30 });
+        const initialRes = sessionCtl.getSessionDetail(cleanId, { limit: DEFAULT_DETAIL_PAGE_LIMIT });
+        w.lastDetailCheckAt = Date.now();
         if (initialRes?.session) {
           w.lastVersion = initialRes.session.version || "";
           w.lastSentSig = computeSessionDeltaSignature(initialRes.session);
-          if (sinceVersion && w.lastVersion && sinceVersion !== w.lastVersion) {
+          if (!sinceVersion || (w.lastVersion && sinceVersion !== w.lastVersion)) {
             const ev = buildSessionDeltaEvent(initialRes.session, "catchup");
             try {
               res.write(`data: ${JSON.stringify(ev)}\n\n`);
@@ -308,7 +363,7 @@ export function createSessionStreamManager({
         console.warn(`[SessionStream] Initial subscribe setup failed for ${cleanId}:`, err instanceof Error ? err.message : String(err));
       }
       scheduleNextPoll(w, true);
-    } else if (sinceVersion && w.lastVersion && sinceVersion !== w.lastVersion) {
+    } else if (!sinceVersion || (w.lastVersion && sinceVersion !== w.lastVersion)) {
       void evaluateWatcher(w, { forceBypassCache: false, reason: "catchup", targetRes: res });
     }
   }

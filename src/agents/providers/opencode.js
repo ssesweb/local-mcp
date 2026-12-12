@@ -394,6 +394,7 @@ export function createOpenCodeAdapter({
               delivered: true,
               transport: "opencode_http",
               foregroundVisible: true,
+              remoteStopSupported: false,
               output: text || `Delivered to OpenCode session ${targetId}`,
             };
           }

@@ -74,29 +74,214 @@ export function mapTaskStatusToUi(task) {
   return "ready";
 }
 
+export const SQLITE_FILE_RE = /\.(?:sqlite|sqlite3|db)$/i;
+
+export const NON_STOPPABLE_TRANSPORTS = new Set([
+  "codex_queue",
+  "opencode_http",
+  "cua_ui",
+  "zcode_inbox",
+  "claude_inbox",
+  "inbox",
+]);
+
+export function statSourceFingerprint(sourcePath) {
+  const clean = String(sourcePath || "").trim();
+  if (!clean || !existsSync(clean)) {
+    return {
+      exists: false,
+      isSqlite: SQLITE_FILE_RE.test(clean),
+      isDirectory: false,
+      mtimeMs: 0,
+      size: 0,
+    };
+  }
+  try {
+    const st = statSync(clean);
+    const isDirectory = typeof st.isDirectory === "function" && st.isDirectory();
+    const isSqlite = !isDirectory && SQLITE_FILE_RE.test(clean);
+    let mtimeMs = Number(st.mtimeMs) || 0;
+    let size = Number(st.size) || 0;
+    if (isSqlite) {
+      for (const suffix of ["-wal", "-shm"]) {
+        const sidecar = `${clean}${suffix}`;
+        if (!existsSync(sidecar)) continue;
+        try {
+          const sideSt = statSync(sidecar);
+          if (Number(sideSt.mtimeMs) > mtimeMs) mtimeMs = Number(sideSt.mtimeMs);
+          if (suffix === "-wal") size += Number(sideSt.size) || 0;
+        } catch {}
+      }
+    }
+    return { exists: true, isSqlite, isDirectory, mtimeMs, size };
+  } catch {
+    return {
+      exists: false,
+      isSqlite: SQLITE_FILE_RE.test(clean),
+      isDirectory: false,
+      mtimeMs: 0,
+      size: 0,
+    };
+  }
+}
+
+export function resolveEngineStopCapability(probe) {
+  if (!probe || typeof probe !== "object") {
+    return { stopMode: "unsupported", remoteStopSupported: false };
+  }
+  const engine = String(probe.engine || "").trim().toLowerCase();
+  const transport = String(probe.transport || "").trim().toLowerCase();
+  if (transport === "acp" || probe.acpSupported) {
+    return { stopMode: "hard", remoteStopSupported: true };
+  }
+  if (NON_STOPPABLE_TRANSPORTS.has(transport)) {
+    return { stopMode: "unsupported", remoteStopSupported: false };
+  }
+  if (engine === "antigravity") {
+    const supported = Boolean(
+      probe.running ||
+        probe.desktopRunning ||
+        probe.hasAgyCli ||
+        transport === "agy_cli" ||
+        transport === "agentapi_connectrpc"
+    );
+    return { stopMode: supported ? "hard" : "unsupported", remoteStopSupported: supported };
+  }
+  if (engine === "dsh") {
+    const supported = Boolean(
+      probe.available &&
+        (transport === "dsh_http" || transport === "dsh_cli" || probe.running || probe.cliInstalled)
+    );
+    return { stopMode: supported ? "hard" : "unsupported", remoteStopSupported: supported };
+  }
+  if (
+    transport === "codex_exec" ||
+    transport === "codex_app_server" ||
+    transport === "pi_rpc" ||
+    transport === "claude_cli" ||
+    transport === "zcode_cli" ||
+    transport === "opencode_cli" ||
+    transport === "gemini_cli" ||
+    transport === "codebuddy_cli" ||
+    transport === "workbuddy_cli" ||
+    transport === "agy_cli" ||
+    transport.endsWith("_cli") ||
+    transport.endsWith("_rpc")
+  ) {
+    return { stopMode: "hard", remoteStopSupported: true };
+  }
+  return { stopMode: "unsupported", remoteStopSupported: false };
+}
+
+export function resolveSessionStopCapability({
+  engine = "",
+  status = "ready",
+  transport = "",
+  activeTask = null,
+  probe = null,
+  hasAlivePid = false,
+  isLiveAcp = false,
+  queuedCount = 0,
+} = {}) {
+  const normEngine = String(engine || activeTask?.engine || "").trim().toLowerCase();
+  const normStatus = String(status || "ready").trim().toLowerCase();
+  const normTransport = String(activeTask?.transport || transport || "").trim().toLowerCase();
+  const qCount = Math.max(0, Number(queuedCount || 0));
+
+  const isRunning = normStatus === "running";
+  const isWaiting = normStatus === "waiting";
+
+  let supportsHardStop = false;
+  if (hasAlivePid || isLiveAcp) {
+    supportsHardStop = true;
+  } else if (
+    normTransport === "acp" ||
+    normTransport === "codex_app_server" ||
+    normTransport === "pi_rpc" ||
+    normTransport.endsWith("_rpc")
+  ) {
+    supportsHardStop = true;
+  } else if (normTransport === "opencode_http") {
+    supportsHardStop = activeTask?.remoteStopSupported === true;
+  } else if (NON_STOPPABLE_TRANSPORTS.has(normTransport)) {
+    supportsHardStop = false;
+  } else if (normEngine === "antigravity") {
+    supportsHardStop = Boolean(
+      probe?.running ||
+        probe?.desktopRunning ||
+        normTransport === "agentapi_connectrpc" ||
+        normTransport === "agy_cli" ||
+        activeTask?.remoteStopSupported === true
+    );
+  } else if (normEngine === "dsh") {
+    supportsHardStop = Boolean(
+      normTransport === "dsh_http" ||
+        normTransport === "dsh_cli" ||
+        probe?.transport === "dsh_http" ||
+        probe?.running ||
+        activeTask?.remoteStopSupported === true
+    );
+  } else if (activeTask && activeTask.remoteStopSupported === true) {
+    supportsHardStop = true;
+  }
+
+  if (supportsHardStop) {
+    const canStopWaiting = Boolean(
+      isWaiting &&
+        (normEngine === "antigravity" ||
+          isLiveAcp ||
+          hasAlivePid ||
+          normTransport === "dsh_http" ||
+          normTransport === "acp")
+    );
+    return {
+      stopMode: "hard",
+      remoteStopSupported: true,
+      canStop: Boolean(isRunning || canStopWaiting || qCount > 0),
+    };
+  }
+  if (qCount > 0) {
+    return {
+      stopMode: "queue_only",
+      remoteStopSupported: false,
+      canStop: true,
+    };
+  }
+  return {
+    stopMode: "unsupported",
+    remoteStopSupported: false,
+    canStop: false,
+  };
+}
+
 export function formatEngineViews(probes) {
-  return probes.map((p) => ({
-    engine: p.engine,
-    installed: Boolean(p.installed),
-    available: Boolean(p.available),
-    cliInstalled: Boolean(p.cliInstalled),
-    cliReady: Boolean(p.cliReady),
-    desktopInstalled: Boolean(p.desktopInstalled),
-    desktopRunning: Boolean(p.desktopRunning),
-    activationMode: p.activationMode || (p.available ? "cli_ready" : "not_installed"),
-    supportsPush: Boolean(p.supportsPush),
-    foregroundPush: Boolean(p.foregroundPush),
-    queueSupported: Boolean(p.queueSupported),
-    bundledBin: Boolean(p.bundledBin),
-    windowDetected: Boolean(p.windowDetected),
-    transport: p.transport || "none",
-    acpSupported: Boolean(p.acpSupported),
-    acpCommand: p.acpCommand || "",
-    protocolVersion: p.acpSupported ? p.protocolVersion ?? 1 : null,
-    foregroundHint: p.foregroundHint || "",
-    issue: p.issue ?? null,
-    nextStep: p.nextStep || "",
-  }));
+  return probes.map((p) => {
+    const stopCap = resolveEngineStopCapability(p);
+    return {
+      engine: p.engine,
+      installed: Boolean(p.installed),
+      available: Boolean(p.available),
+      cliInstalled: Boolean(p.cliInstalled),
+      cliReady: Boolean(p.cliReady),
+      desktopInstalled: Boolean(p.desktopInstalled),
+      desktopRunning: Boolean(p.desktopRunning),
+      activationMode: p.activationMode || (p.available ? "cli_ready" : "not_installed"),
+      supportsPush: Boolean(p.supportsPush),
+      foregroundPush: Boolean(p.foregroundPush),
+      queueSupported: Boolean(p.queueSupported),
+      bundledBin: Boolean(p.bundledBin),
+      windowDetected: Boolean(p.windowDetected),
+      transport: p.transport || "none",
+      acpSupported: Boolean(p.acpSupported),
+      acpCommand: p.acpCommand || "",
+      protocolVersion: p.acpSupported ? p.protocolVersion ?? 1 : null,
+      foregroundHint: p.foregroundHint || "",
+      stopMode: stopCap.stopMode,
+      remoteStopSupported: stopCap.remoteStopSupported,
+      issue: p.issue ?? null,
+      nextStep: p.nextStep || "",
+    };
+  });
 }
 
 export function buildAcpRawItems(acpEvents, taskCwd) {
@@ -415,9 +600,16 @@ export function resolveSessionTaskCalibration(agentHub, scheduleTaskInspectRecon
     ? authTask.inputRequests?.acp_permission || acpTimeline?.pendingPermission || null
     : null;
 
-  const supportsSessionRemoteStop = Boolean(
-    existing?.canStop || authTask.engine === "antigravity" || authTask.engine === "dsh"
-  );
+  const stopCap = resolveSessionStopCapability({
+    engine: authTask.engine || existing?.engine || "",
+    status: effStatus,
+    transport: authTask.transport || existing?.transport || "",
+    activeTask: authTask,
+    probe,
+    hasAlivePid,
+    isLiveAcp,
+    queuedCount: Number(existing?.queuedCount || 0),
+  });
 
   return {
     authTask,
@@ -425,11 +617,9 @@ export function resolveSessionTaskCalibration(agentHub, scheduleTaskInspectRecon
     hasAlivePid,
     isLiveAcp,
     pendingPermission,
-    canStop: Boolean(
-      (effStatus === "running" ||
-        (effStatus === "waiting" && (authTask.engine === "antigravity" || existing?.canStop || isLiveAcp || hasAlivePid))) &&
-        (hasAlivePid || isLiveAcp || authTask.remoteStopSupported || supportsSessionRemoteStop)
-    ),
+    canStop: stopCap.canStop,
+    stopMode: stopCap.stopMode,
+    remoteStopSupported: stopCap.remoteStopSupported,
     taskUpdatedMs,
   };
 }
@@ -444,35 +634,53 @@ export function resolveSourceFingerprint(homeDir, engine, sid, existing) {
   } else if (engine === "dsh" && (!sourcePath || !existsSync(sourcePath))) {
     const found = buildFastDshIndexEntries(homeDir, { limit: MAX_SESSIONS_PER_ENGINE }).find((x) => x.sessionId === sid);
     if (found?._dshMeta?.zstdFile) sourcePath = found._dshMeta.zstdFile;
+  } else if (engine === "zcode" && (!sourcePath || !existsSync(sourcePath))) {
+    const zdb = path.join(homeDir, ".zcode", "cli", "db", "db.sqlite");
+    if (existsSync(zdb)) sourcePath = zdb;
+  } else if (engine === "workbuddy" && (!sourcePath || !existsSync(sourcePath))) {
+    const wbDb = path.join(homeDir, ".workbuddy", "workbuddy.db");
+    if (existsSync(wbDb)) sourcePath = wbDb;
   }
   if (sourcePath && existsSync(sourcePath)) {
-    try {
-      const st = statSync(sourcePath);
-      if (engine === "zcode") {
+    const st = statSourceFingerprint(sourcePath);
+    if (st.exists) {
+      if (st.isSqlite) {
         return {
           sourcePath,
-          mtimeMs: Number(existing?.sourceMtimeMs || existing?.mtimeMs || st.mtimeMs) || 0,
-          size: Number(st.size) || 0,
+          isSqlite: true,
+          isDirectory: false,
+          mtimeMs: Math.max(st.mtimeMs, Number(existing?.sourceMtimeMs || existing?.mtimeMs || 0)),
+          size: st.size,
         };
       }
-      return { sourcePath, mtimeMs: Number(st.mtimeMs) || 0, size: Number(st.size) || 0 };
-    } catch {}
+      return {
+        sourcePath,
+        isSqlite: false,
+        isDirectory: st.isDirectory,
+        mtimeMs: st.mtimeMs,
+        size: st.size,
+      };
+    }
   }
   if (engine === "codex") {
     const histDb = path.join(homeDir, ".codex", "thread_history_1.sqlite");
     if (existsSync(histDb)) {
-      try {
-        const st = statSync(histDb);
+      const st = statSourceFingerprint(histDb);
+      if (st.exists) {
         return {
           sourcePath: histDb,
-          mtimeMs: Number(existing?.mtimeMs || st.mtimeMs) || 0,
-          size: Number(st.size) || 0,
+          isSqlite: true,
+          isDirectory: false,
+          mtimeMs: Math.max(st.mtimeMs, Number(existing?.sourceMtimeMs || existing?.mtimeMs || 0)),
+          size: st.size,
         };
-      } catch {}
+      }
     }
   }
   return {
     sourcePath,
+    isSqlite: SQLITE_FILE_RE.test(sourcePath),
+    isDirectory: false,
     mtimeMs: Number(existing?.sourceMtimeMs || existing?.mtimeMs) || 0,
     size: Number(existing?.sourceSize) || 0,
   };
@@ -483,9 +691,10 @@ export function buildDetailVersion(merged, totalTurns, sourceMtimeMs = 0, source
   const permKey = merged?.pendingPermission?.requestId || "";
   const status = String(merged?.status || "ready");
   const canStopBit = merged?.canStop ? 1 : 0;
+  const stopMode = String(merged?.stopMode || "");
   const mt = Math.round(Number(sourceMtimeMs || merged?.sourceMtimeMs || merged?.mtimeMs || 0));
   const sz = Number(sourceSize || merged?.sourceSize || 0);
-  return `${mt}:${sz}:${Number(totalTurns || 0)}:${status}:${qLen}:${canStopBit}:${permKey}`;
+  return `${mt}:${sz}:${Number(totalTurns || 0)}:${status}:${qLen}:${canStopBit}:${stopMode}:${permKey}`;
 }
 
 export function loadFullParsedDetailByEngine(

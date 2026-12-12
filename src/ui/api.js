@@ -630,16 +630,33 @@ export function createUiRouter({
     return parts.join("\n\n");
   }
 
-  // Adaptive lightweight pulse: 1.5s while any session is active, 6s when all sessions are idle
+  // Adaptive lightweight pulse: 1.5s while any session is active, 6s when all sessions are idle.
+  // Also emit SSE comment keepalive ticks so reverse proxies / tunnels never drop quiet connections.
   let idlePulseTicks = 0;
+  let keepaliveTicks = 0;
   const pulseTimer = setInterval(() => {
     if (sseClients.size === 0) return;
     const active = Boolean(sessionCtl.hasActiveSessions?.());
+    keepaliveTicks += 1;
     if (!active) {
       idlePulseTicks += 1;
-      if (idlePulseTicks < 4) return;
+      if (idlePulseTicks < 4) {
+        if (keepaliveTicks >= 10) {
+          keepaliveTicks = 0;
+          for (const [res] of sseClients) {
+            try {
+              res.write(": keepalive\n\n");
+            } catch {
+              sseClients.delete(res);
+              sessionStream.unsubscribe(res);
+            }
+          }
+        }
+        return;
+      }
     }
     idlePulseTicks = 0;
+    keepaliveTicks = 0;
     broadcastSse({
       type: "pulse",
       active,
@@ -840,8 +857,20 @@ export function createUiRouter({
     }
 
     if (req.method === "GET" && pathname === "/api/ui/bootstrap") {
-      const listing = sessionCtl.listSessions(buildSessionListQuery(url.searchParams));
+      const listQuery = buildSessionListQuery(url.searchParams);
+      const listing = sessionCtl.listSessions({ ...listQuery, detailId: "" });
       const updateStatus = getUnifiedUpdateStatus({ config, agentHub });
+      const explicitDetailId = String(url.searchParams.get("detailId") || "").trim();
+      const autoDetail = url.searchParams.get("autoDetail") === "1";
+      const detailLimit = Math.max(1, Math.min(200, Number(url.searchParams.get("detailLimit") || 30) || 30));
+      let initialDetail = null;
+      const targetDetailId = explicitDetailId || (autoDetail ? listing.sessions?.[0]?.id || "" : "");
+      if (targetDetailId) {
+        try {
+          const dRes = sessionCtl.getSessionDetail(targetDetailId, { limit: detailLimit });
+          if (dRes?.session) initialDetail = dRes.session;
+        } catch {}
+      }
       sendJson(
         res,
         200,
@@ -861,6 +890,7 @@ export function createUiRouter({
           quota: sessionCtl.getQuotaCached?.() || null,
           projects: listing.projects || [],
           sessions: listing.sessions,
+          ...(initialDetail ? { initialDetail } : {}),
           stats: listing.stats || null,
           totalMatching: listing.totalMatching ?? listing.sessions.length,
           offset: listing.offset ?? 0,
@@ -1118,11 +1148,18 @@ export function createUiRouter({
           mode: body.mode ? String(body.mode).trim() : "",
           forceQueue: Boolean(body.queue),
         });
-        await audit.record({ tool: "ui_session_send", ok: true, queued: Boolean(result.queued), authKind: "ui-session" });
-        sessionStream.refreshSession?.(String(body.id || ""), {
-          reason: result?.queued ? "session_queued" : "session_dispatched",
-        });
         sendJson(res, 200, result, SECURITY_HEADERS);
+        void Promise.resolve(
+          audit.record({ tool: "ui_session_send", ok: true, queued: Boolean(result.queued), authKind: "ui-session" })
+        ).catch(() => {});
+        const targetId = String(body.id || "");
+        setImmediate(() => {
+          try {
+            sessionStream.refreshSession?.(targetId, {
+              reason: result?.queued ? "session_queued" : "session_dispatched",
+            });
+          } catch {}
+        });
       } catch (err) {
         sendJson(res, 400, { ok: false, error: err.message || "发送失败" }, SECURITY_HEADERS);
       }
@@ -1949,9 +1986,13 @@ export function createUiRouter({
       const sinceVersion = String(url.searchParams.get("version") || "").trim();
       res.writeHead(200, {
         ...SECURITY_HEADERS,
-        "Content-Type": "text/event-stream",
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        Pragma: "no-cache",
+        "X-Accel-Buffering": "no",
         Connection: "keep-alive",
       });
+      res.flushHeaders?.();
       res.write(
         `data: ${JSON.stringify({
           type: "connected",

@@ -497,8 +497,9 @@ export function createDshAdapter({
       const ws = await resolveOrCreateDshWorkspace(server, targetCwd, resolvedDshHome, runFetch);
       return ws.workspaceId ? { ok: true, alreadyPresent: ws.alreadyPresent, updated: ws.updated, workspaceId: ws.workspaceId } : null;
     },
-    async dispatch({ prompt, cwd, title = "", foreground = false, taskId, store }) {
+    async dispatch({ prompt, cwd, model = "", title = "", foreground = false, taskId, store }) {
       const targetCwd = cwd ? path.resolve(cwd) : "";
+      const cleanModel = String(model || "").trim();
       const server = await probeDshServer();
       if (server) {
         try {
@@ -507,7 +508,10 @@ export function createDshAdapter({
             const ws = await resolveOrCreateDshWorkspace(server, targetCwd, resolvedDshHome, runFetch);
             workspaceId = ws.workspaceId;
           }
-          const createReq = workspaceId ? { workspaceId } : targetCwd ? { cwd: targetCwd } : {};
+          const createReq = {
+            ...(workspaceId ? { workspaceId } : targetCwd ? { cwd: targetCwd } : {}),
+            ...(cleanModel ? { model: cleanModel } : {}),
+          };
           const created = await callDshRpc(server, "session/create", { request: createReq }, runFetch);
           const sessionId = String(created?.sessionId || "").trim();
           if (sessionId) {
@@ -519,6 +523,7 @@ export function createDshAdapter({
                   requestId: randomUUID(),
                   sessionId,
                   mode: "queue",
+                  ...(cleanModel ? { model: cleanModel } : {}),
                   content: [{ type: "text", text: prompt }],
                   clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
                 },
@@ -550,7 +555,14 @@ export function createDshAdapter({
       }
       if (!bin) throw new Error("DSH CLI is not installed on this machine.");
       await guardMacAppQuarantine({ engine: "dsh", bin, checkQuarantine, allowCuaFallback: false });
-      const args = ["--profile", "headless", ...(targetCwd ? ["--add-dir", targetCwd] : []), "--json", prompt];
+      const args = [
+        "--profile",
+        "headless",
+        ...(targetCwd ? ["--add-dir", targetCwd] : []),
+        ...(cleanModel ? ["--model", cleanModel] : []),
+        "--json",
+        prompt,
+      ];
       const child = runSpawnCli({ bin, args, cwd: targetCwd || cwd, taskId, store, parseLine: parseDshLine });
       return {
         pid: child.pid || null,

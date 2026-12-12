@@ -1726,6 +1726,8 @@ export class AgentHub {
         if (pushRes?.pid) {
           patch.pid = pushRes.pid;
           patch.remoteStopSupported = true;
+        } else if (typeof pushRes?.remoteStopSupported === "boolean") {
+          patch.remoteStopSupported = pushRes.remoteStopSupported;
         }
         if (pushRes?.transport) {
           patch.transport = pushRes.transport;

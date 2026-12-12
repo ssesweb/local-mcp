@@ -1,9 +1,61 @@
 import { createHash } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
+import { brotliCompressSync, constants as zlibConstants, gzipSync } from "node:zlib";
 
 const DEFAULT_CSP =
   "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-src 'self'";
+
+const COMPRESSIBLE_CONTENT_TYPE_RE = /^(?:text\/|application\/(?:javascript|json|manifest\+json)|image\/svg\+xml)/i;
+const MIN_COMPRESS_BYTES = 512;
+
+export function negotiateContentEncoding(acceptEncodingHeader, entry) {
+  if (!entry?.compressible) return null;
+  const raw = String(acceptEncodingHeader || "").toLowerCase();
+  if (!raw) return null;
+  const tokens = raw.split(",").map((part) => {
+    const [encPart, ...params] = part.trim().split(";");
+    const enc = encPart.trim();
+    let q = 1;
+    for (const p of params) {
+      const m = p.trim().match(/^q=([0-9.]+)$/);
+      if (m) q = Number(m[1]);
+    }
+    return { enc, q: Number.isFinite(q) ? q : 1 };
+  });
+  const qualityFor = (name) => {
+    const exact = tokens.find((t) => t.enc === name);
+    if (exact) return exact.q;
+    const wildcard = tokens.find((t) => t.enc === "*");
+    return wildcard ? wildcard.q : 0;
+  };
+  const brQ = entry.br ? qualityFor("br") : 0;
+  const gzQ = entry.gzip ? qualityFor("gzip") : 0;
+  if (brQ > 0 && brQ >= gzQ) return "br";
+  if (gzQ > 0) return "gzip";
+  return null;
+}
+
+function buildCompressedVariants(content, contentType) {
+  const compressible =
+    COMPRESSIBLE_CONTENT_TYPE_RE.test(String(contentType || "")) && content.length >= MIN_COMPRESS_BYTES;
+  if (!compressible) {
+    return { compressible: false, br: null, gzip: null };
+  }
+  let br = null;
+  let gzip = null;
+  try {
+    const out = brotliCompressSync(content, {
+      params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 },
+    });
+    if (out.length < content.length) br = out;
+  } catch {}
+  try {
+    const out = gzipSync(content, { level: 6 });
+    if (out.length < content.length) gzip = out;
+  } catch {}
+  return { compressible: Boolean(br || gzip), br, gzip };
+}
 
 export const UI_STATIC_ASSET_DEFS = Object.freeze([
   { routePath: "/remote/chat", relFile: "index.html", root: "public", contentType: "text/html; charset=utf-8", kind: "html" },
@@ -165,10 +217,12 @@ export function createUiStaticAssets({ publicDir, uiDir }) {
 
     for (const { def, rawBuf } of rawEntries) {
       const content = buildRewrittenContent(def, rawBuf, version);
+      const variants = buildCompressedVariants(content, def.contentType);
       entries.set(def.relFile, {
         content,
         contentType: def.contentType,
         etag: computeStrongEtag(content),
+        ...variants,
       });
     }
 
@@ -177,6 +231,9 @@ export function createUiStaticAssets({ publicDir, uiDir }) {
       content: versionJson,
       contentType: "application/json; charset=utf-8",
       etag: computeStrongEtag(versionJson),
+      compressible: false,
+      br: null,
+      gzip: null,
     };
 
     cachedSnapshot = {
@@ -211,6 +268,7 @@ export function createUiStaticAssets({ publicDir, uiDir }) {
     const baseHeaders = {
       ...securityHeaders,
       ...cacheHeaders,
+      ...(entry.compressible ? { Vary: "Accept-Encoding" } : {}),
       ...(includeCsp ? { "Content-Security-Policy": DEFAULT_CSP } : {}),
     };
 
@@ -220,16 +278,20 @@ export function createUiStaticAssets({ publicDir, uiDir }) {
       return;
     }
 
+    const encoding = negotiateContentEncoding(req.headers?.["accept-encoding"], entry);
+    const body = encoding === "br" ? entry.br : encoding === "gzip" ? entry.gzip : entry.content;
+
     res.writeHead(200, {
       ...baseHeaders,
       "Content-Type": entry.contentType,
-      "Content-Length": String(entry.content.length),
+      ...(encoding ? { "Content-Encoding": encoding } : {}),
+      "Content-Length": String(body.length),
     });
     if (req.method === "HEAD") {
       res.end();
       return;
     }
-    res.end(entry.content);
+    res.end(body);
   }
 
   function serveAsset(req, res, url, relFile, { securityHeaders }) {

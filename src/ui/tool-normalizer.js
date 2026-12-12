@@ -1475,10 +1475,69 @@ export function enrichToolStepWithOutput(step, rawOutput, { isError = false, exi
   return step;
 }
 
+function formatFallbackArgsSummary(obj) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return "";
+  const parts = [];
+  for (const [k, v] of Object.entries(obj)) {
+    if (v === undefined || v === null || v === "") continue;
+    if (typeof v === "string") {
+      const clean = v.replace(/\s+/g, " ").trim();
+      if (clean) parts.push(`${k}: ${clean.slice(0, 60)}`);
+    } else if (typeof v === "number" || typeof v === "boolean") {
+      parts.push(`${k}: ${String(v)}`);
+    } else if (Array.isArray(v) && v.length > 0) {
+      const first = typeof v[0] === "string" || typeof v[0] === "number" ? String(v[0]).slice(0, 32) : `${v.length} items`;
+      parts.push(`${k}: ${first}${v.length > 1 && first !== `${v.length} items` ? ` (+${v.length - 1})` : ""}`);
+    }
+    if (parts.length >= 2) break;
+  }
+  return parts.join(" · ").slice(0, 120);
+}
+
+function coerceToolOutputString(rawOut) {
+  if (rawOut === undefined || rawOut === null || rawOut === "") return "";
+  if (typeof rawOut === "string") return rawOut;
+  if (Array.isArray(rawOut)) {
+    const texts = rawOut
+      .map((p) => (typeof p === "string" ? p : typeof p?.text === "string" ? p.text : ""))
+      .filter(Boolean);
+    if (texts.length > 0) return texts.join("\n");
+  }
+  if (typeof rawOut === "object" && typeof rawOut.text === "string") return rawOut.text;
+  try {
+    return JSON.stringify(rawOut, null, 2);
+  } catch {
+    return String(rawOut);
+  }
+}
+
 export function normalizeToolStep(raw, cwd = "", { sanitize = defaultSanitize } = {}) {
-  const rawName = String(raw.name || "tool").trim();
+  const safeRaw = raw && typeof raw === "object" ? raw : {};
+  const fnObj = safeRaw.function && typeof safeRaw.function === "object" ? safeRaw.function : null;
+  const callObj = safeRaw.call && typeof safeRaw.call === "object" ? safeRaw.call : null;
+  const rawName = String(
+    safeRaw.name ||
+      safeRaw.toolName ||
+      safeRaw.tool_name ||
+      safeRaw.tool ||
+      fnObj?.name ||
+      callObj?.name ||
+      safeRaw.type ||
+      "tool"
+  ).trim() || "tool";
   const shortName = extractShortToolName(rawName);
-  const { obj, rawText } = parseArgsSafe(raw.arguments ?? raw.detail ?? "");
+  const rawArgsInput =
+    safeRaw.arguments ??
+    safeRaw.args ??
+    safeRaw.input ??
+    safeRaw.parameters ??
+    fnObj?.arguments ??
+    fnObj?.parameters ??
+    callObj?.arguments ??
+    safeRaw.payload ??
+    safeRaw.detail ??
+    "";
+  const { obj, rawText } = parseArgsSafe(rawArgsInput);
   const variant = classifyToolVariant(shortName, obj || rawText);
   const canonicalName = resolveCanonicalToolName(shortName, variant);
   const shortLower = shortName.toLowerCase();
@@ -1752,6 +1811,9 @@ export function normalizeToolStep(raw, cwd = "", { sanitize = defaultSanitize } 
         break;
       }
     }
+    if (!summary) {
+      summary = formatFallbackArgsSummary(obj);
+    }
   }
   if (!summary) {
     summary = (!obj && rawText ? rawText.replace(/\s+/g, " ").slice(0, 120) : "") || shortName;
@@ -1774,8 +1836,8 @@ export function normalizeToolStep(raw, cwd = "", { sanitize = defaultSanitize } 
 
   const step = {
     stepKind: "tool",
-    id: String(raw.id || ""),
-    stepId: String(raw.id || ""),
+    id: String(safeRaw.id || safeRaw.call_id || safeRaw.tool_use_id || ""),
+    stepId: String(safeRaw.id || safeRaw.call_id || safeRaw.tool_use_id || ""),
     name: shortName,
     rawName,
     canonicalName,
@@ -1790,22 +1852,22 @@ export function normalizeToolStep(raw, cwd = "", { sanitize = defaultSanitize } 
     diffAdded,
     diffRemoved,
     exitCode: null,
-    durationMs: Number.isFinite(raw.durationMs) && raw.durationMs > 0 ? Math.round(raw.durationMs) : 0,
-    status: raw.status || "ok",
+    durationMs: Number.isFinite(safeRaw.durationMs) && safeRaw.durationMs > 0 ? Math.round(safeRaw.durationMs) : 0,
+    status: safeRaw.status || "ok",
     isDiff,
     inputPreview,
     outputPreview: "",
     hasDetail: Boolean(inputPreview),
     payloadBytes: Buffer.byteLength(inputPreview || "", "utf8"),
     ...(collab ? { collab } : {}),
-    time: raw.time || "",
+    time: safeRaw.time || "",
   };
 
-  enrichToolStepWithOutput(step, raw.output || "", {
-    isError: Boolean(raw.isError),
-    exitCode: raw.exitCode,
-    durationMs: raw.durationMs,
-    metaDetail: raw.metaDetail || "",
+  enrichToolStepWithOutput(step, coerceToolOutputString(safeRaw.output ?? safeRaw.result ?? safeRaw.response ?? ""), {
+    isError: Boolean(safeRaw.isError),
+    exitCode: safeRaw.exitCode,
+    durationMs: safeRaw.durationMs,
+    metaDetail: safeRaw.metaDetail || "",
     sanitize,
   });
 
@@ -1982,6 +2044,29 @@ export function convertCodexHistoryItems(rows, cwd = "", { sanitize = defaultSan
             prompt: item.prompt || "",
           },
           status: item.status === "failed" ? "error" : "ok",
+          time,
+        },
+        cwd,
+        { sanitize }
+      );
+      rawItems.push({ kind: "tool", ...step });
+    } else if (
+      type &&
+      type !== "turnDuration" &&
+      type !== "sessionMeta" &&
+      type !== "tokenCount" &&
+      (/(?:tool|call|action|exec|search|mcp|browser|computer|widget)/i.test(type) ||
+        item.arguments !== undefined ||
+        item.input !== undefined ||
+        item.function !== undefined)
+    ) {
+      const step = normalizeToolStep(
+        {
+          id: item.id || item.call_id || "",
+          name: item.tool || item.name || item.function?.name || type,
+          arguments: item.arguments ?? item.args ?? item.input ?? item.function?.arguments ?? item.action ?? item,
+          output: item.output ?? item.result ?? item.error ?? "",
+          isError: item.status === "failed" || Boolean(item.error),
           time,
         },
         cwd,

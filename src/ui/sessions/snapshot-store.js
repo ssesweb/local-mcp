@@ -10,6 +10,7 @@ import {
   getTasksGroupedBySession,
   isFallbackSessionTitle,
   mergeCollabSummaries,
+  resolveSessionStopCapability,
   resolveSessionTaskCalibration,
 } from "./controller-helpers.js";
 import { scanDshSessions } from "./dsh.js";
@@ -101,7 +102,7 @@ export function createSnapshotStore({
         nowMs
       );
       if (!auth) continue;
-      const { authTask, effStatus, canStop, pendingPermission, taskUpdatedMs } = auth;
+      const { authTask, effStatus, canStop, stopMode, remoteStopSupported, pendingPermission, taskUpdatedMs } = auth;
 
       if (existing) {
         existing.activeTaskId = authTask.taskId;
@@ -112,6 +113,8 @@ export function createSnapshotStore({
           existing.pendingQuestion = null;
         }
         existing.canStop = canStop;
+        existing.stopMode = stopMode;
+        existing.remoteStopSupported = remoteStopSupported;
         if (
           (effStatus === "running" || effStatus === "waiting" || (authTask.status === "completed" && taskUpdatedMs > (existing.mtimeMs || 0))) &&
           taskUpdatedMs > (existing.mtimeMs || 0)
@@ -155,6 +158,8 @@ export function createSnapshotStore({
               (probeForEngine?.available || probeForEngine?.acpSupported || authTask.transport === "acp")
           ),
           canStop,
+          stopMode,
+          remoteStopSupported,
         };
         byKey.set(key, item);
         touched.push(item);
@@ -162,25 +167,36 @@ export function createSnapshotStore({
     }
 
     for (const [id, session] of byKey.entries()) {
-      session.queuedCount = (followUpQueues.get(id) || []).length;
+      const qCount = (followUpQueues.get(id) || []).length;
+      session.queuedCount = qCount;
       if (!grouped.has(id)) {
         if (session.status === "running" || session.status === "waiting") {
           const ageMs = nowMs - (Number(session.sourceMtimeMs || session.mtimeMs || 0) || 0);
           const maxWin = session.engine === "workbuddy" ? 15 * 60_000 : session.status === "waiting" ? DAY_MS : ACTIVE_MTIME_WINDOW_MS;
           if (ageMs >= maxWin || session._logTerminalDone) {
             session.status = "ready";
-            session.canStop = false;
             session.pendingPermission = null;
             session.pendingQuestion = null;
             touched.push(session);
-          } else if (
-            (session.status === "running" && (session.engine === "antigravity" || session.engine === "dsh")) ||
-            (session.status === "waiting" && session.engine === "antigravity")
-          ) {
-            session.canStop = true;
           }
-        } else if (session.canStop) {
-          session.canStop = false;
+        }
+        const stopCap = resolveSessionStopCapability({
+          engine: session.engine,
+          status: session.status,
+          transport: session.transport || "",
+          activeTask: null,
+          probe: probeMap.get(session.engine),
+          hasAlivePid: false,
+          isLiveAcp: Boolean(session.transport === "acp" && agentHub.acpManager?.hasSession?.(session.sessionId)),
+          queuedCount: qCount,
+        });
+        session.canStop = stopCap.canStop;
+        session.stopMode = stopCap.stopMode;
+        session.remoteStopSupported = stopCap.remoteStopSupported;
+      } else if (qCount > 0 && !session.canStop) {
+        session.canStop = true;
+        if (!session.stopMode || session.stopMode === "unsupported") {
+          session.stopMode = "queue_only";
         }
       }
     }

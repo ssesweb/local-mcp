@@ -133,9 +133,18 @@ export function parseSingleDshZstd(homeDir, candidate, { needFull = false, colla
               }
               const content = obj.data.message.content ?? obj.data.message;
               if (Array.isArray(content)) {
+                const isInlineToolBlock = (b) =>
+                  b?.type === "tool-call" ||
+                  b?.type === "tool_use" ||
+                  b?.type === "tool_call" ||
+                  b?.type === "function_call" ||
+                  b?.type === "function-call" ||
+                  b?.type === "server_tool_use" ||
+                  b?.type === "mcp_tool_use" ||
+                  (typeof b?.type === "string" && /(?:tool[-_]call|tool[-_]use|function[-_]call)$/i.test(b.type));
                 const hasToolCalls =
                   obj.data.message?.source?.replayState?.response?.stopReason === "toolUse" ||
-                  content.some((b) => b?.type === "tool-call" || b?.type === "tool_use");
+                  content.some(isInlineToolBlock);
                 for (const block of content) {
                   if ((block?.type === "thinking" || block?.type === "reasoning") && needFull) {
                     const th = block.thinking || block.text || "";
@@ -153,6 +162,22 @@ export function parseSingleDshZstd(homeDir, candidate, { needFull = false, colla
                         });
                       }
                     }
+                  } else if (needFull && isInlineToolBlock(block)) {
+                    const callId = String(block.callId || block.toolCallId || block.id || "");
+                    if (!callId || !toolMap.has(callId)) {
+                      const step = normalizeToolStep(
+                        {
+                          id: callId,
+                          name: block.name || block.toolName || block.function?.name || block.type || "tool",
+                          arguments: block.arguments ?? block.args ?? block.input ?? block.function?.arguments ?? "",
+                          time: t,
+                        },
+                        cwd
+                      );
+                      const toolItem = { kind: "tool", ...step };
+                      rawItems.push(toolItem);
+                      if (callId) toolMap.set(callId, toolItem);
+                    }
                   }
                 }
               } else {
@@ -165,18 +190,20 @@ export function parseSingleDshZstd(homeDir, candidate, { needFull = false, colla
               }
             } else if (obj.type === "tool/call" && needFull) {
               const callId = String(obj.data?.callId || "");
-              const step = normalizeToolStep(
-                {
-                  id: callId,
-                  name: obj.data?.name || "tool",
-                  arguments: obj.data?.arguments || "",
-                  time: t,
-                },
-                cwd
-              );
-              const toolItem = { kind: "tool", ...step };
-              rawItems.push(toolItem);
-              if (callId) toolMap.set(callId, toolItem);
+              if (!callId || !toolMap.has(callId)) {
+                const step = normalizeToolStep(
+                  {
+                    id: callId,
+                    name: obj.data?.name || "tool",
+                    arguments: obj.data?.arguments || "",
+                    time: t,
+                  },
+                  cwd
+                );
+                const toolItem = { kind: "tool", ...step };
+                rawItems.push(toolItem);
+                if (callId) toolMap.set(callId, toolItem);
+              }
             } else if (obj.type === "job/settled" && needFull) {
               const callId = String(obj.data?.toolCall?.callId || obj.data?.toolCall?.rootCallId || "");
               const target = callId ? toolMap.get(callId) : null;
