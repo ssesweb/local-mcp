@@ -936,12 +936,28 @@ function normalizeEngagementDoc(raw, fallbackUiOpenedAt = Date.now()) {
   };
 }
 
-function getFileMtimeSafe(fp) {
+function getFileStatSigSafe(fp) {
   try {
-    return fs.statSync(fp).mtimeMs || 0;
+    const st = fs.statSync(fp);
+    return {
+      mtimeMs: Number(st.mtimeMs) || 0,
+      ctimeMs: Number(st.ctimeMs) || 0,
+      size: Number(st.size) || 0,
+      ino: Number(st.ino) || 0,
+    };
   } catch {
-    return 0;
+    return { mtimeMs: 0, ctimeMs: 0, size: 0, ino: 0 };
   }
+}
+
+function hasFileStatChanged(nextSig, prevSig) {
+  if (!nextSig || !prevSig) return true;
+  return (
+    nextSig.mtimeMs > prevSig.mtimeMs ||
+    nextSig.ctimeMs > prevSig.ctimeMs ||
+    nextSig.size !== prevSig.size ||
+    nextSig.ino !== prevSig.ino
+  );
 }
 
 function loadEngagementEntry(resolvedArt, nowMs = Date.now(), { forceStat = false } = {}) {
@@ -950,7 +966,7 @@ function loadEngagementEntry(resolvedArt, nowMs = Date.now(), { forceStat = fals
   let entry = engagementCacheMap.get(resolvedArt);
   if (!entry) {
     const disk = readJsonSafe(fp);
-    const mtimeMs = disk ? getFileMtimeSafe(fp) : 0;
+    const sig = disk ? getFileStatSigSafe(fp) : { mtimeMs: 0, ctimeMs: 0, size: 0, ino: 0 };
     const seeded = !disk;
     const state = normalizeEngagementDoc(disk, nowMs);
     entry = {
@@ -959,7 +975,8 @@ function loadEngagementEntry(resolvedArt, nowMs = Date.now(), { forceStat = fals
       dirty: seeded,
       dirtyCalls: 0,
       lastStatCheckMs: nowMs,
-      lastSavedMtimeMs: mtimeMs,
+      lastSavedMtimeMs: sig.mtimeMs,
+      lastSavedStat: sig,
       flushTimer: null,
       flushing: false,
     };
@@ -971,12 +988,13 @@ function loadEngagementEntry(resolvedArt, nowMs = Date.now(), { forceStat = fals
   }
   if (forceStat || nowMs - entry.lastStatCheckMs >= 2000) {
     entry.lastStatCheckMs = nowMs;
-    const diskMtime = getFileMtimeSafe(fp);
-    if (diskMtime > entry.lastSavedMtimeMs) {
+    const diskSig = getFileStatSigSafe(fp);
+    if (diskSig.mtimeMs > 0 && (forceStat || hasFileStatChanged(diskSig, entry.lastSavedStat))) {
       const disk = readJsonSafe(fp);
       if (disk) {
         const diskState = normalizeEngagementDoc(disk, nowMs);
-        entry.lastSavedMtimeMs = diskMtime;
+        entry.lastSavedMtimeMs = diskSig.mtimeMs;
+        entry.lastSavedStat = diskSig;
         if (diskState.lastUiOpenedAt > entry.state.lastUiOpenedAt) {
           entry.state.lastUiOpenedAt = diskState.lastUiOpenedAt;
           entry.state.callsSinceUiOpen = Math.max(0, diskState.callsSinceUiOpen);
@@ -1019,7 +1037,9 @@ function scheduleAsyncEngagementFlush(resolvedArt, delayMs = 1500) {
       .then(() => {
         entry.dirty = false;
         entry.dirtyCalls = 0;
-        entry.lastSavedMtimeMs = getFileMtimeSafe(entry.fp) || Date.now();
+        const sig = getFileStatSigSafe(entry.fp);
+        entry.lastSavedStat = sig.mtimeMs > 0 ? sig : { mtimeMs: Date.now(), ctimeMs: Date.now(), size: payload.length, ino: 0 };
+        entry.lastSavedMtimeMs = entry.lastSavedStat.mtimeMs;
       })
       .catch(() => {
         fs.promises.rm(tmpPath, { force: true }).catch(() => {});
@@ -1048,7 +1068,9 @@ function flushUiEngagement({ artifactDir = "", dataDir = "" } = {}) {
   if (wrote) {
     entry.dirty = false;
     entry.dirtyCalls = 0;
-    entry.lastSavedMtimeMs = getFileMtimeSafe(entry.fp) || Date.now();
+    const sig = getFileStatSigSafe(entry.fp);
+    entry.lastSavedStat = sig.mtimeMs > 0 ? sig : { mtimeMs: Date.now(), ctimeMs: Date.now(), size: 0, ino: 0 };
+    entry.lastSavedMtimeMs = entry.lastSavedStat.mtimeMs;
   }
   return wrote;
 }
@@ -1077,7 +1099,9 @@ function recordUiActivity({
   entry.dirtyCalls = 0;
   const doc = serializeEngagementDoc(entry.state);
   if (writeJsonAtomicSafe(entry.fp, doc)) {
-    entry.lastSavedMtimeMs = getFileMtimeSafe(entry.fp) || Date.now();
+    const sig = getFileStatSigSafe(entry.fp);
+    entry.lastSavedStat = sig.mtimeMs > 0 ? sig : { mtimeMs: Date.now(), ctimeMs: Date.now(), size: 0, ino: 0 };
+    entry.lastSavedMtimeMs = entry.lastSavedStat.mtimeMs;
   }
 
   if (consumeJustUpdated && currentVersion) {
@@ -1187,7 +1211,9 @@ function consumeAmbientPulseNotice({
       entry.dirty = false;
       entry.dirtyCalls = 0;
       if (writeJsonAtomicSafe(entry.fp, serializeEngagementDoc(eng))) {
-        entry.lastSavedMtimeMs = getFileMtimeSafe(entry.fp) || Date.now();
+        const sig = getFileStatSigSafe(entry.fp);
+        entry.lastSavedStat = sig.mtimeMs > 0 ? sig : { mtimeMs: Date.now(), ctimeMs: Date.now(), size: 0, ino: 0 };
+        entry.lastSavedMtimeMs = entry.lastSavedStat.mtimeMs;
       }
       const pendingDays = Math.max(3, Math.floor((nowMs - readySinceMs) / (24 * 60 * 60 * 1000)));
       const targetVer = unified.updateInfo.latestVersion;
@@ -1230,7 +1256,9 @@ function consumeAmbientPulseNotice({
   entry.dirty = false;
   entry.dirtyCalls = 0;
   if (writeJsonAtomicSafe(entry.fp, serializeEngagementDoc(eng))) {
-    entry.lastSavedMtimeMs = getFileMtimeSafe(entry.fp) || Date.now();
+    const sig = getFileStatSigSafe(entry.fp);
+    entry.lastSavedStat = sig.mtimeMs > 0 ? sig : { mtimeMs: Date.now(), ctimeMs: Date.now(), size: 0, ino: 0 };
+    entry.lastSavedMtimeMs = entry.lastSavedStat.mtimeMs;
   }
 
   const curVer = String(unified.updateInfo?.currentVersion || currentVersion || "").trim();

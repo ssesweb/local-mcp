@@ -16346,7 +16346,20 @@ test("one-shot post-update backfill digest and zero-nag 7-day ambient pulse", as
     null
   );
 
-  // After 7-day cooldown (Day 16) -> crosses 5000 milestone
+  // After 7-day cooldown (Day 16) -> even a same-mtime external rewrite must surface the 5000 milestone
+  const engStatBeforeRewrite = await (await import("node:fs/promises")).stat(path.join(art3, "ui-engagement.json"));
+  await writeFile(
+    path.join(art3, "ui-engagement.json"),
+    JSON.stringify({
+      lastUiOpenedAt: t0,
+      lifetimeCalls: 5700,
+      callsSinceUiOpen: 5500,
+      lastAmbientDigestAt: t0 + 8 * dayMs,
+      lastAmbientMilestone: 1000,
+    }),
+    "utf8"
+  );
+  await utimes(path.join(art3, "ui-engagement.json"), engStatBeforeRewrite.atime, engStatBeforeRewrite.mtime);
   const pulse2 = updateState.consumeAmbientPulseNotice({
     artifactDir: art3,
     currentVersion: pkgVer,
@@ -16354,6 +16367,15 @@ test("one-shot post-update backfill digest and zero-nag 7-day ambient pulse", as
   });
   assert.ok(pulse2);
   assert.equal(pulse2.milestone, 5000);
+
+  // Unit tests running under bare node must NOT enable real-bundle ditto pre-staging automatically
+  const bareMgr = new RuntimeManager(root, { dataDir: path.join(dir, "bare-node-rt"), isBundled: true, mode: "installed" });
+  try {
+    assert.equal(bareMgr.enableMacPrestage, false);
+    assert.equal(bareMgr.enableWinPrestage, false);
+  } finally {
+    await bareMgr.dispose();
+  }
 
   // Mute toggle blocks ambient_pulse completely
   updateState.writeUpdatePreferences({ artifactDir: art3, notifyAgentOnUpdate: false });

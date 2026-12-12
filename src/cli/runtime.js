@@ -32,6 +32,32 @@ export function resolveCliInstanceId(profile = "") {
   const slug = sanitizeProfileSlug(profile);
   return slug ? `cli:${slug}` : "cli";
 }
+export function resolveStartSocketPath(
+  profileHome,
+  {
+    platform = process.platform,
+    tmpdir = os.tmpdir(),
+    hasTmp = null,
+    uid = typeof process.getuid === "function" ? process.getuid() : "",
+  } = {}
+) {
+  if (platform === "win32") {
+    return "\\\\.\\pipe\\localmcp-start-" + createHash("sha256").update(profileHome).digest("hex");
+  }
+  const rawSock = path.join(profileHome, "cli-start.sock");
+  // Keep POSIX domain socket path comfortably within macOS 104-byte sockaddr_un.sun_path limit.
+  if (Buffer.byteLength(rawSock, "utf8") <= 92) {
+    return rawSock;
+  }
+  const hash = createHash("sha256").update(`${profileHome}|${uid}`).digest("hex").slice(0, 24);
+  const sockName = `lmcp-${hash}.sock`;
+  const tmpCandidate = path.join(tmpdir, sockName);
+  if (Buffer.byteLength(tmpCandidate, "utf8") <= 92) {
+    return tmpCandidate;
+  }
+  const shortDir = (typeof hasTmp === "boolean" ? hasTmp : fs.existsSync("/tmp")) ? "/tmp" : tmpdir;
+  return path.join(shortDir, sockName);
+}
 const file = (name, baseDir = home) => path.join(baseDir, name);
 function read(name, baseDir = home) {
   try { return JSON.parse(fs.readFileSync(file(name, baseDir), "utf8")); }
@@ -134,9 +160,7 @@ export async function start(config, lang, t) {
     });
     return;
   }
-  const socket = process.platform === "win32"
-    ? "\\\\.\\pipe\\localmcp-start-" + createHash("sha256").update(profileHome).digest("hex")
-    : file("cli-start.sock", profileHome);
+  const socket = resolveStartSocketPath(profileHome);
   const lock = net.createServer(connection => connection.end());
   await new Promise((resolve, reject) => {
     lock.once("error", reject);

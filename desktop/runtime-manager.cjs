@@ -552,12 +552,21 @@ class RuntimeManager extends EventEmitter {
       : [1000, 2000, 4000, 6000, 8000];
     this.downloadStallTimeoutMs =
       Number(options.downloadStallTimeoutMs) > 0 ? Number(options.downloadStallTimeoutMs) : 25000;
+    this.execPath = String(options.execPath || process.execPath || "").trim();
     this.hotRetryDelaysMs = Array.isArray(options.hotRetryDelaysMs)
       ? options.hotRetryDelaysMs
       : [600, 1200, 2000];
     this.prestageMacZipFn =
       typeof options.prestageMacZipFn === "function" ? options.prestageMacZipFn : prestageMacZipUpdate;
-    this.enableMacPrestage = options.enableMacPrestage !== undefined ? Boolean(options.enableMacPrestage) : process.platform === "darwin";
+    const resolvedMacAppBundle = resolveMacAppBundlePath(this.execPath);
+    const isRealMacAppBundle =
+      Boolean(resolvedMacAppBundle) &&
+      path.basename(resolvedMacAppBundle).toLowerCase() !== "electron.app";
+    this.enableMacPrestage =
+      options.enableMacPrestage !== undefined
+        ? Boolean(options.enableMacPrestage)
+        : process.platform === "darwin" &&
+          (typeof options.prestageMacZipFn === "function" || isRealMacAppBundle);
     this.prestageWinZipFn =
       typeof options.prestageWinZipFn === "function" ? options.prestageWinZipFn : prestageWinZipUpdate;
     this.winInstallDirOverride = String(options.winInstallDir || "").trim();

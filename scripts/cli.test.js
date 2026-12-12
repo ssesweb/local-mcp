@@ -346,4 +346,24 @@ test("CLI supports isolated --profile alongside default instance and falls back 
   assert.equal(cli("--profile", "alpha", "stop"), "Stopped");
   assert.match(cli("status"), /Running PID/);
   assert.equal(cli("stop"), "Stopped");
+
+  // Long macOS TMPDIR + --profile socket paths must stay comfortably below Darwin's 104-byte sun_path limit
+  const { resolveStartSocketPath } = await import("../src/cli/runtime.js");
+  const deepMacProfileHome =
+    "/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T/localmcp-cli-multi-9Ln5ik/.local-mcp/profiles/alpha";
+  const shortMacSock = resolveStartSocketPath(deepMacProfileHome, {
+    platform: "darwin",
+    tmpdir: "/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T",
+    hasTmp: true,
+    uid: 501,
+  });
+  assert.ok(Buffer.byteLength(shortMacSock, "utf8") <= 92, `socket too long for macOS: ${shortMacSock}`);
+  const extremeTmpSock = resolveStartSocketPath(deepMacProfileHome, {
+    platform: "darwin",
+    tmpdir: "/var/folders/very-deep-runner-user-folder/0000000000000000000000000000000/T",
+    hasTmp: true,
+    uid: 501,
+  });
+  assert.ok(Buffer.byteLength(extremeTmpSock, "utf8") <= 92);
+  assert.ok(extremeTmpSock.replace(/\\/g, "/").startsWith("/tmp/lmcp-"));
 });
