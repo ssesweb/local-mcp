@@ -1057,6 +1057,18 @@ export function createUiRouter({
       return true;
     }
 
+    if (req.method === "POST" && pathname === "/api/ui/sessions/rename") {
+      try {
+        const body = await readJsonBody(req);
+        const result = sessionCtl.renameSession(String(body.id || ""), body.title);
+        await audit.record({ tool: "ui_session_rename", ok: true, authKind: "ui-session" });
+        sendJson(res, 200, result, SECURITY_HEADERS);
+      } catch (err) {
+        sendJson(res, 400, { ok: false, error: err.message || "重命名失败" }, SECURITY_HEADERS);
+      }
+      return true;
+    }
+
     if (req.method === "GET" && pathname === "/api/ui/skills") {
       const skills = listEnabledSkills();
       sendJson(res, 200, { ok: true, count: skills.length, skills }, SECURITY_HEADERS);

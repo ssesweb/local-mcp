@@ -341,6 +341,10 @@ const state = {
   pagedSessions: new Set(),
   sessionView: localStorage.getItem("lmcp_ui_session_view") || "projects",
   expandedProjects: new Map(), // projectKey -> boolean
+  editingSessionId: "",
+  editingSessionScope: "",
+  editingSessionDraft: "",
+  renamingSession: false,
   engineFilters: [],
   projectFilters: [],
   engineFilter: "all",
@@ -3976,20 +3980,39 @@ function renderSessionItemMarkup(s, { inProjectGroup = false } = {}) {
     engine: s.engine,
     engineLabel: engineLabel(s.engine),
   });
+  const fullTitle = s.title || UI_COPY.session.untitled;
+  const isEditing = state.editingSessionId === s.id && state.editingSessionScope === "sidebar";
   return `
-    <button type="button" class="session-item${selected ? " is-selected" : ""}${checked ? " is-batch-checked" : ""}${inProjectGroup ? " is-in-group" : ""}" data-action="select-session" data-id="${esc(s.id)}">
+    <div role="button" tabindex="0" class="session-item${selected ? " is-selected" : ""}${checked ? " is-batch-checked" : ""}${inProjectGroup ? " is-in-group" : ""}${isEditing ? " is-editing" : ""}" data-action="select-session" data-id="${esc(s.id)}">
       <div class="session-item-top">
         <span class="session-engine-wrap">
           ${state.batchMode ? `<span class="session-batch-box">${checked ? ICONS.check : ""}</span>` : ""}
           <span class="session-engine">${esc(engineLabel(s.engine))}</span>
           ${wtBadge}
         </span>
-        <span class="status-pill ${stClass}">
-          <span class="status-dot"></span>
-          <span>${esc(statusLabel(s.status))}${esc(queueBadge)}</span>
+        <span class="session-item-top-right">
+          ${
+            !state.batchMode && !isEditing
+              ? `<button type="button" class="session-inline-action-btn" data-action="start-rename-session" data-scope="sidebar" data-id="${esc(s.id)}" title="${esc(UI_COPY.session.rename)}" aria-label="${esc(UI_COPY.session.rename)}">${ICONS.fileEdit}</button>`
+              : ""
+          }
+          <span class="status-pill ${stClass}">
+            <span class="status-dot"></span>
+            <span>${esc(statusLabel(s.status))}${esc(queueBadge)}</span>
+          </span>
         </span>
       </div>
-      <div class="session-title">${esc(s.title || UI_COPY.session.untitled)}</div>
+      ${
+        isEditing
+          ? `
+            <div class="session-rename-box" data-action="noop-rename-box">
+              <input type="text" class="session-rename-input" id="session-rename-input" value="${esc(state.editingSessionDraft)}" placeholder="${esc(UI_COPY.session.renamePlaceholder)}" maxlength="200" ${state.renamingSession ? "disabled" : ""} />
+              <button type="button" class="session-rename-ok" data-action="commit-rename-session" title="${esc(UI_COPY.session.renameSave)}" aria-label="${esc(UI_COPY.session.renameSave)}" ${state.renamingSession ? "disabled" : ""}>${ICONS.check}</button>
+              <button type="button" class="session-rename-cancel" data-action="cancel-rename-session" title="${esc(UI_COPY.session.renameCancel)}" aria-label="${esc(UI_COPY.session.renameCancel)}" ${state.renamingSession ? "disabled" : ""}>${ICONS.close}</button>
+            </div>
+          `
+          : `<div class="session-title" data-full-title="${esc(fullTitle)}" data-original-title="${esc(s.originalTitle || "")}">${esc(fullTitle)}</div>`
+      }
       ${previewText ? `<div class="session-preview">${esc(previewText)}</div>` : ""}
       <div class="session-meta-row">
         <span class="session-meta-left">
@@ -3998,7 +4021,7 @@ function renderSessionItemMarkup(s, { inProjectGroup = false } = {}) {
         </span>
         <span class="session-time">${esc(formatRelativeTime(s.updatedAt))}</span>
       </div>
-    </button>
+    </div>
   `;
 }
 
@@ -5220,7 +5243,25 @@ function renderDetailPaneMarkup() {
             : ""
         }
         <div class="detail-heading-wrap">
-          <h2 class="detail-title">${esc(detail.title || UI_COPY.session.untitled)}</h2>
+          ${
+            state.editingSessionId === detail.id && state.editingSessionScope === "header"
+              ? `
+                <div class="detail-rename-box" data-action="noop-rename-box">
+                  <input type="text" class="detail-rename-input" id="detail-rename-input" value="${esc(state.editingSessionDraft)}" placeholder="${esc(UI_COPY.session.renamePlaceholder)}" maxlength="200" ${state.renamingSession ? "disabled" : ""} />
+                  <button type="button" class="session-rename-ok" data-action="commit-rename-session" title="${esc(UI_COPY.session.renameSave)}" aria-label="${esc(UI_COPY.session.renameSave)}" ${state.renamingSession ? "disabled" : ""}>${ICONS.check}</button>
+                  <button type="button" class="session-rename-cancel" data-action="cancel-rename-session" title="${esc(UI_COPY.session.renameCancel)}" aria-label="${esc(UI_COPY.session.renameCancel)}" ${state.renamingSession ? "disabled" : ""}>${ICONS.close}</button>
+                </div>
+              `
+              : `
+                <div class="detail-title-row">
+                  <h2 class="detail-title" data-full-title="${esc(detail.title || UI_COPY.session.untitled)}" data-original-title="${esc(detail.originalTitle || "")}" data-rename-id="${esc(detail.id)}">${esc(detail.title || UI_COPY.session.untitled)}</h2>
+                  <div class="detail-title-actions">
+                    <button type="button" class="detail-title-btn" data-action="start-rename-session" data-scope="header" data-id="${esc(detail.id)}" title="${esc(UI_COPY.session.rename)}" aria-label="${esc(UI_COPY.session.rename)}">${ICONS.fileEdit}</button>
+                    <button type="button" class="detail-title-btn" data-action="copy-session-title" data-id="${esc(detail.id)}" title="${esc(UI_COPY.session.copyTitle)}" aria-label="${esc(UI_COPY.session.copyTitle)}">${ICONS.copy}</button>
+                  </div>
+                </div>
+              `
+          }
           <div class="detail-sub">
             <span>${esc(engineLabel(detail.engine))}</span>
             <span class="status-pill ${stClass}">
@@ -8296,6 +8337,42 @@ document.addEventListener("click", async (e) => {
     return;
   }
 
+  if (action === "noop-rename-box") {
+    return;
+  }
+
+  if (action === "start-rename-session") {
+    const id = actionEl.dataset.id || "";
+    const scope = actionEl.dataset.scope || "sidebar";
+    if (id) startRenameSession(id, scope);
+    return;
+  }
+
+  if (action === "commit-rename-session") {
+    await commitRenameSession();
+    return;
+  }
+
+  if (action === "cancel-rename-session") {
+    cancelRenameSession();
+    return;
+  }
+
+  if (action === "copy-session-title") {
+    const id = actionEl.dataset.id || "";
+    const target =
+      (state.activeDetail && state.activeDetail.id === id ? state.activeDetail : null) ||
+      state.sessions.find((s) => s.id === id);
+    const text = String(target?.title || UI_COPY.session.untitled);
+    try {
+      await navigator.clipboard.writeText(text);
+      pushToast(UI_COPY.session.titleCopied);
+    } catch {
+      pushToast(text);
+    }
+    return;
+  }
+
   if (action === "select-session") {
     const id = actionEl.dataset.id || "";
     if (!id) return;
@@ -9127,6 +9204,228 @@ document.addEventListener("drop", (e) => {
   if (!files || files.length === 0) return;
   e.preventDefault();
   void handleComposerFiles(files, state.activeDetail.id);
+});
+
+// ---- Session Title Hover Tooltip & Inline Rename ----
+let titleTooltipEl = null;
+let titleTooltipTimer = null;
+let titleTooltipTarget = null;
+
+function hideTitleTooltip() {
+  if (titleTooltipTimer) {
+    clearTimeout(titleTooltipTimer);
+    titleTooltipTimer = null;
+  }
+  titleTooltipTarget = null;
+  if (titleTooltipEl) {
+    titleTooltipEl.classList.remove("is-visible");
+  }
+}
+
+function ensureTitleTooltipEl() {
+  if (titleTooltipEl && document.body.contains(titleTooltipEl)) return titleTooltipEl;
+  const el = document.createElement("div");
+  el.id = "lmcp-title-tooltip";
+  el.className = "lmcp-title-tooltip";
+  el.setAttribute("role", "tooltip");
+  document.body.appendChild(el);
+  titleTooltipEl = el;
+  return el;
+}
+
+function isTitleOverflowing(el) {
+  if (!el) return false;
+  return el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1;
+}
+
+function showTitleTooltipFor(el) {
+  if (!el || !document.body.contains(el)) return;
+  const full = String(el.dataset.fullTitle || "").trim();
+  const orig = String(el.dataset.originalTitle || "").trim();
+  const hasOrigDiff = Boolean(orig && orig !== full);
+  if (!full || (!isTitleOverflowing(el) && !hasOrigDiff)) return;
+
+  const tip = ensureTitleTooltipEl();
+  tip.innerHTML = hasOrigDiff
+    ? `<div class="lmcp-title-tooltip-main">${esc(full)}</div><div class="lmcp-title-tooltip-orig">${esc(UI_COPY.session.originalTitlePrefix)}${esc(orig)}</div>`
+    : `<div class="lmcp-title-tooltip-main">${esc(full)}</div>`;
+  tip.style.left = "-9999px";
+  tip.style.top = "-9999px";
+  tip.classList.add("is-visible");
+
+  const rect = el.getBoundingClientRect();
+  const tipRect = tip.getBoundingClientRect();
+  const margin = 10;
+  let left = rect.left;
+  if (left + tipRect.width > window.innerWidth - margin) {
+    left = Math.max(margin, window.innerWidth - tipRect.width - margin);
+  }
+  left = Math.max(margin, left);
+  let top = rect.bottom + 8;
+  if (top + tipRect.height > window.innerHeight - margin) {
+    top = Math.max(margin, rect.top - tipRect.height - 8);
+  }
+  tip.style.left = `${Math.round(left)}px`;
+  tip.style.top = `${Math.round(top)}px`;
+}
+
+document.addEventListener("mouseover", (e) => {
+  const el = e.target instanceof Element ? e.target.closest(".session-title[data-full-title], .detail-title[data-full-title]") : null;
+  if (!el) return;
+  if (titleTooltipTarget === el) return;
+  hideTitleTooltip();
+  titleTooltipTarget = el;
+  titleTooltipTimer = setTimeout(() => {
+    if (titleTooltipTarget === el) showTitleTooltipFor(el);
+  }, 180);
+});
+
+document.addEventListener("mouseout", (e) => {
+  if (!titleTooltipTarget) return;
+  const rel = e.relatedTarget instanceof Element ? e.relatedTarget : null;
+  if (rel && titleTooltipTarget.contains(rel)) return;
+  if (e.target instanceof Element && titleTooltipTarget.contains(e.target)) {
+    hideTitleTooltip();
+  }
+});
+
+document.addEventListener("scroll", hideTitleTooltip, true);
+document.addEventListener("pointerdown", hideTitleTooltip, true);
+
+function findSessionTitleTarget(id) {
+  if (state.activeDetail && state.activeDetail.id === id) return state.activeDetail;
+  return state.sessions.find((s) => s.id === id) || null;
+}
+
+function rerenderRenameRegion(scope) {
+  if (scope === "header") {
+    const hdr = document.getElementById("detail-header-region");
+    if (hdr && state.activeDetail) {
+      const next = htmlToElement(renderDetailPanelMarkup());
+      const nextHdr = next?.querySelector?.("#detail-header-region") || (next?.id === "detail-header-region" ? next : null);
+      if (nextHdr) {
+        hdr.replaceWith(nextHdr);
+        return;
+      }
+    }
+    render();
+    return;
+  }
+  patchSessionListOnly();
+}
+
+function startRenameSession(id, scope = "sidebar") {
+  const target = findSessionTitleTarget(id);
+  if (!target) return;
+  hideTitleTooltip();
+  const prevScope = state.editingSessionScope;
+  state.editingSessionId = id;
+  state.editingSessionScope = scope;
+  state.editingSessionDraft = String(target.title || "");
+  state.renamingSession = false;
+  if (prevScope && prevScope !== scope) rerenderRenameRegion(prevScope);
+  rerenderRenameRegion(scope);
+  requestAnimationFrame(() => {
+    const inputId = scope === "header" ? "detail-rename-input" : "session-rename-input";
+    const input = document.getElementById(inputId);
+    if (input instanceof HTMLInputElement) {
+      input.focus();
+      input.select();
+    }
+  });
+}
+
+function cancelRenameSession() {
+  const prevScope = state.editingSessionScope;
+  state.editingSessionId = "";
+  state.editingSessionScope = "";
+  state.editingSessionDraft = "";
+  state.renamingSession = false;
+  if (prevScope) rerenderRenameRegion(prevScope);
+}
+
+async function commitRenameSession() {
+  const id = state.editingSessionId;
+  const scope = state.editingSessionScope;
+  if (!id || state.renamingSession) return;
+  const inputId = scope === "header" ? "detail-rename-input" : "session-rename-input";
+  const inputEl = document.getElementById(inputId);
+  const rawTitle = inputEl instanceof HTMLInputElement ? inputEl.value : state.editingSessionDraft;
+  state.renamingSession = true;
+  try {
+    const res = await apiFetch("/api/ui/sessions/rename", {
+      method: "POST",
+      body: JSON.stringify({ id, title: rawTitle }),
+    });
+    const nextTitle = String(res?.title || "");
+    const nextOrig = String(res?.originalTitle || "");
+    const hasCustom = Boolean(res?.hasCustomTitle);
+
+    const patchObj = (obj) => {
+      if (!obj) return;
+      obj.title = nextTitle || obj.originalTitle || obj.title;
+      obj.hasCustomTitle = hasCustom;
+      if (hasCustom) {
+        obj.originalTitle = nextOrig || obj.originalTitle || "";
+      } else {
+        delete obj.originalTitle;
+      }
+    };
+
+    for (const s of state.sessions) {
+      if (s.id === id) patchObj(s);
+    }
+    if (state.activeDetail && state.activeDetail.id === id) {
+      patchObj(state.activeDetail);
+    }
+    const cached = detailCache.get(id);
+    if (cached?.session) patchObj(cached.session);
+
+    state.editingSessionId = "";
+    state.editingSessionScope = "";
+    state.editingSessionDraft = "";
+    state.renamingSession = false;
+    patchSessionListOnly();
+    if (state.activeDetail && state.activeDetail.id === id) {
+      rerenderRenameRegion("header");
+    }
+    pushToast(res?.cleared ? UI_COPY.session.renameReset : UI_COPY.session.renameSaved);
+  } catch (err) {
+    state.renamingSession = false;
+    pushToast(`${UI_COPY.session.renameFailed}: ${err?.message || String(err)}`, true);
+    rerenderRenameRegion(scope);
+  }
+}
+
+document.addEventListener("dblclick", (e) => {
+  const titleEl = e.target instanceof Element ? e.target.closest(".detail-title[data-rename-id]") : null;
+  if (!titleEl) return;
+  const id = titleEl.dataset.renameId || "";
+  if (id) {
+    e.preventDefault();
+    startRenameSession(id, "header");
+  }
+});
+
+document.addEventListener("input", (e) => {
+  const el = e.target;
+  if (el instanceof HTMLInputElement && (el.id === "session-rename-input" || el.id === "detail-rename-input")) {
+    state.editingSessionDraft = el.value;
+  }
+});
+
+document.addEventListener("keydown", (e) => {
+  const el = e.target;
+  if (el instanceof HTMLInputElement && (el.id === "session-rename-input" || el.id === "detail-rename-input")) {
+    if (e.isComposing) return;
+    if (e.key === "Enter") {
+      e.preventDefault();
+      void commitRenameSession();
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      cancelRenameSession();
+    }
+  }
 });
 
 void bootstrap();

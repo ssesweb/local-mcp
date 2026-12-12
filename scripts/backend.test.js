@@ -14831,4 +14831,37 @@ test("desktop device-icon presets, center-crop compression, and multi-size ICO",
   assert.equal(existsSync(path.join(tmpDir, "custom-icon.ico")), false);
 });
 
+test("session controller persists custom session renames and restores original title when cleared", async (t) => {
+  const { createSessionController } = await import("../src/ui/sessions.js");
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "localmcp-rename-"));
+  const dbPath = path.join(tmpDir, "ui-cache.sqlite");
+  const cfg = createRuntimeConfig({ cwd: tmpDir, env: { SECRET_KEY: randomUUID() } });
+  const agentHub = createAgentHub({ baseDir: path.join(tmpDir, "tasks"), defaultCwd: tmpDir, providers: new Map() });
+  const ctl1 = createSessionController({ config: cfg, agentHub, homeDir: tmpDir, dbPath });
+  t.after(async () => {
+    ctl1.close();
+    await rm(tmpDir, { recursive: true, force: true });
+  });
+
+  const res = ctl1.renameSession("antigravity:demo-123", "  画布整理算法重构  \n");
+  assert.equal(res.ok, true);
+  assert.equal(res.id, "antigravity:demo-123");
+  assert.equal(res.title, "画布整理算法重构");
+  assert.equal(res.hasCustomTitle, true);
+  assert.equal(res.cleared, false);
+  assert.equal(existsSync(path.join(tmpDir, "session-titles.json")), true);
+
+  // Persisted JSON survives a fresh controller instance
+  const savedJson = JSON.parse(await readFile(path.join(tmpDir, "session-titles.json"), "utf8"));
+  assert.equal(savedJson["antigravity:demo-123"], "画布整理算法重构");
+
+  const cleared = ctl1.renameSession("antigravity:demo-123", "   ");
+  assert.equal(cleared.ok, true);
+  assert.equal(cleared.hasCustomTitle, false);
+  assert.equal(cleared.cleared, true);
+  const afterClearJson = JSON.parse(await readFile(path.join(tmpDir, "session-titles.json"), "utf8"));
+  assert.equal(afterClearJson["antigravity:demo-123"], undefined);
+});
+
+
 

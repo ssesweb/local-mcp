@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -26,6 +27,69 @@ export function createSessionController({ config, agentHub, homeDir = os.homedir
       : path.join(homeDir, ".local-mcp", "ui-cache.sqlite");
   const uiDb = resolvedDbPath ? openUiDb(resolvedDbPath) : null;
   const stepDetailStore = createStepDetailStore({ dbPath: resolvedDbPath });
+  const customTitlesPath = resolvedDbPath ? path.join(path.dirname(resolvedDbPath), "session-titles.json") : "";
+  const customTitles = new Map();
+  if (customTitlesPath && existsSync(customTitlesPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(customTitlesPath, "utf8"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        for (const [k, v] of Object.entries(parsed)) {
+          const clean = String(v || "").replace(/[\r\n]+/g, " ").trim().slice(0, 200);
+          if (k && clean) customTitles.set(k, clean);
+        }
+      }
+    } catch {
+      // ignore corrupted custom titles file
+    }
+  }
+
+  function persistCustomTitles() {
+    if (!customTitlesPath) return;
+    try {
+      mkdirSync(path.dirname(customTitlesPath), { recursive: true });
+      const obj = Object.fromEntries(customTitles.entries());
+      writeFileSync(customTitlesPath, JSON.stringify(obj, null, 2), "utf8");
+    } catch {
+      // non-fatal persistence error
+    }
+  }
+
+  function applyCustomTitle(session) {
+    if (!session || !session.id) return session;
+    const custom = customTitles.get(session.id);
+    if (!custom) return session;
+    return {
+      ...session,
+      originalTitle: session.originalTitle || session.title || "",
+      title: custom,
+      hasCustomTitle: true,
+    };
+  }
+
+  function renameSession(id, rawTitle) {
+    const cleanId = String(id || "").trim();
+    if (!cleanId) throw new Error("Missing session id");
+    const cleanTitle = String(rawTitle ?? "").replace(/[\r\n]+/g, " ").trim().slice(0, 200);
+    if (cleanTitle) {
+      customTitles.set(cleanId, cleanTitle);
+    } else {
+      customTitles.delete(cleanId);
+    }
+    persistCustomTitles();
+    const snap = snapshotStore.getSnapshot();
+    const existing = snap.byKey.get(cleanId) || uiDb?.getSession(cleanId) || null;
+    const originalTitle = existing?.originalTitle || existing?.title || "";
+    const effectiveTitle = cleanTitle || originalTitle;
+    events.emit("change", { kind: "session-renamed", id: cleanId, title: effectiveTitle });
+    return {
+      ok: true,
+      id: cleanId,
+      title: effectiveTitle,
+      originalTitle,
+      hasCustomTitle: Boolean(cleanTitle),
+      cleared: !cleanTitle,
+    };
+  }
 
   // Map<sessionFullId, Array<{ id, prompt, model, effort, mode, createdAt }>>
   const followUpQueues = new Map();
@@ -193,9 +257,9 @@ export function createSessionController({ config, agentHub, homeDir = os.homedir
       }
       if (detailId && item.id === detailId) {
         const loaded = detailLoader.loadSingleSessionDetail(detailId, snap);
-        if (loaded.session) return loaded.session;
+        if (loaded.session) return applyCustomTitle(loaded.session);
       }
-      return stripInternalSession(item);
+      return applyCustomTitle(stripInternalSession(item));
     });
 
     const groupCountByKey = new Map();
@@ -232,7 +296,7 @@ export function createSessionController({ config, agentHub, homeDir = os.homedir
     if (session) {
       session = { ...session };
       attachReplyCapabilities([session], snap.probeMap, snap.registered);
-      session = stripInternalSession(session);
+      session = applyCustomTitle(stripInternalSession(session));
     }
     return { session, engines: formatEngineViews(snap.probes) };
   }
@@ -720,7 +784,7 @@ export function createSessionController({ config, agentHub, homeDir = os.homedir
       if (res.unchanged) {
         return { unchanged: true, version: res.version, id: res.id, engines: formatEngineViews(snap.probes) };
       }
-      return { unchanged: false, session: res.session, engines: formatEngineViews(snap.probes) };
+      return { unchanged: false, session: applyCustomTitle(res.session), engines: formatEngineViews(snap.probes) };
     },
     getSessionStepDetail: detailLoader.getSessionStepDetail,
     resolveSessionTarget,
@@ -733,6 +797,7 @@ export function createSessionController({ config, agentHub, homeDir = os.homedir
     createProject,
     createNewSession,
     sendToSession,
+    renameSession,
     clearQueue,
     stopSession,
     respondToPermission,
