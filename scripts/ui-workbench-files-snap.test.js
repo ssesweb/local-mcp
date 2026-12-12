@@ -425,6 +425,10 @@ test("Playwright E2E: bilateral resizer magnetic snap, narrow sidebar graceful h
     const batchBtn = document.querySelector('[data-action="toggle-batch-mode"]').getBoundingClientRect();
     const runningLbl = document.querySelector(".toggle-filter").getBoundingClientRect();
     const viewSwitch = document.querySelector(".view-switch").getBoundingClientRect();
+    const engCount = document.querySelector('[data-combo="engine"] .combo-trigger-count');
+    const projCount = document.querySelector('[data-combo="project"] .combo-trigger-count');
+    const engLabel = document.querySelector('[data-combo="engine"] .combo-trigger-text > span:first-child');
+    const projLabel = document.querySelector('[data-combo="project"] .combo-trigger-text > span:first-child');
     return {
       paneRight: pane.right,
       tagHidden: getComputedStyle(tag).display === "none",
@@ -432,6 +436,12 @@ test("Playwright E2E: bilateral resizer magnetic snap, narrow sidebar graceful h
       batchBtnRight: batchBtn.right,
       runningH: runningLbl.height,
       viewSwitchRight: viewSwitch.right,
+      engCountHidden: engCount ? getComputedStyle(engCount).display === "none" : true,
+      projCountHidden: projCount ? getComputedStyle(projCount).display === "none" : true,
+      engLabelClipped: engLabel ? engLabel.scrollWidth > engLabel.clientWidth + 1 : true,
+      projLabelClipped: projLabel ? projLabel.scrollWidth > projLabel.clientWidth + 1 : true,
+      engLabelText: engLabel?.textContent?.trim() || "",
+      projLabelText: projLabel?.textContent?.trim() || "",
     };
   });
   assert.equal(narrowCheck.tagHidden, true, `Expected .pane-kicker-tag hidden at narrow left width: ${JSON.stringify(narrowCheck)}`);
@@ -439,6 +449,10 @@ test("Playwright E2E: bilateral resizer magnetic snap, narrow sidebar graceful h
   assert.ok(narrowCheck.batchBtnRight <= narrowCheck.paneRight + 1, `Batch button clipped: ${JSON.stringify(narrowCheck)}`);
   assert.ok(narrowCheck.runningH <= 26, `Running-only toggle wrapped into 2 lines: ${JSON.stringify(narrowCheck)}`);
   assert.ok(narrowCheck.viewSwitchRight <= narrowCheck.paneRight + 1, `View switch clipped: ${JSON.stringify(narrowCheck)}`);
+  assert.equal(narrowCheck.engCountHidden, true, `Expected engine combo count hidden when narrow: ${JSON.stringify(narrowCheck)}`);
+  assert.equal(narrowCheck.projCountHidden, true, `Expected project combo count hidden when narrow: ${JSON.stringify(narrowCheck)}`);
+  assert.equal(narrowCheck.engLabelClipped, false, `Expected engine label unclipped when narrow: ${JSON.stringify(narrowCheck)}`);
+  assert.equal(narrowCheck.projLabelClipped, false, `Expected project label unclipped when narrow: ${JSON.stringify(narrowCheck)}`);
 
   // 5. Workspace file manager E2E: create folder, create file (opens in edit), multi-select & batch delete, single delete
   await page.click('[data-action="files-start-create-dir"]');

@@ -6172,6 +6172,27 @@ html:not(.dark) .wb-image-checker {
   padding: 10px 12px;
 }
 
+.cockpit-body.is-left-tight .filter-combo-row {
+  gap: 5px;
+}
+
+.cockpit-body.is-left-tight .filter-combo-row > .combo-wrap:first-child {
+  flex: 0.78;
+}
+
+.cockpit-body.is-left-tight .filter-combo-row > .combo-wrap:nth-child(2) {
+  flex: 1.22;
+}
+
+.cockpit-body.is-left-tight .filter-combo-row .combo-trigger {
+  padding: 0 5px 0 7px;
+  gap: 3px;
+}
+
+.cockpit-body.is-left-tight .filter-combo-row .combo-trigger-count {
+  display: none;
+}
+
 .cockpit-body.is-left-tight .filter-subrow {
   flex-wrap: wrap;
   row-gap: 6px;

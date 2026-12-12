@@ -256,7 +256,7 @@ function syncPaneDensityClasses(bodyEl, left, right, bounds) {
   const vw = window.innerWidth || 1440;
   const isDesktopGrid = vw >= 960;
   const leftCompact = isDesktopGrid && !state.pcSidebarCollapsed && left < 324;
-  const leftTight = isDesktopGrid && !state.pcSidebarCollapsed && left < 286;
+  const leftTight = isDesktopGrid && !state.pcSidebarCollapsed && left < 296;
   const rightInline = isDesktopGrid && state.rightPanelOpen && !bounds?.rightIsOverlay;
   const rightCompact = rightInline && right < 350;
   const usedLeft = isDesktopGrid && !state.pcSidebarCollapsed ? left + PANE_RESIZER_W : 0;
