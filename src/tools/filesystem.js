@@ -23,6 +23,7 @@ import { fastSearchCandidateFiles } from "../core/fast-search.js";
 import {
   extractStatMetadata,
   formatSearchMatchMeta,
+  isSkippedRelativePath,
   matchesExtensions,
   matchesFileType,
   matchesTimeFilters,
@@ -38,7 +39,6 @@ const MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024;
 const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
 const MAX_SEARCH_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_SORT_CANDIDATES = 20000;
-const DEFAULT_SKIP_DIRS = new Set(["node_modules", ".git", "dist", "build", ".next", "__pycache__"]);
 
 function sha256Buffer(buf) {
   return createHash("sha256").update(buf).digest("hex");
@@ -736,7 +736,7 @@ export function createFilesystemTools({ config, auth }) {
     {
       name: "apply_patch",
       title: "Apply patch",
-      description: "Atomically apply a multi-file '*** Begin Patch' or unified diff patch.",
+      description: "Apply '*** Begin Patch' or unified diff.",
       inputSchema: {
         type: "object",
         properties: {
@@ -1179,7 +1179,7 @@ export function createFilesystemTools({ config, auth }) {
     {
       name: "search_files",
       title: "Search files and content",
-      description: "Indexed file/content search.",
+      description: "Indexed search (skips worktrees/build/caches by default; filterDirs:false disables).",
       inputSchema: {
         type: "object",
         properties: {
@@ -1189,6 +1189,11 @@ export function createFilesystemTools({ config, auth }) {
           isRegex: { type: "boolean" },
           caseSensitive: { type: "boolean" },
           includeHidden: { type: "boolean" },
+          filterDirs: { type: "boolean" },
+          excludeDirs: {
+            type: "array",
+            items: { type: "string" },
+          },
           maxResults: { type: "integer", minimum: 1, maximum: 500 },
           offset: { type: "integer", minimum: 0 },
           extensions: {
@@ -1215,6 +1220,7 @@ export function createFilesystemTools({ config, auth }) {
         const maxResults = Math.min(Math.max(Number(args.maxResults ?? 150) || 150, 1), 500);
         const offset = Math.max(0, Math.trunc(Number(args.offset ?? 0) || 0));
         const includeHidden = Boolean(args.includeHidden);
+        const activeSkipDirs = searchOpts.skipDirs;
         const caseSensitive = Boolean(args.caseSensitive);
         const hasQuery = Boolean(searchOpts.query);
         const effectiveMaxDepth = searchOpts.maxDepth ?? Infinity;
@@ -1229,6 +1235,7 @@ export function createFilesystemTools({ config, auth }) {
         let truncated = false;
         let filesScanned = 0;
         let dirsVisited = 0;
+        let skippedDirs = 0;
         let unreadableDirs = 0;
         let unreadableFiles = 0;
         let skippedLargeFiles = 0;
@@ -1310,12 +1317,16 @@ export function createFilesystemTools({ config, auth }) {
 
           for (const dirent of dirents) {
             if (truncated || candidateLimitHit) return;
-            if (!includeHidden && (dirent.name.startsWith(".") || DEFAULT_SKIP_DIRS.has(dirent.name))) {
+            if (!includeHidden && dirent.name.startsWith(".")) {
               continue;
             }
             const fullPath = path.join(currentDir, dirent.name);
             try { config.assertPublicPath(fullPath); } catch { continue; }
             const relPath = path.relative(rootDir, fullPath).replaceAll("\\", "/");
+            if (dirent.isDirectory() && isSkippedRelativePath(relPath, true, activeSkipDirs)) {
+              skippedDirs += 1;
+              continue;
+            }
             const isSymlink = dirent.isSymbolicLink();
             let isDir = dirent.isDirectory();
             let isFile = dirent.isFile();
@@ -1328,6 +1339,10 @@ export function createFilesystemTools({ config, auth }) {
                 isFile = !isDir;
               } catch (err) {
                 if (err?.code && err.code !== "ENOENT") unreadableFiles += 1;
+                continue;
+              }
+              if (isDir && isSkippedRelativePath(relPath, true, activeSkipDirs)) {
+                skippedDirs += 1;
                 continue;
               }
             }
@@ -1435,7 +1450,7 @@ export function createFilesystemTools({ config, auth }) {
               needsFullSort: searchOpts.needsFullSort,
               assertPublicPath: (p) => config.assertPublicPath(p),
               matchesFilePattern,
-              skipDirs: DEFAULT_SKIP_DIRS,
+              skipDirs: activeSkipDirs,
               artifactDir: config.state.artifactDir,
               allowedRoots: config.state.allowedRoots,
             })
@@ -1483,6 +1498,8 @@ export function createFilesystemTools({ config, auth }) {
           root: rootDir,
           mode: hasQuery ? "content" : "files",
           engine,
+          filterDirs: searchOpts.filterDirs,
+          ...(skippedDirs > 0 ? { skippedDirs } : {}),
           filesScanned,
           offset,
           count: matches.length,

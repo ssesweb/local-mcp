@@ -500,10 +500,10 @@ export function buildDefaultHints(platform = process.platform, localePref = "aut
   const locale = resolveRuntimeLocale(localePref);
   const editHint =
     locale === "en"
-      ? "Prefer edit_file or apply_patch over full-file write_file overwrites; use search_files for indexed filename lookup and read_file offset/limit for large files."
+      ? "Prefer edit_file or apply_patch over full-file write_file overwrites; use search_files for indexed lookup (skips worktrees/node_modules/build/caches by default; pass filterDirs: false to disable) and read_file offset/limit for large files."
       : locale === "ja"
-      ? "既存ファイルの変更には edit_file または apply_patch を優先し、search_files と read_file (offset/limit) を活用してください。"
-      : "改代码优先用 edit_file 或 apply_patch；找文件用 search_files 毫秒索引，读大文件用 read_file 分页。";
+      ? "既存ファイルの変更には edit_file または apply_patch を優先し、search_files（既定で worktrees/node_modules/build 等を除外、filterDirs: false で解除）と read_file (offset/limit) を活用してください。"
+      : "改代码优先用 edit_file 或 apply_patch；找文件用 search_files 毫秒索引（默认过滤 worktrees/node_modules/build 等大目录，传 filterDirs: false 可关闭），读大文件用 read_file 分页。";
 
   if (isWindowsPowerShellActive(platform, shellInfo)) {
     return [editHint, ...buildWindowsPowerShellRules(locale, shellInfo.shellVersion)];
