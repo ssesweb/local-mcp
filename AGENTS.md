@@ -65,6 +65,12 @@
   - **仅修改 `src/`（含 `/ui`、工具与后端）**：同步对应文件至运行目录后，调用 `self_update(action="reload")` 原地平滑重载后端，外层 Electron 与公网隧道全程保持在线不断连。
   - **仅修改 `desktop/renderer-dist/`（桌面端静态界面产物）**：执行 `npm run desktop:ui` 构建并同步静态产物至运行目录，由主进程监听触发渲染层重载（`reloadIgnoringCache`），保持后端与公网隧道全程在线不断连。
   - **修改 `desktop/*.cjs` 等主进程文件**：同步对应主进程文件至安装目录后重启 `LocalMCP.exe`，并以正常可见置顶窗口拉起，借助隧道偏好记忆与快速回退机制恢复公网连接。
+- **本机安装版即时预览与实操细则**：
+  - **运行目录定位**：Windows 安装版运行代码位于 `%LOCALAPPDATA%\Programs\LocalMCP\resources\app`，macOS 位于 `/Applications/LocalMCP.app/Contents/Resources/app`；开发仓库中的修改需同步至该运行目录（且确认 `%APPDATA%\local-mcp\hot-update` 无旧覆盖层）才会在已安装的桌面实例中生效。
+  - **分级同步与生效验证**：
+    1. 同步 `src/`（含 `src/ui/public/` 静态资源与后端模块）至 `<app>/src/`：远程工作台前端静态文件（`app.js` / `styles.css` / `copy.js`）由服务端按磁盘 `mtime` 自动刷新版本哈希，浏览器刷新即可预览；后端 ESM 路由或控制器变更通过 `self_update(action="reload")` 无断连重载生效。
+    2. 同步桌面端界面时先在仓库执行 `npm run desktop:ui`，再将 `desktop/renderer-dist/` 覆盖同步至 `<app>/desktop/renderer-dist/`（清理旧哈希文件），保持主进程与隧道在线完成渲染层预览。
+    3. 同步 `desktop/main.cjs`、`desktop/device-icon.cjs` 等主进程模块至 `<app>/desktop/` 后，通过延迟 1 秒的独立后台进程平滑重启 `LocalMCP.exe`（以正常可见窗口启动），等待隧道重连完成后访问 `/health`、`/favicon.ico` 及远程工作台页面完成真机核验。
 
 ## 4. 本地开发、配置目录、极速安装与 CLI 运维细则
 
