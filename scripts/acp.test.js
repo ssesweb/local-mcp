@@ -248,6 +248,9 @@ async function handlePrompt(rpcId, params) {
       },
     });
   } else {
+    if (promptText.includes("__ACP_HOLD_250__")) {
+      await new Promise((r) => setTimeout(r, 250));
+    }
     notifyUpdate(sessionId, {
       sessionUpdate: "agent_message_chunk",
       content: { type: "text", text: "FollowUp turn #" + session.turn + ": " + promptText },
@@ -1120,4 +1123,150 @@ test("AgentHub ACP queues concurrent same-session dispatches by default, support
     await new Promise((res) => setTimeout(res, 40));
   }
   assert.equal(hub.store.getTask(preempt.task.taskId).status, "completed");
+});
+
+test("AgentHub /ui sessions/send preserves transport='acp' across cold uiDb waiting transitions and queues busy ACP turns via Hub", async (t) => {
+  const dir = await makeTempWorkspace(t);
+  const workDir = path.join(dir, "proj");
+  const home = path.join(dir, "home");
+  await mkdir(workDir, { recursive: true });
+  await mkdir(home, { recursive: true });
+  await writeFile(path.join(workDir, "sample.txt"), "before line\n", "utf8");
+
+  const mockAgentPath = path.join(dir, "mock-acp-agent.mjs");
+  await writeFile(mockAgentPath, buildMockAcpAgentScript(), "utf8");
+
+  const cfg = createRuntimeConfig({
+    cwd: workDir,
+    env: {
+      CONNECTION_MODE: "local",
+      ALLOW_AGENTS: "1",
+      ALLOW_WRITES: "1",
+      ALLOW_SHELL: "1",
+      ALLOW_UNSAFE_SHELL: "1",
+      LOCAL_CONTROL_ROOTS: workDir,
+    },
+  });
+
+  const hub = createAgentHub({
+    baseDir: cfg.state.artifactDir,
+    defaultCwd: workDir,
+    getAllowedRoots: () => [workDir],
+    homeDir: home,
+    config: cfg,
+    acpClientFactory: (opts) =>
+      createAcpClient({
+        ...opts,
+        command: mockAgentPath,
+        args: [],
+      }),
+  });
+  t.after(async () => {
+    await hub.close();
+  });
+
+  const uiRouter = createUiRouter({
+    config: cfg,
+    auth: createAuthService({ config: cfg }),
+    audit: createAuditLogger({ auditDir: cfg.state.auditDir }),
+    agentHub: hub,
+    homeDir: home,
+  });
+  t.after(() => uiRouter.close());
+
+  const uiServer = createHttpServer((req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1");
+    void uiRouter.handle(req, res, url);
+  });
+  await new Promise((r) => uiServer.listen(0, "127.0.0.1", r));
+  t.after(() => uiServer.close());
+  const uiOrigin = `http://127.0.0.1:${uiServer.address().port}`;
+
+  const first = await hub.dispatchTask({
+    engine: "acp:antigravity",
+    prompt: "Edit via ACP",
+    cwd: workDir,
+    profile: "prompt_all",
+    from_agent: "web-ui",
+  });
+  const taskId = first.task.taskId;
+  const sessionId = first.task.sessionId;
+  const detailKey = encodeURIComponent(`antigravity:${sessionId}`);
+
+  // Persist "waiting" status into SQLite uiDb while permission is pending
+  for (let i = 0; i < 60; i += 1) {
+    const res = await hub.getOrUpdateResult({ task_id: taskId });
+    if (res.task.status === "input_required") {
+      const detailWhileWaiting = await (await fetch(`${uiOrigin}/api/ui/sessions?detail=${detailKey}`)).json();
+      assert.equal(detailWhileWaiting.session.status, "waiting");
+      await fetch(`${uiOrigin}/api/ui/sessions/permission`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          id: `antigravity:${sessionId}`,
+          taskId,
+          requestId: res.task.inputRequests.acp_permission.requestId,
+          optionId: "allow_once",
+        }),
+      });
+    } else if (res.task.status === "completed") {
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.equal(hub.store.getTask(taskId).status, "completed");
+
+  // Cold cache detail read + immediate /api/ui/sessions/send (<15ms, before bgSyncTimer)
+  const detailAfter = await (await fetch(`${uiOrigin}/api/ui/sessions?detail=${detailKey}`)).json();
+  assert.equal(detailAfter.session.status, "ready");
+  assert.equal(detailAfter.session.pendingPermission, null);
+
+  const followUpRes = await fetch(`${uiOrigin}/api/ui/sessions/send`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ id: `antigravity:${sessionId}`, prompt: "FollowUp quick send" }),
+  });
+  assert.equal(followUpRes.status, 200);
+  const followUpJson = await followUpRes.json();
+  assert.equal(followUpJson.ok, true);
+  assert.equal(followUpJson.transport, "acp");
+  assert.equal(Boolean(followUpJson.queued), false);
+  assert.ok(followUpJson.task?.taskId);
+
+  for (let i = 0; i < 60; i += 1) {
+    const r = await hub.getOrUpdateResult({ task_id: followUpJson.task.taskId });
+    if (r.task.status === "completed") break;
+    await new Promise((res) => setTimeout(res, 20));
+  }
+
+  // Sending while a 250ms ACP turn is still active routes into Hub ACP queue with transport='acp'
+  const slowRes = await fetch(`${uiOrigin}/api/ui/sessions/send`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ id: `antigravity:${sessionId}`, prompt: "Hold active __ACP_HOLD_250__" }),
+  });
+  assert.equal(slowRes.status, 200);
+  const slowJson = await slowRes.json();
+  assert.equal(slowJson.ok, true);
+  assert.equal(slowJson.transport, "acp");
+
+  const busySendRes = await fetch(`${uiOrigin}/api/ui/sessions/send`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ id: `antigravity:${sessionId}`, prompt: "Queued via Hub ACP" }),
+  });
+  assert.equal(busySendRes.status, 200);
+  const busySendJson = await busySendRes.json();
+  assert.equal(busySendJson.ok, true);
+  assert.equal(busySendJson.transport, "acp");
+  assert.equal(busySendJson.queued, true);
+  assert.equal(busySendJson.delivery, "queue");
+  assert.ok(busySendJson.task?.taskId);
+
+  for (let i = 0; i < 80; i += 1) {
+    const r = await hub.getOrUpdateResult({ task_id: busySendJson.task.taskId });
+    if (r.task.status === "completed") break;
+    await new Promise((res) => setTimeout(res, 30));
+  }
+  assert.equal(hub.store.getTask(busySendJson.task.taskId).status, "completed");
 });

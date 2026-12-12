@@ -518,8 +518,13 @@ export function createSessionController({ config, agentHub, homeDir = os.homedir
     const { session, engines } = resolveSessionTarget(id);
     if (!session) throw new Error("未找到对应会话");
     const engineMeta = engines.find((e) => e.engine === session.engine);
+    const isAcpSession = Boolean(
+      session.transport === "acp" ||
+        engineMeta?.transport === "acp" ||
+        agentHub.acpManager?.hasSession?.(session.sessionId)
+    );
     const supportsLiveConcurrentPush = Boolean(
-      session.engine !== "antigravity" && (engineMeta?.foregroundPush || engineMeta?.queueSupported)
+      isAcpSession || (session.engine !== "antigravity" && (engineMeta?.foregroundPush || engineMeta?.queueSupported))
     );
 
     if (forceQueue || ((session.status === "running" || session.status === "waiting") && !supportsLiveConcurrentPush)) {

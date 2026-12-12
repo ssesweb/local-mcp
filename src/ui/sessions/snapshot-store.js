@@ -369,6 +369,25 @@ export function createSnapshotStore({
         }
         byKey.set(s.id, s);
       }
+      const knownAcpList = (agentHub.acpManager?.listKnownSessions?.() || []).filter(
+        (s) => !disabledSet.has(String(s.engine || "").toLowerCase())
+      );
+      if (knownAcpList.length > 0) {
+        attachReplyCapabilities(knownAcpList, probeMap, registered);
+        for (const ks of knownAcpList) {
+          if (!ks?.id) continue;
+          const ksStatus = ks.status === "running" || ks.status === "waiting" ? ks.status : "ready";
+          const cur = byKey.get(ks.id);
+          if (cur) {
+            cur.status = ksStatus;
+            cur.transport = ks.transport || cur.transport;
+            cur.acpSupported = true;
+            if (ksStatus !== "waiting") cur.pendingPermission = null;
+          } else {
+            byKey.set(ks.id, { ...ks, status: ksStatus });
+          }
+        }
+      }
       const touchedTasks = applyTasksOverlay(byKey, probeMap);
       const prunedOverlayIds = pruneEmptyVirtualShells(byKey);
       const allPrunedIds = [...staleCachedIds, ...prunedOverlayIds];

@@ -981,6 +981,13 @@ export class AcpTaskManager {
 
     // Launch prompt turn asynchronously so dispatchTask returns immediately with sessionId & taskId.
     void (async () => {
+      const releaseActiveRun = () => {
+        entry.activeTaskId = "";
+        entry.onUpdate = null;
+        entry.onPermissionRequest = null;
+        entry.onClose = null;
+        this.taskRuns.delete(taskId);
+      };
       try {
         const result = await entry.client.prompt({
           sessionId: acpSessionId,
@@ -994,6 +1001,16 @@ export class AcpTaskManager {
         run.status = finalStatus;
 
         const finalText = String(result?.text || "").trim();
+        this._recordKnownSession({
+          engine: spec.engine,
+          sessionId: effectiveTaskSessionId,
+          cwd: resolvedCwd,
+          preview: (finalText || String(prompt || "")).slice(0, 140),
+          status: "idle",
+        });
+        this._persistTimelineNow(run);
+        releaseActiveRun();
+
         this.hub.store.updateTask(taskId, {
           status: finalStatus,
           stopReason,
@@ -1012,15 +1029,6 @@ export class AcpTaskManager {
               : `ACP turn completed (${stopReason})`,
         });
 
-        this._recordKnownSession({
-          engine: spec.engine,
-          sessionId: effectiveTaskSessionId,
-          cwd: resolvedCwd,
-          preview: (finalText || String(prompt || "")).slice(0, 140),
-          status: "idle",
-        });
-
-        this._persistTimelineNow(run);
         this._emitChange({ type: "task_updated", taskId, status: finalStatus });
 
         const latest = this.hub.store.getTask(taskId);
@@ -1041,13 +1049,6 @@ export class AcpTaskManager {
             `\n[error] ${msg}${tail ? `\n${tail}` : ""}\n`
           );
         }
-        this.hub.store.updateTask(taskId, {
-          status: finalStatus,
-          statusMessage: isCancel ? "ACP task cancelled." : msg,
-          ...(finalStatus === "failed"
-            ? { error: { code: err?.code ?? ACP_ERROR_CODES.INTERNAL_ERROR, message: msg } }
-            : {}),
-        });
         this._recordKnownSession({
           engine: spec.engine,
           sessionId: effectiveTaskSessionId,
@@ -1055,6 +1056,15 @@ export class AcpTaskManager {
           status: finalStatus === "failed" ? "error" : "idle",
         });
         this._persistTimelineNow(run);
+        releaseActiveRun();
+
+        this.hub.store.updateTask(taskId, {
+          status: finalStatus,
+          statusMessage: isCancel ? "ACP task cancelled." : msg,
+          ...(finalStatus === "failed"
+            ? { error: { code: err?.code ?? ACP_ERROR_CODES.INTERNAL_ERROR, message: msg } }
+            : {}),
+        });
         this._emitChange({ type: "task_updated", taskId, status: finalStatus });
 
         const latest = this.hub.store.getTask(taskId);
@@ -1062,11 +1072,7 @@ export class AcpTaskManager {
           this.hub.store.setAgentStatus(latest.targetAgent, "idle");
         }
       } finally {
-        entry.activeTaskId = "";
-        entry.onUpdate = null;
-        entry.onPermissionRequest = null;
-        entry.onClose = null;
-        this.taskRuns.delete(taskId);
+        releaseActiveRun();
         if (!entry.client.closed && !this.closing) {
           this._scheduleIdleEviction(entry.key);
         }

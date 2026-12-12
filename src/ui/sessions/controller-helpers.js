@@ -401,7 +401,13 @@ export function resolveSessionTaskCalibration(agentHub, scheduleTaskInspectRecon
   } else if (rawUiStatus === "error") {
     effStatus = nowMs - taskUpdatedMs < 300_000 ? "error" : existing?.status || "ready";
   } else {
-    effStatus = existing?.status === "waiting" ? "waiting" : "ready";
+    const newerDiskWait = Boolean(
+      authTask.transport !== "acp" &&
+        existing?.status === "waiting" &&
+        existing?.sourcePath &&
+        diskMtimeMs > taskUpdatedMs + 1000
+    );
+    effStatus = newerDiskWait ? "waiting" : "ready";
   }
 
   const acpTimeline = authTask.transport === "acp" ? agentHub.acpManager?.readTaskTimeline?.(authTask.taskId) : null;
