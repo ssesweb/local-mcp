@@ -1829,7 +1829,7 @@ async function doOpenDir(){
       const copy = this.getTrayCopy(snap);
       const cutoverTemplate = copy?.desktop?.about?.cutoverMiniWindowTitle || "LocalMCP · Launching v{ver}...";
       const overlayText = String(cutoverTemplate).replace(/\{ver\}/g, targetVersion || this.runtime.appVersion || "");
-      const themeMode = nativeTheme.shouldUseDarkColors ? "dark" : "light";
+      const themeMode = this.isEffectiveDark() ? "dark" : "light";
       const quitDelayMs = forceSilent ? 350 : 500;
 
       const prepareMarkers = () => {
@@ -2177,7 +2177,7 @@ async function doOpenDir(){
           appBundlePath,
           relaunchArgs,
           overlayText,
-          theme: nativeTheme.shouldUseDarkColors ? "dark" : "light",
+          theme: this.isEffectiveDark() ? "dark" : "light",
         });
         app.exit(0);
         return;

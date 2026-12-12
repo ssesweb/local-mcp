@@ -847,9 +847,30 @@ function buildMacRelaunchAndHudPosixHelpers() {
     "  var lockPath = ObjC.unwrap(env.objectForKey('__MCP_HUD_LOCK') || '');",
     "  var labelStr = ObjC.unwrap(env.objectForKey('__MCP_HUD_TEXT') || '') || 'LocalMCP · Launching...';",
     "  var themeStr = ObjC.unwrap(env.objectForKey('__MCP_HUD_THEME') || '') || 'dark';",
+    "  var isLight = themeStr === 'light';",
     "  var app = $.NSApplication.sharedApplication;",
     "  app.setActivationPolicy($.NSApplicationActivationPolicyAccessory);",
-    "  var w = 340, h = 84;",
+    "  var rgba = function(r, g, b, a) {",
+    "    return $.NSColor.colorWithSRGBRedGreenBlueAlpha(r / 255, g / 255, b / 255, a);",
+    "  };",
+    "  var makeBox = function(bx, by, bw, bh, fill, border, borderW, radius) {",
+    "    var box = $.NSBox.alloc.initWithFrame($.NSMakeRect(bx, by, bw, bh));",
+    "    box.setBoxType($.NSBoxCustom);",
+    "    box.setTitlePosition($.NSNoTitle);",
+    "    box.setContentViewMargins($.NSMakeSize(0, 0));",
+    "    box.setFillColor(fill);",
+    "    if (border && borderW > 0) {",
+    "      box.setBorderType($.NSLineBorder);",
+    "      box.setBorderWidth(borderW);",
+    "      box.setBorderColor(border);",
+    "    } else {",
+    "      box.setBorderType($.NSNoBorder);",
+    "      box.setBorderWidth(0);",
+    "    }",
+    "    if (radius > 0) box.setCornerRadius(radius);",
+    "    return box;",
+    "  };",
+    "  var w = 344, h = 86;",
     "  var screenFrame = $.NSScreen.mainScreen ? $.NSScreen.mainScreen.visibleFrame : $.NSMakeRect(0, 0, 1440, 900);",
     "  var x = screenFrame.origin.x + (screenFrame.size.width - w) / 2;",
     "  var y = screenFrame.origin.y + (screenFrame.size.height - h) / 2;",
@@ -862,28 +883,44 @@ function buildMacRelaunchAndHudPosixHelpers() {
     "  panel.setLevel($.NSFloatingWindowLevel);",
     "  panel.setHidesOnDeactivate(false);",
     "  panel.setOpaque(false);",
+    "  panel.setHasShadow(true);",
     "  panel.setBackgroundColor($.NSColor.clearColor);",
+    "  try {",
+    "    panel.setAppearance($.NSAppearance.appearanceNamed(isLight ? $.NSAppearanceNameAqua : $.NSAppearanceNameDarkAqua));",
+    "  } catch (e) {}",
     "  var vfx = $.NSVisualEffectView.alloc.initWithFrame($.NSMakeRect(0, 0, w, h));",
     "  vfx.setBlendingMode($.NSVisualEffectBlendingModeBehindWindow);",
     "  vfx.setState($.NSVisualEffectStateActive);",
-    "  vfx.setMaterial(themeStr === 'light' ? $.NSVisualEffectMaterialHUDWindow : $.NSVisualEffectMaterialDark);",
+    "  vfx.setMaterial(isLight ? $.NSVisualEffectMaterialLight : $.NSVisualEffectMaterialDark);",
     "  vfx.setWantsLayer(true);",
     "  vfx.layer.setCornerRadius(3);",
-    "  vfx.layer.setBorderWidth(1);",
+    "  vfx.layer.setMasksToBounds(true);",
     "  panel.setContentView(vfx);",
+    "  var gold = isLight ? rgba(212, 155, 53, 1) : rgba(223, 176, 83, 1);",
+    "  var veilFill = isLight ? rgba(245, 244, 241, 0.88) : rgba(25, 24, 21, 0.86);",
+    "  var borderClr = isLight ? rgba(22, 21, 19, 0.16) : rgba(223, 176, 83, 0.28);",
+    "  var fgClr = isLight ? rgba(22, 21, 19, 1) : rgba(242, 239, 233, 1);",
+    "  var trackClr = isLight ? rgba(224, 219, 208, 1) : rgba(40, 37, 31, 1);",
+    "  vfx.addSubview(makeBox(0, 0, w, h, veilFill, borderClr, 1, 3));",
+    "  vfx.addSubview(makeBox(0, h - 2, w, 2, gold, null, 0, 0));",
+    "  vfx.addSubview(makeBox(20, 50, 8, 8, gold, null, 0, 1.5));",
     "  var tf = $.NSTextField.labelWithString(labelStr);",
-    "  tf.setFrame($.NSMakeRect(18, 44, w - 36, 22));",
+    "  tf.setFrame($.NSMakeRect(36, 43, w - 56, 22));",
     "  tf.setFont($.NSFont.systemFontOfSizeWeight(13.5, $.NSFontWeightMedium));",
+    "  tf.setTextColor(fgClr);",
     "  vfx.addSubview(tf);",
-    "  var bar = $.NSProgressIndicator.alloc.initWithFrame($.NSMakeRect(18, 18, w - 36, 12));",
-    "  bar.setStyle($.NSProgressIndicatorStyleBar);",
-    "  bar.setIndeterminate(true);",
-    "  bar.startAnimation(null);",
-    "  vfx.addSubview(bar);",
+    "  var trackW = w - 40, trackH = 5, beamW = 92;",
+    "  var track = makeBox(20, 20, trackW, trackH, trackClr, null, 0, 2);",
+    "  vfx.addSubview(track);",
+    "  var beam = makeBox(0, 0, beamW, trackH, gold, null, 0, 2);",
+    "  track.addSubview(beam);",
     "  panel.orderFrontRegardless;",
     "  var fm = $.NSFileManager.defaultManager;",
     "  var startAt = Date.now();",
-    "  $.NSTimer.scheduledTimerWithTimeIntervalRepeatsBlock(0.15, true, function() {",
+    "  var scanX = 0;",
+    "  $.NSTimer.scheduledTimerWithTimeIntervalRepeatsBlock(0.033, true, function() {",
+    "    scanX = (scanX + 8) % (trackW + beamW);",
+    "    beam.setFrame($.NSMakeRect(scanX - beamW, 0, beamW, trackH));",
     "    if ((Date.now() - startAt) > 6500 || (lockPath && !fm.fileExistsAtPath(lockPath))) {",
     "      app.terminate(null);",
     "    }",
@@ -2860,7 +2897,7 @@ async function prestageMacZipUpdate({
   zipPath,
   stageDir,
   runSmokeCheck = true,
-  signal = null,
+  signal = undefined,
   execFileFn = execFileAsync,
   spawnFn = spawn,
   smokeCheckFn = null,
@@ -2871,10 +2908,11 @@ async function prestageMacZipUpdate({
   if (!stageDir) {
     throw new Error("mac_stage_dir_missing: stageDir is required");
   }
+  const signalOpt = signal ? { signal } : {};
 
   // 1. Optional zipinfo Zip Slip precheck when zipinfo binary is available
   try {
-    const zipRes = await execFileFn("zipinfo", ["-1", zipPath], { signal, maxBuffer: 8 * 1024 * 1024 });
+    const zipRes = await execFileFn("zipinfo", ["-1", zipPath], { ...signalOpt, maxBuffer: 8 * 1024 * 1024 });
     const lines = String(zipRes?.stdout || "").split(/\r?\n/).filter(Boolean);
     for (const entry of lines) {
       const check = validateArchiveEntryPath(entry, stageDir);
@@ -2891,7 +2929,7 @@ async function prestageMacZipUpdate({
 
   try {
     await execFileFn("/usr/bin/ditto", ["-x", "-k", zipPath, stageDir], {
-      signal,
+      ...signalOpt,
       maxBuffer: 8 * 1024 * 1024,
     });
     await assertNoEscapingSymlinks(stageDir);
@@ -2906,7 +2944,7 @@ async function prestageMacZipUpdate({
     }
 
     try {
-      await execFileFn("/usr/bin/xattr", ["-cr", stagedAppBundlePath], { signal });
+      await execFileFn("/usr/bin/xattr", ["-cr", stagedAppBundlePath], signalOpt);
     } catch {}
 
     if (runSmokeCheck) {

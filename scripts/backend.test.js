@@ -15734,11 +15734,17 @@ test("10x Windows O(1) swap, App-Layer ABI delta, pre-staging, and foreground vs
   for (const s of [macScript, macRelaunchScript]) {
     assert.ok(s.includes("NSApplicationActivationPolicyAccessory"));
     assert.ok(s.includes("NSVisualEffectView"));
-    assert.ok(s.includes("NSProgressIndicator"));
+    assert.ok(s.includes("NSAppearanceNameAqua"));
+    assert.ok(s.includes("NSBoxCustom"));
+    assert.ok(s.includes("rgba(223, 176, 83, 1)"));
+    assert.ok(s.includes("rgba(212, 155, 53, 1)"));
     assert.ok(s.includes("if [ \"$HUD_SILENT\" = \"1\" ]"));
     assert.ok(s.includes("/usr/bin/open -g -j -a"));
     assert.ok(s.includes("OLD_ALIVE"));
   }
+  const mainCjsSrc = await readFile(path.join(root, "desktop", "main.cjs"), "utf8");
+  assert.ok(mainCjsSrc.includes("const themeMode = this.isEffectiveDark() ? \"dark\" : \"light\";"));
+  assert.ok(mainCjsSrc.includes("theme: this.isEffectiveDark() ? \"dark\" : \"light\","));
   assert.ok(macScript.includes("app_delta"));
   assert.ok(macDmgScript.includes("OLD_ALIVE"));
 
