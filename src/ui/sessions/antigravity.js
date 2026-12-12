@@ -60,14 +60,36 @@ const isWaitingToken = (val) => /(?:wait|pending_confirmation|requires_confirmat
 const MAX_OUTBOUND_COLLAB_HINTS = 12;
 const ANTIGRAVITY_COLLAB_LINE_RE = /mesh\.mjs|agent_dispatch|agent_notify|agent_result|send_message|invoke_subagent|spawn_agent|send_input|wait_agent|"task"/i;
 
+const EMPTY_ENTRY_TOOLS = Object.freeze([]);
+
 function extractAntigravityEntryTools(e) {
-  if (!e || typeof e !== "object") return [];
-  const list = [];
-  for (const key of ["tool_calls", "function_calls", "tool_uses"]) {
-    if (Array.isArray(e[key]) && e[key].length > 0) {
-      list.push(...e[key]);
-    }
+  if (!e || typeof e !== "object") return EMPTY_ENTRY_TOOLS;
+  if (e.type === "USER_INPUT" || e.type === "TOOL_RESPONSE" || e.source === "TOOL") {
+    return EMPTY_ENTRY_TOOLS;
   }
+  if (
+    Array.isArray(e.tool_calls) &&
+    !e.function_calls &&
+    !e.tool_uses &&
+    !e.tool_call &&
+    !e.function_call
+  ) {
+    return e.tool_calls;
+  }
+  if (
+    e.type === "PLANNER_RESPONSE" &&
+    !e.tool_calls &&
+    !e.function_calls &&
+    !e.tool_uses &&
+    !e.tool_call &&
+    !e.function_call
+  ) {
+    return EMPTY_ENTRY_TOOLS;
+  }
+  const list = [];
+  if (Array.isArray(e.tool_calls) && e.tool_calls.length > 0) list.push(...e.tool_calls);
+  if (Array.isArray(e.function_calls) && e.function_calls.length > 0) list.push(...e.function_calls);
+  if (Array.isArray(e.tool_uses) && e.tool_uses.length > 0) list.push(...e.tool_uses);
   if (e.tool_call && typeof e.tool_call === "object") list.push(e.tool_call);
   if (e.function_call && typeof e.function_call === "object") list.push(e.function_call);
   if (list.length > 0) return list;
@@ -100,7 +122,7 @@ function extractAntigravityEntryTools(e) {
       },
     ];
   }
-  return [];
+  return EMPTY_ENTRY_TOOLS;
 }
 
 function collectAntigravityOutboundHints(entryTools, target) {

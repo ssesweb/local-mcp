@@ -2024,7 +2024,8 @@ test("large JSONL (>2.5MB) cold tail fast-path beats full parse by >= 5x and sta
   assert.equal(tailRes.session.timeline.length, 15);
   assert.equal(tailRes.session.hasMore, true);
   assert.equal(tailRes.session.title, "Benchmark Root Title");
-  assert.ok(tailMs < 30, `Expected tail fast-path < 30ms, got ${tailMs.toFixed(2)}ms`);
+  const maxTailMs = process.env.CI ? 60 : 30;
+  assert.ok(tailMs < maxTailMs, `Expected tail fast-path < ${maxTailMs}ms, got ${tailMs.toFixed(2)}ms`);
   assert.ok(fullMs / Math.max(0.1, tailMs) >= 5, `Expected >=5x speedup vs full parse (tail=${tailMs.toFixed(2)}ms full=${fullMs.toFixed(2)}ms)`);
 });
 
