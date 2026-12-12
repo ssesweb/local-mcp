@@ -1,38 +1,38 @@
 {
-  "version": "0.2.7",
-  "releasedAt": "2026-12-11",
+  "version": "0.2.8",
+  "releasedAt": "2026-12-12",
   "releasePage": "https://github.com/ssesweb/local-mcp/releases/latest",
   "notes": [
-    "远程工作台与代码编辑全面升级：新增 5 档响应式架构、SQLite 持久索引与回合自动折叠、文件头魔数嗅探与行号/实时语法高亮/自动缩进编辑器、聊天框疑似密钥本地安全写入 .env，以及设备门户与 /remote/chat 零重定向路由",
-    "多智能体与实时操控增强：接入标准 ACP Client 适配层与共享分钟级额度分层圆环，新增仿 DSH 底部运行态状态条、单槽急停按钮与远程取消，修复 Antigravity 运行态误判与模型思考档位双向同步，并支持 Codex 自定义 Provider 凭证",
-    "Windows 体验与稳定性修复：新增 Windows 五档默认终端配置与 pwsh 7 探测修复，消除桌面端 GPU 黑闪并优化技能目录快捷打开与社区弹窗；修复 install.ps1 字节流解析（#12），升级 cross-spawn 至 7.1.2（#11），补强 Cloudflare QUIC 极速回退（#8）与便携版原地更新 CI 验证（#13）",
-    "安全与更新链路加固：统一 OAuth 与 /ui 标准认证页与静态资源内容指纹缓存破坏，加固更新状态机、Zip Slip 防护与失败安全校验，并补充旧版 Windows 便携版升级指引"
+    "远程工作台与桌面 64px 模数对齐：网页工作台与桌面设置/关于/接入短按钮统一 64px 模数栅格与 >=13px 字号，新增左侧会话栏悬停/滚动防抖冻结、按项目锚定与内联重命名/标题复制，支持设备自定义图标自动裁切压缩与 macOS 三语三栏原生菜单，并将静态资源迁至 /assets/* 补齐统一 404 页面",
+    "MCP 工具升级与安全防呆门禁：self_update 正式升级为 localmcp_info（移除旧别名，支持 status/stats/report_issue 与脱敏诊断），agent_list/dispatch/result 新增免密钥 sessionUrl 与 sessionUrlTemplate，search_files 新增默认大目录过滤 filterDirs（#15 Linux locate 截断回退与 #16 黑金 Favicon/图标），并校准全仓 30 个工具 strict schema、短句描述与文件写删防护",
+    "多智能体额度与会话自愈：新增三语智能体引擎与额度面板本地化，新增 Antigravity 本地直连与 DSH 官方/第三方（含 cc-switch 兼容）额度采集，修复 Antigravity ask_question 卡片、档位回退、急停、幽灵会话修复及 Codex/WorkBuddy SQLite 缓存保留，并实现大文件会话阶梯尾读与 Gzip 提速",
+    "隧道、探活与工程治理加固：本地 127.0.0.1/health 改用 node:http（agent: false）直连屏蔽代理环境变量干扰并放宽启动超时至 15s 附带日志尾行，修复 CF 命名隧道重连误清 http2 偏好与更新器并发下载取消，并引入 scripts/check.js 分层校验与五域动态读文档哨兵 .githooks 门禁"
   ],
   "notesI18n": {
     "zh": [
-      "远程工作台与代码编辑全面升级：新增 5 档响应式架构、SQLite 持久索引与回合自动折叠、文件头魔数嗅探与行号/实时语法高亮/自动缩进编辑器、聊天框疑似密钥本地安全写入 .env，以及设备门户与 /remote/chat 零重定向路由",
-      "多智能体与实时操控增强：接入标准 ACP Client 适配层与共享分钟级额度分层圆环，新增仿 DSH 底部运行态状态条、单槽急停按钮与远程取消，修复 Antigravity 运行态误判与模型思考档位双向同步，并支持 Codex 自定义 Provider 凭证",
-      "Windows 体验与稳定性修复：新增 Windows 五档默认终端配置与 pwsh 7 探测修复，消除桌面端 GPU 黑闪并优化技能目录快捷打开与社区弹窗；修复 install.ps1 字节流解析（#12），升级 cross-spawn 至 7.1.2（#11），补强 Cloudflare QUIC 极速回退（#8）与便携版原地更新 CI 验证（#13）",
-      "安全与更新链路加固：统一 OAuth 与 /ui 标准认证页与静态资源内容指纹缓存破坏，加固更新状态机、Zip Slip 防护与失败安全校验，并补充旧版 Windows 便携版升级指引"
+      "远程工作台与桌面 64px 模数对齐：网页工作台与桌面设置/关于/接入短按钮统一 64px 模数栅格与 >=13px 字号，新增左侧会话栏悬停/滚动防抖冻结、按项目锚定与内联重命名/标题复制，支持设备自定义图标自动裁切压缩与 macOS 三语三栏原生菜单，并将静态资源迁至 /assets/* 补齐统一 404 页面",
+      "MCP 工具升级与安全防呆门禁：self_update 正式升级为 localmcp_info（移除旧别名，支持 status/stats/report_issue 与脱敏诊断），agent_list/dispatch/result 新增免密钥 sessionUrl 与 sessionUrlTemplate，search_files 新增默认大目录过滤 filterDirs（#15 Linux locate 截断回退与 #16 黑金 Favicon/图标），并校准全仓 30 个工具 strict schema、短句描述与文件写删防护",
+      "多智能体额度与会话自愈：新增三语智能体引擎与额度面板本地化，新增 Antigravity 本地直连与 DSH 官方/第三方（含 cc-switch 兼容）额度采集，修复 Antigravity ask_question 卡片、档位回退、急停、幽灵会话修复及 Codex/WorkBuddy SQLite 缓存保留，并实现大文件会话阶梯尾读与 Gzip 提速",
+      "隧道、探活与工程治理加固：本地 127.0.0.1/health 改用 node:http（agent: false）直连屏蔽代理环境变量干扰并放宽启动超时至 15s 附带日志尾行，修复 CF 命名隧道重连误清 http2 偏好与更新器并发下载取消，并引入 scripts/check.js 分层校验与五域动态读文档哨兵 .githooks 门禁"
     ],
     "en": [
-      "Web Workbench & code editor upgrade: 5-tier responsive layout, SQLite persistent session index with turn folding, magic-byte file sniffing, line-numbered live syntax-highlighted auto-indent editor, local secret-to-.env modal, and root portal with zero-redirect /remote/chat routing",
-      "Multi-agent & live control enhancements: added standard ACP Client adapter and shared per-minute layered quota rings, bottom live phase bar, single-slot stop button with remote cancel, Antigravity running-state & bidirectional model/effort sync fixes, and Codex custom Provider credential support",
-      "Windows UX & reliability fixes: added 5-mode Windows default shell selector with pwsh 7 detection hardening, fixed desktop GPU hover flicker and refined skill folder & community dialog buttons; fixed install.ps1 byte-stream parsing (#12), upgraded cross-spawn to 7.1.2 (#11), strengthened Cloudflare QUIC fallback (#8), and added portable in-place upgrade CI verification (#13)",
-      "Security & updater hardening: unified OAuth and /ui auth pages with content-hash cache busting, hardened update state machine with Zip Slip & fail-closed SHA-256 guards, and documented legacy Windows portable upgrades"
+      "Web Workbench & Desktop 64px Modular Grid: unified 64px modular sizing and >=13px font floor across the Web Workbench and desktop Connect/Settings/About views, added hover/scroll anti-jitter freeze, project-anchored ordering, inline session rename/copy, custom device icon crop/compression, macOS trilingual 3-menu bar, /assets/* migration, and a unified 404 page",
+      "MCP Tool Upgrade & Safety Guards: promoted self_update to localmcp_info (removed legacy alias; added status/stats/report_issue with secret redaction), added key-free sessionUrl and sessionUrlTemplate across agent tools, added default large-directory filtering (filterDirs) and Linux locate truncation fallback (#15) plus #16 black-gold favicons, and calibrated all 30 tool schemas with strict validation and destructive file guards",
+      "Multi-Agent Quotas & Session Self-Healing: added trilingual engine/quota localization plus direct Antigravity ConnectRPC and DSH official/third-party (cc-switch compatible) quota collection, fixed Antigravity ask_question cards, effort fallback, stop/cancel, ghost-shell healing with Codex/WorkBuddy SQLite preservation, and tiered tail reading with Gzip acceleration",
+      "Tunnel, Loopback Probe & Governance Hardening: switched 127.0.0.1/health probing to proxy-bypassing node:http (agent: false) with a 15s startup budget and server-log tail diagnostics, fixed CF named-tunnel http2 preference resets and concurrent update download cancellation, and introduced tiered .githooks 5-domain doc-read sentinel gates"
     ],
     "ja": [
-      "Web ワークベンチとコードエディタを大幅強化：5 段階レスポンシブ設計、SQLite 永続インデックスとターン自動折りたたみ、マジックバイト判定、行番号・リアルタイム構文ハイライト・自動インデント対応エディタ、チャット内の機密情報 .env 安全保存、ルートポータルと /remote/chat ゼロリダイレクト導線を追加",
-      "マルチエージェントとリアルタイム制御強化：標準 ACP Client アダプターと共有クォータ多層リングを導入、下部ステータスバー・単一スロット停止ボタンとリモート中断を追加し、Antigravity 実行状態誤判定とモデル/思考レベル双方向同期、Codex カスタム Provider 認証を修正",
-      "Windows 体験と安定性修正：Windows 既定シェル 5 モード選択と pwsh 7 検出を強化、デスクトップ GPU ちらつき修正とスキルフォルダ・コミュニティ UI を改善。install.ps1 のバイト配列解析修正（#12）、cross-spawn 7.1.2 更新（#11）、Cloudflare QUIC フォールバック強化（#8）、ポータブル版上書き更新 CI 検証（#13）を反映",
-      "セキュリティと更新基盤の強化：OAuth と /ui 認証ページ統一およびコンテンツハッシュによるキャッシュ無効化、更新ステートマシンと Zip Slip / SHA-256 保護を強化し、旧 Windows ポータブル版の移行手順を追記"
+      "Web ワークベンチとデスクトップ 64px モジュール統一：Web ワークベンチおよび設定/接続/概要ボタンを 64px モジュール格子・>=13px フォントへ統一し、左ペインのホバー/スクロール描画凍結、プロジェクト順アンカー、インライン改名・タイトルコピー、カスタムアイコン自動クロップ圧縮、macOS 3言語3メニュー、/assets/* 移行と統一 404 ページを追加",
+      "MCP ツール刷新と安全ガード：self_update を localmcp_info へ統合（旧エイリアス廃止、status/stats/report_issue 脱敏診断追加）、エージェント連携ツールへキー不要の sessionUrl / sessionUrlTemplate を追加し、search_files の巨大ディレクトリ既定除外（filterDirs）と #15 Linux locate 切り詰めフォールバック・#16 黒金 Favicon 対応および全 30 ツールの strict schema・破壊的操作保護を整備",
+      "マルチエージェント枠・セッション自己修復：3言語の対応ソフト・クォータ表示ローカライズに加え、Antigravity 直接取得および DSH 公式/サードパーティ（cc-switch 互換）枠収集を実装、Antigravity の ask_question・思考レベル・強制停止・ゴースト仮想殻修復と Codex/WorkBuddy SQLite 保持、大容量ログ段階末尾読込と Gzip 高速化を反映",
+      "トンネル・ヘルスチェック・ガバナンス強化：127.0.0.1/health 監視をプロキシバイパス型 node:http（agent: false）へ切り替え起動待機を 15s＋末尾ログ診断へ拡張、CF トンネル再接続時の http2 優先リセットと更新ダウンロード競合取消を修正し、5 領域動的 .githooks 読込センチネルを導入"
     ]
   },
   "downloads": {
-    "winSetup": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.7/LocalMCP-0.2.7-win-x64.msi",
-    "winPortable": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.7/LocalMCP-0.2.7-win-x64-portable.zip",
-    "macZip": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.7/LocalMCP-0.2.7-mac-arm64.zip",
-    "macDmg": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.7/LocalMCP-0.2.7-mac-arm64.dmg",
-    "checksums": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.7/SHA256SUMS.txt"
+    "winSetup": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.8/LocalMCP-0.2.8-win-x64.msi",
+    "winPortable": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.8/LocalMCP-0.2.8-win-x64-portable.zip",
+    "macZip": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.8/LocalMCP-0.2.8-mac-arm64.zip",
+    "macDmg": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.8/LocalMCP-0.2.8-mac-arm64.dmg",
+    "checksums": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.8/SHA256SUMS.txt"
   }
 }
