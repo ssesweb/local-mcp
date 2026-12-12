@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -29,6 +29,17 @@ const BRIDGE_PROVIDER_ID = "localmcp-coding-plan-cli";
  */
 export function generateZCodeSessionId() {
   return `session_${randomBytes(16).toString("hex")}`;
+}
+
+/**
+ * Compute ZCode's internal builtin config revision string (`zcode-builtin:<rev>:<sha256(resolvedPath)>`)
+ * required by `provider/updateAccountConfig`'s `basedOnZCodeBuiltinRevision` validation.
+ */
+export function computeZCodeBuiltinRevision(builtinPath, builtinDoc) {
+  const rev = Number(builtinDoc?.revision);
+  if (!builtinPath || !Number.isFinite(rev)) return "";
+  const pathHash = createHash("sha256").update(path.resolve(builtinPath)).digest("hex");
+  return `zcode-builtin:${rev}:${pathHash}`;
 }
 
 let cachedSqliteSync;
@@ -317,9 +328,50 @@ function resolveModelSelectionCandidate({ rawModel, codingProviderId, codingMode
   return null;
 }
 
+function lookupRecentZCodeDesktopModel(homeDir, preferredProviderId = "") {
+  if (!homeDir) return null;
+  const tasksDbPath = path.join(homeDir, ".zcode", "v2", "tasks-index.sqlite");
+  if (!existsSync(tasksDbPath)) return null;
+  const sqlite = getSqliteSync();
+  if (!sqlite?.DatabaseSync) return null;
+  let db = null;
+  try {
+    db = new sqlite.DatabaseSync(tasksDbPath, { readOnly: true });
+    const rows = db
+      .prepare(
+        "SELECT model, meta_json FROM tasks WHERE deleted = 0 AND model IS NOT NULL AND model != '' ORDER BY updated_at DESC LIMIT 16"
+      )
+      .all();
+    const matchPrefix = preferredProviderId ? `${preferredProviderId}/` : "";
+    for (const row of rows) {
+      const m = String(row.model || "").trim();
+      if (!m || m.startsWith(`${BRIDGE_PROVIDER_ID}/`)) continue;
+      if (matchPrefix && !m.startsWith(matchPrefix)) continue;
+      let thoughtLevel = "";
+      if (row.meta_json) {
+        try {
+          const parsed = JSON.parse(row.meta_json);
+          if (typeof parsed?.thoughtLevel === "string" && parsed.thoughtLevel.trim()) {
+            thoughtLevel = parsed.thoughtLevel.trim();
+          }
+        } catch {}
+      }
+      return { model: m, thoughtLevel };
+    }
+  } catch {
+    // Optional tasks-index lookup.
+  } finally {
+    if (db) {
+      try { db.close(); } catch {}
+    }
+  }
+  return null;
+}
+
 /**
- * Build a temporary personal provider config overlay that bridges plaintext BigModel/Z.ai Coding Plan
- * credentials from ~/.zcode/v2/config.json without mutating ~/.zcode/v2/provider_config.json.
+ * Build a temporary personal provider config overlay (for legacy CLI `-p`) or native account-provider
+ * runtime auth (for `app-server --stdio` via `provider/updateAccountConfig` + `interaction/requestProviderRuntimeHeaders`)
+ * without mutating `~/.zcode/v2/provider_config.json`.
  */
 export function buildZCodeOverlayConfig({
   rawModel = "",
@@ -328,6 +380,8 @@ export function buildZCodeOverlayConfig({
   home,
   personalDoc,
   builtinDoc,
+  builtinPath = "",
+  preferNativeAccountAuth = false,
 } = {}) {
   const basePersonalDoc =
     personalDoc && typeof personalDoc === "object"
@@ -352,7 +406,15 @@ export function buildZCodeOverlayConfig({
   );
 
   const bridge = existingCodingRule ? null : readBigModelCodingPlanBridge(home, builtinDoc);
-  const codingProviderId = existingCodingRule ? String(existingCodingRule.providerId) : bridge?.providerId || "";
+  const builtinRevision =
+    preferNativeAccountAuth && bridge ? computeZCodeBuiltinRevision(builtinPath, builtinDoc) : "";
+  const useNativeAccountProvider = Boolean(preferNativeAccountAuth && bridge && builtinRevision);
+
+  const codingProviderId = existingCodingRule
+    ? String(existingCodingRule.providerId)
+    : useNativeAccountProvider
+    ? bridge.desktopProviderId
+    : bridge?.providerId || "";
   const desktopProviderId = existingCodingRule
     ? existingCodingRule.templateId === "zai-api"
       ? "account:zai-individual-coding-plan"
@@ -365,8 +427,30 @@ export function buildZCodeOverlayConfig({
   let nextRules = existingRules;
   let nextOrder = existingOrder;
   let mutated = false;
+  let accountAuth = null;
 
-  if (bridge) {
+  if (useNativeAccountProvider && bridge) {
+    accountAuth = {
+      providerId: bridge.desktopProviderId,
+      apiKey: bridge.apiKey,
+      updateParams: {
+        revision: `localmcp-account-${Date.now()}`,
+        basedOnZCodeBuiltinRevision: builtinRevision,
+        providers: {
+          [bridge.desktopProviderId]: {
+            access: { type: "zhipu-account", entitled: true },
+          },
+        },
+        states: {
+          [bridge.desktopProviderId]: {
+            availability: "available",
+            entitled: true,
+            current: true,
+          },
+        },
+      },
+    };
+  } else if (bridge) {
     nextRules = [
       ...existingRules.filter((r) => r?.providerId !== bridge.providerId),
       {
@@ -388,6 +472,7 @@ export function buildZCodeOverlayConfig({
     mutated = true;
   }
 
+  let effectiveEffort = String(preferredEffort || "").trim();
   let selection =
     resolveModelSelectionCandidate({
       rawModel,
@@ -427,6 +512,21 @@ export function buildZCodeOverlayConfig({
   }
 
   if (!selection && codingProviderId) {
+    const recentDesktop = lookupRecentZCodeDesktopModel(home, desktopProviderId || codingProviderId);
+    if (recentDesktop?.model) {
+      selection = resolveModelSelectionCandidate({
+        rawModel: recentDesktop.model,
+        codingProviderId,
+        codingModelIds,
+        providerRules: nextRules,
+      });
+      if (selection && !effectiveEffort && recentDesktop.thoughtLevel) {
+        effectiveEffort = recentDesktop.thoughtLevel;
+      }
+    }
+  }
+
+  if (!selection && codingProviderId) {
     const settingDoc = readJsonFileSafe(path.join(home, ".zcode", "v2", "setting.json"));
     const selectedBigModelKey = String(settingDoc?.modelProviderFamilySelectedKeys?.bigmodel || "");
     if (!settingDoc || selectedBigModelKey.includes("bigmodel-coding-plan") || bridge || existingCodingRule) {
@@ -441,7 +541,7 @@ export function buildZCodeOverlayConfig({
   }
 
   if (selection) {
-    selection = attachDefaultReasoningLevel(selection, { builtinDoc, preferredEffort });
+    selection = attachDefaultReasoningLevel(selection, { builtinDoc, preferredEffort: effectiveEffort });
   }
 
   const desktopModel = selection
@@ -450,8 +550,26 @@ export function buildZCodeOverlayConfig({
       : `${selection.providerId}/${selection.modelId}`
     : "";
 
+  if (useNativeAccountProvider) {
+    return {
+      overlayDoc: null,
+      modelSelection: selection,
+      desktopModel,
+      bridgedCodingPlan: false,
+      nativeAccountAuth: true,
+      accountAuth,
+    };
+  }
+
   if (!mutated && !selection) {
-    return { overlayDoc: null, modelSelection: null, desktopModel: "", bridgedCodingPlan: false };
+    return {
+      overlayDoc: null,
+      modelSelection: null,
+      desktopModel: "",
+      bridgedCodingPlan: false,
+      nativeAccountAuth: false,
+      accountAuth: null,
+    };
   }
 
   const overlayDoc = {
@@ -476,12 +594,15 @@ export function buildZCodeOverlayConfig({
     modelSelection: selection,
     desktopModel,
     bridgedCodingPlan: Boolean(bridge),
+    nativeAccountAuth: false,
+    accountAuth: null,
   };
 }
 
 /**
  * Prepare ZCode runtime environment variables (`ZCODE_BUILTIN_PROVIDER_CONFIG_FILE` and
- * `ZCODE_PERSONAL_PROVIDER_CONFIG_FILE`) plus resolved `modelSelection` and temp-file cleanup callback.
+ * `ZCODE_PERSONAL_PROVIDER_CONFIG_FILE`) plus resolved `modelSelection`, native `accountAuth`
+ * (when running over `app-server --stdio`), and temp-file cleanup callback.
  */
 export function prepareZCodeCliRuntime({
   bin,
@@ -490,6 +611,7 @@ export function prepareZCodeCliRuntime({
   model = "",
   sessionModel = "",
   preferredEffort = "",
+  preferNativeAccountAuth = false,
   skipOverlay = false,
 } = {}) {
   const isNodeBundle = /\.(?:cjs|mjs|js)$/i.test(String(bin || ""));
@@ -500,6 +622,7 @@ export function prepareZCodeCliRuntime({
       usesConfigModelSelection: isNodeBundle,
       modelSelection: null,
       desktopModel: "",
+      accountAuth: null,
       cleanup: () => {},
     };
   }
@@ -523,6 +646,7 @@ export function prepareZCodeCliRuntime({
       usesConfigModelSelection: isNodeBundle,
       modelSelection: null,
       desktopModel: "",
+      accountAuth: null,
       cleanup: () => {},
     };
   }
@@ -531,6 +655,7 @@ export function prepareZCodeCliRuntime({
   let tempOverlayPath = "";
   let modelSelection = null;
   let desktopModel = "";
+  let accountAuth = null;
 
   const built = buildZCodeOverlayConfig({
     rawModel: model,
@@ -539,17 +664,25 @@ export function prepareZCodeCliRuntime({
     home: effectiveHome,
     personalDoc,
     builtinDoc,
+    builtinPath,
+    preferNativeAccountAuth,
   });
   if (built) {
     modelSelection = built.modelSelection || null;
     desktopModel = built.desktopModel || "";
-    if (built.overlayDoc) {
+    accountAuth = built.accountAuth || null;
+    const docToWrite =
+      built.overlayDoc ||
+      (!targetPersonalPath && built.nativeAccountAuth
+        ? { schemaVersion: 1, config: { providerOrder: [], providerConfigRules: { providerRules: [] }, modelConfigRules: {} } }
+        : null);
+    if (docToWrite) {
       try {
         const runtimeDir = path.join(effectiveHome, ".local-mcp", "runtime");
         mkdirSync(runtimeDir, { recursive: true, mode: 0o700 });
         const suffix = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
         tempOverlayPath = path.join(runtimeDir, `zcode-provider-config-${suffix}.json`);
-        writeFileSync(tempOverlayPath, JSON.stringify(built.overlayDoc, null, 2), { encoding: "utf8", mode: 0o600 });
+        writeFileSync(tempOverlayPath, JSON.stringify(docToWrite, null, 2), { encoding: "utf8", mode: 0o600 });
         targetPersonalPath = tempOverlayPath;
       } catch {
         tempOverlayPath = "";
@@ -577,6 +710,7 @@ export function prepareZCodeCliRuntime({
       usesConfigModelSelection: true,
       modelSelection,
       desktopModel,
+      accountAuth,
       cleanup,
     };
   }
@@ -587,6 +721,7 @@ export function prepareZCodeCliRuntime({
     usesConfigModelSelection: isNodeBundle,
     modelSelection,
     desktopModel,
+    accountAuth: null,
     cleanup: () => {},
   };
 }
@@ -614,13 +749,34 @@ export function lookupZCodeSessionMeta(homeDir = os.homedir(), sessionId = "") {
           .prepare("SELECT id, directory, path, title, time_created, time_updated, last_outcome FROM session WHERE id = ?")
           .get(sid) || null;
       const msgRows = db
-        .prepare("SELECT data FROM message WHERE session_id = ? ORDER BY sequence DESC LIMIT 6")
+        .prepare("SELECT data FROM message WHERE session_id = ? ORDER BY sequence DESC LIMIT 10")
         .all(sid);
       for (const mr of msgRows) {
         try {
           const m = JSON.parse(mr.data || "{}");
-          const pid = String(m?.providerId || m?.providerID || m?.model?.providerId || m?.model?.providerID || "").trim();
-          const mid = String(m?.modelId || m?.modelID || m?.model?.modelId || m?.model?.modelID || "").trim();
+          if (
+            m?.metadata?.visibility === "model-only" ||
+            m?.semantics?.kind === "timeline_event" ||
+            m?.semantics?.kind === "system_reminder"
+          ) {
+            continue;
+          }
+          const pid = String(
+            m?.providerId ||
+              m?.providerID ||
+              m?.modelSelection?.providerId ||
+              m?.model?.providerId ||
+              m?.model?.providerID ||
+              ""
+          ).trim();
+          const mid = String(
+            m?.modelId ||
+              m?.modelID ||
+              m?.modelSelection?.modelId ||
+              m?.model?.modelId ||
+              m?.model?.modelID ||
+              ""
+          ).trim();
           if (pid && mid) {
             msgModel = `${pid}/${mid}`;
             break;
@@ -882,10 +1038,28 @@ function extractAssistantTextFromMessages(messages, ignoreMessageIds = new Set()
   return "";
 }
 
-function buildServerRequestResponse(msg) {
+function buildServerRequestResponse(msg, accountAuth = null) {
   const method = String(msg?.method || "");
   if (method === "session/requestRuntimePreferences") {
     return { id: msg.id, result: { nativeSearchEnhancementsEnabled: false } };
+  }
+  if (method === "interaction/requestProviderRuntimeHeaders") {
+    if (accountAuth?.apiKey) {
+      return {
+        id: msg.id,
+        result: {
+          headersApplied: true,
+          requestAuth: { apiKey: accountAuth.apiKey },
+        },
+      };
+    }
+    return {
+      id: msg.id,
+      result: {
+        headersApplied: false,
+        errorMessage: "No runtime API key configured for ZCode account provider",
+      },
+    };
   }
   if (method === "subagents/readRuntimeConfig") {
     return { id: msg.id, result: { kind: "built-in-fallback" } };
@@ -908,6 +1082,15 @@ function buildServerRequestResponse(msg) {
   };
 }
 
+function sameModelSelection(a, b) {
+  if (!a || !b) return false;
+  return (
+    String(a.providerId || "") === String(b.providerId || "") &&
+    String(a.modelId || "") === String(b.modelId || "") &&
+    String(a.options?.reasoningLevel || "") === String(b.options?.reasoningLevel || "")
+  );
+}
+
 /**
  * Execute a single ZCode create-or-resume turn over `zcode.cjs app-server --stdio` (NDJSON RPC).
  * Returns the spawned child immediately while driving the protocol session asynchronously and
@@ -924,6 +1107,7 @@ export function runZCodeAppServerTurn({
   prompt = "",
   modelSelection = null,
   desktopModel = "",
+  accountAuth = null,
   title = "",
   mode = "",
   surface = "desktop",
@@ -1034,7 +1218,7 @@ export function runZCodeAppServerTurn({
 
     // 1. Server-to-client RPC request (must answer promptly or server blocks)
     if ("id" in msg && "method" in msg) {
-      sendWire(buildServerRequestResponse(msg));
+      sendWire(buildServerRequestResponse(msg, accountAuth));
       return;
     }
 
@@ -1262,6 +1446,9 @@ export function runZCodeAppServerTurn({
     }
 
     try {
+      if (accountAuth?.updateParams) {
+        await rpc("provider/updateAccountConfig", accountAuth.updateParams);
+      }
       if (activeSessionId) {
         const resumed = await rpc("session/resume", {
           sessionId: activeSessionId,
@@ -1277,7 +1464,8 @@ export function runZCodeAppServerTurn({
             if (id) preExistingAssistantIds.add(id);
           }
         }
-        if (modelSelection) {
+        const restoredModel = resumed?.session?.model || resumed?.settings?.model?.current || null;
+        if (modelSelection && !sameModelSelection(restoredModel, modelSelection)) {
           await rpc("session/setModel", {
             sessionId: activeSessionId,
             model: modelSelection,

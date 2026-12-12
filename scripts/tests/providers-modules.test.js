@@ -58,8 +58,9 @@ import {
   supportsZCodeAppServer,
   syncZCodeTasksIndex,
 } from "../../src/agents/providers/zcode.js";
-import { shouldInjectElectronRunAsNode } from "../../src/agents/process-utils.js";
+import { resolveElectronNodeExecPath, shouldInjectElectronRunAsNode } from "../../src/agents/process-utils.js";
 import { createAgentHub } from "../../src/agents/hub.js";
+import { scanZCodeSessions } from "../../src/ui/sessions/zcode.js";
 import {
   decodeBase64Url,
   encodeBase64Url,
@@ -617,11 +618,41 @@ test("Antigravity cancel calls CancelCascadeInvocation via Connect-RPC, falls ba
   assert.equal(agentApiCalls.length, 0);
 });
 
-test("shouldInjectElectronRunAsNode detects Electron runtime and LocalMCP executable across platforms", () => {
+test("shouldInjectElectronRunAsNode and resolveElectronNodeExecPath handle macOS LSUIElement Helper and Windows", () => {
   assert.equal(shouldInjectElectronRunAsNode("/Applications/LocalMCP.app/Contents/MacOS/LocalMCP", {}), true);
+  assert.equal(
+    shouldInjectElectronRunAsNode(
+      "/Applications/LocalMCP.app/Contents/Frameworks/LocalMCP Helper.app/Contents/MacOS/LocalMCP Helper",
+      {}
+    ),
+    true
+  );
   assert.equal(shouldInjectElectronRunAsNode("C:\\Users\\demo\\AppData\\Local\\Programs\\LocalMCP\\LocalMCP.exe", {}), true);
   assert.equal(shouldInjectElectronRunAsNode("/usr/local/bin/node", { electron: "45.6.0" }), true);
   assert.equal(shouldInjectElectronRunAsNode("/opt/homebrew/bin/node", { node: "26.3.0" }), false);
+
+  const helperBin = "/Applications/LocalMCP.app/Contents/Frameworks/LocalMCP Helper.app/Contents/MacOS/LocalMCP Helper";
+  assert.equal(
+    resolveElectronNodeExecPath("/Applications/LocalMCP.app/Contents/MacOS/LocalMCP", {
+      platform: "darwin",
+      existsSyncFn: (p) => p === helperBin,
+    }),
+    helperBin
+  );
+  assert.equal(
+    resolveElectronNodeExecPath(helperBin, {
+      platform: "darwin",
+      existsSyncFn: () => true,
+    }),
+    helperBin
+  );
+  assert.equal(
+    resolveElectronNodeExecPath("C:\\LocalMCP\\LocalMCP.exe", {
+      platform: "win32",
+      existsSyncFn: () => true,
+    }),
+    "C:\\LocalMCP\\LocalMCP.exe"
+  );
 });
 
 test("ZCode app-server overlay bridging, SQLite session lookup, tasks-index sync, and hub E2E dispatch/resume", async (t) => {
@@ -699,12 +730,35 @@ test("ZCode app-server overlay bridging, SQLite session lookup, tasks-index sync
     })
   );
 
-  // Verify overlay bridging selects highest revision, maps sessionModel, sets 0o600, and leaves original untouched
+  // Verify native account-provider mode avoids writing API keys to disk and uses real account:* providerId
+  const nativePrepared = prepareZCodeCliRuntime({
+    bin: path.join(root, "zcode-app-server.cjs"),
+    home,
+    baseEnv: {},
+    sessionModel: "account:bigmodel-individual-coding-plan/GLM-5.3-Flash",
+    preferNativeAccountAuth: true,
+  });
+  assert.equal(nativePrepared.hasCustomEnv, true);
+  assert.equal(nativePrepared.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE, builtinRev52);
+  assert.equal(nativePrepared.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE, providerCfgPath);
+  assert.deepEqual(nativePrepared.modelSelection, {
+    providerId: "account:bigmodel-individual-coding-plan",
+    modelId: "GLM-5.3-Flash",
+    options: { reasoningLevel: "low" },
+  });
+  assert.equal(nativePrepared.desktopModel, "account:bigmodel-individual-coding-plan/GLM-5.3-Flash");
+  assert.equal(nativePrepared.accountAuth?.providerId, "account:bigmodel-individual-coding-plan");
+  assert.equal(nativePrepared.accountAuth?.apiKey, "test-coding-plan-plaintext-key-1234567890abcdef");
+  assert.match(nativePrepared.accountAuth?.updateParams?.basedOnZCodeBuiltinRevision || "", /^zcode-builtin:52:[a-f0-9]{64}$/);
+  nativePrepared.cleanup();
+
+  // Verify legacy CLI overlay mode still builds 0o600 temp overlay without touching original provider_config.json
   const prepared = prepareZCodeCliRuntime({
     bin: path.join(root, "zcode-app-server.cjs"),
     home,
     baseEnv: {},
     sessionModel: "account:bigmodel-individual-coding-plan/GLM-5.3-Flash",
+    preferNativeAccountAuth: false,
   });
   assert.equal(prepared.hasCustomEnv, true);
   assert.equal(prepared.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE, builtinRev52);
@@ -761,7 +815,45 @@ test("ZCode app-server overlay bridging, SQLite session lookup, tasks-index sync
     cliDb
       .prepare("INSERT INTO session (id, project_id, slug, directory, path, title, version, time_created, time_updated, last_outcome) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
       .run(existingSid, "proj_draft", existingSid, draftDir, draftDir, "hi", "0.17.0", 1700000000000, 1700000001000, "completed");
+    cliDb
+      .prepare("INSERT INTO message (id, session_id, sequence, data) VALUES (?, ?, ?, ?)")
+      .run(
+        "m_timeline",
+        existingSid,
+        0,
+        JSON.stringify({ role: "assistant", providerId: "localmcp-coding-plan-cli", modelId: "GLM-5.4", semantics: { origin: "system", kind: "timeline_event" } })
+      );
+    cliDb
+      .prepare("INSERT INTO part (id, message_id, session_id, sequence, data) VALUES (?, ?, ?, ?, ?)")
+      .run("p_timeline", "m_timeline", existingSid, 0, JSON.stringify({ type: "timeline", timelineType: "model_change" }));
+    cliDb
+      .prepare("INSERT INTO message (id, session_id, sequence, data) VALUES (?, ?, ?, ?)")
+      .run(
+        "m_hidden",
+        existingSid,
+        1,
+        JSON.stringify({ role: "user", metadata: { source: "agent_listing_delta", visibility: "model-only" }, semantics: { origin: "agent_runtime", kind: "system_reminder", uiVisibility: "hidden" } })
+      );
+    cliDb
+      .prepare("INSERT INTO part (id, message_id, session_id, sequence, data) VALUES (?, ?, ?, ?, ?)")
+      .run("p_hidden", "m_hidden", existingSid, 0, JSON.stringify({ type: "text", text: "Available agent types for the Agent tool: hidden" }));
+    cliDb
+      .prepare("INSERT INTO message (id, session_id, sequence, data) VALUES (?, ?, ?, ?)")
+      .run(
+        "m_real",
+        existingSid,
+        2,
+        JSON.stringify({ role: "assistant", providerId: "account:bigmodel-individual-coding-plan", modelId: "GLM-5.3-Flash", time: { created: 1700000001000 } })
+      );
+    cliDb
+      .prepare("INSERT INTO part (id, message_id, session_id, sequence, data) VALUES (?, ?, ?, ?, ?)")
+      .run("p_real", "m_real", existingSid, 0, JSON.stringify({ type: "text", text: "Hello from ZCode 0.17" }));
     cliDb.close();
+
+    const scannedDetails = scanZCodeSessions(home, `zcode:${existingSid}`, { inboxRoot: "" });
+    assert.equal(scannedDetails[0]?.preview, "Hello from ZCode 0.17");
+    assert.equal(scannedDetails[0]?.usage?.model, "GLM-5.3-Flash");
+    assert.ok(!JSON.stringify(scannedDetails[0]?.timeline || []).includes("Available agent types"));
 
     const tasksDb = new DatabaseSync(path.join(v2Dir, "tasks-index.sqlite"));
     tasksDb.exec(`
@@ -816,6 +908,8 @@ test("ZCode app-server overlay bridging, SQLite session lookup, tasks-index sync
       "let buf = '';",
       "let waitingPrefId = null;",
       "let pendingCreateOrResume = null;",
+      "let waitingAuthId = null;",
+      "let pendingSend = null;",
       "const write = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');",
       "process.stdin.setEncoding('utf8');",
       "process.stdin.on('data', (chunk) => {",
@@ -830,13 +924,25 @@ test("ZCode app-server overlay bridging, SQLite session lookup, tasks-index sync
       "      const req = pendingCreateOrResume;",
       "      waitingPrefId = null; pendingCreateOrResume = null;",
       "      if (req.method === 'session/create') {",
-      "        write({ id: req.id, result: { session: { sessionId: req.params.sessionId || 'session_0123456789abcdef0123456789abcdef', workspace: req.params.workspace }, messages: [] } });",
+      "        write({ id: req.id, result: { session: { sessionId: req.params.sessionId || 'session_0123456789abcdef0123456789abcdef', workspace: req.params.workspace, model: req.params.model }, messages: [] } });",
       "      } else {",
-      "        write({ id: req.id, result: { session: { sessionId: req.params.sessionId, workspace: req.params.workspace }, messages: [] } });",
+      "        write({ id: req.id, result: { session: { sessionId: req.params.sessionId, workspace: req.params.workspace, model: { providerId: 'account:bigmodel-individual-coding-plan', modelId: 'GLM-5.3-Flash', options: { reasoningLevel: 'low' } } }, messages: [] } });",
       "      }",
       "      continue;",
       "    }",
-      "    if (msg.method === 'session/create' || msg.method === 'session/resume') {",
+      "    if (waitingAuthId && msg.id === waitingAuthId && msg.result) {",
+      "      const req = pendingSend;",
+      "      waitingAuthId = null; pendingSend = null;",
+      "      const okKey = Boolean(msg.result.headersApplied && msg.result.requestAuth?.apiKey);",
+      "      const reply = (okKey ? 'ZCode reply [' : 'ERR [') + (req.params.modelSelection?.providerId || 'none') + '/' + (req.params.modelSelection?.modelId || 'none') + ']: ' + req.params.content.split('\\n').pop();",
+      "      write({ method: 'session/event', params: { type: 'part.delta', payload: { messageId: 'm1', partId: 'p1', field: 'text', delta: reply } } });",
+      "      write({ method: 'session/event', params: { type: 'turn.completed', payload: { response: reply, tokenCount: 12, toolCallCount: 0, duration: 50 } } });",
+      "      write({ method: 'state.updated', params: { type: 'state.updated', scope: 'session', sessionId: req.params.sessionId, revision: 3, reason: 'prompt_completed', patch: { status: 'idle' } } });",
+      "      continue;",
+      "    }",
+      "    if (msg.method === 'provider/updateAccountConfig') {",
+      "      write({ id: msg.id, result: { receivedRevision: msg.params.revision, providerCount: Object.keys(msg.params.providers || {}).length, status: 'received' } });",
+      "    } else if (msg.method === 'session/create' || msg.method === 'session/resume') {",
       "      waitingPrefId = 'srv-pref-' + msg.id;",
       "      pendingCreateOrResume = msg;",
       "      write({ id: waitingPrefId, method: 'session/requestRuntimePreferences', params: { sessionId: msg.params.sessionId || 'new', scope: 'runtime-materialization' } });",
@@ -846,10 +952,9 @@ test("ZCode app-server overlay bridging, SQLite session lookup, tasks-index sync
       "      write({ id: msg.id, result: { sessionId: msg.params.sessionId, eventSeq: 0, events: [] } });",
       "    } else if (msg.method === 'session/send') {",
       "      write({ id: msg.id, result: { accepted: true, sessionId: msg.params.sessionId, stateRevision: 2 } });",
-      "      const reply = 'ZCode reply [' + (msg.params.modelSelection?.modelId || 'none') + ']: ' + msg.params.content.split('\\n').pop();",
-      "      write({ method: 'session/event', params: { type: 'part.delta', payload: { messageId: 'm1', partId: 'p1', field: 'text', delta: reply } } });",
-      "      write({ method: 'session/event', params: { type: 'turn.completed', payload: { response: reply, tokenCount: 12, toolCallCount: 0, duration: 50 } } });",
-      "      write({ method: 'state.updated', params: { type: 'state.updated', scope: 'session', sessionId: msg.params.sessionId, revision: 3, reason: 'prompt_completed', patch: { status: 'idle' } } });",
+      "      waitingAuthId = 'srv-auth-' + msg.id;",
+      "      pendingSend = msg;",
+      "      write({ id: waitingAuthId, method: 'interaction/requestProviderRuntimeHeaders', params: { requestId: 'r1', sessionId: msg.params.sessionId, workspace: { workspaceKey: '/', workspacePath: '/' }, modelSelection: msg.params.modelSelection, providerId: msg.params.modelSelection?.providerId, reason: 'model_request' } });",
       "    } else if (msg.method === 'session/close') {",
       "      write({ id: msg.id, result: { closed: true } });",
       "    }",
@@ -889,43 +994,45 @@ test("ZCode app-server overlay bridging, SQLite session lookup, tasks-index sync
     assert.equal(entry.transport, "zcode_cli");
   }
 
-  // 5. New session dispatch via app-server --stdio
+  // 5. New session dispatch via app-server --stdio inherits recent Desktop model (GLM-5.3-Flash) with native account provider
   const created = await hub.dispatchTask({ engine: "zcode", prompt: "hi new", cwd: projDir, wait_seconds: 5 });
   assert.equal(created.transport, "zcode_cli");
   assert.equal(created.task.status, "completed");
   assert.match(created.task.sessionId, /^session_[0-9a-f]{32}$/);
-  assert.equal(created.task.result.summary, "ZCode reply [GLM-5.4]: hi new");
+  assert.equal(
+    created.task.result.summary,
+    `ZCode reply [account:bigmodel-individual-coding-plan/${DatabaseSync ? "GLM-5.3-Flash" : "GLM-5.4"}]: hi new`
+  );
 
-  // 6. Existing draft session dispatch WITHOUT cwd auto-resolves draftDir + GLM-5.3-Flash from SQLite
+  // 6. Existing draft session dispatch WITHOUT cwd auto-resolves draftDir + native account:bigmodel-individual-coding-plan
   if (DatabaseSync) {
     const resumed = await hub.dispatchTask({ target: `zcode:${existingSid}`, prompt: "hi draft", wait_seconds: 5 });
     assert.equal(resumed.transport, "zcode_cli");
     assert.equal(resumed.cwd, draftDir);
     assert.equal(resumed.task.status, "completed");
     assert.equal(resumed.task.sessionId, existingSid);
-    assert.equal(resumed.task.result.summary, "ZCode reply [GLM-5.3-Flash]: hi draft");
+    assert.equal(resumed.task.result.summary, "ZCode reply [account:bigmodel-individual-coding-plan/GLM-5.3-Flash]: hi draft");
 
     const logRows = readFileSync(rpcLogPath, "utf8")
       .trim()
       .split(/\r?\n/)
       .map((l) => JSON.parse(l));
+    const acctCall = logRows.find((r) => r.msg.method === "provider/updateAccountConfig");
+    assert.ok(acctCall, "provider/updateAccountConfig should be sent before session/create or session/resume");
+    assert.equal(acctCall.msg.params.states["account:bigmodel-individual-coding-plan"].current, true);
     const resumeCall = logRows.find((r) => r.msg.method === "session/resume");
     assert.equal(resumeCall.msg.params.workspace.workspacePath, draftDir);
     assert.equal(resumeCall.hasBuiltin, true);
     assert.equal(resumeCall.hasPersonal, true);
+    // Restored model already matched native account selection -> no redundant session/setModel
     const setModelCall = logRows.find((r) => r.msg.method === "session/setModel");
-    assert.equal(setModelCall.msg.params.persistAsWorkspaceLastUsed, false);
-    assert.deepEqual(setModelCall.msg.params.model, {
-      providerId: "localmcp-coding-plan-cli",
-      modelId: "GLM-5.3-Flash",
-      options: { reasoningLevel: "low" },
-    });
+    assert.equal(setModelCall, undefined);
 
-    // Verify tasks-index.sqlite has the new session bound to proj-uuid-1 AND preserved Desktop model on existing session
+    // Verify tasks-index.sqlite has the new session bound to proj-uuid-1 AND native account model on both
     const verifyDb = new DatabaseSync(path.join(v2Dir, "tasks-index.sqlite"), { readOnly: true });
     const newRow = verifyDb.prepare("SELECT task_id, project_id, model, task_status FROM tasks WHERE task_id = ?").get(created.task.sessionId);
     assert.equal(newRow.project_id, "proj-uuid-1");
-    assert.equal(newRow.model, "account:bigmodel-individual-coding-plan/GLM-5.4");
+    assert.equal(newRow.model, "account:bigmodel-individual-coding-plan/GLM-5.3-Flash");
     assert.equal(newRow.task_status, "completed");
     const oldRow = verifyDb.prepare("SELECT model, task_status, searchable_text FROM tasks WHERE task_id = ?").get(existingSid);
     assert.equal(oldRow.model, "account:bigmodel-individual-coding-plan/GLM-5.3-Flash");

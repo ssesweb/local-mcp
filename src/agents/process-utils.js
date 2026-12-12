@@ -130,7 +130,32 @@ function resolveNodeEntryFromNpmCmdShim(cmdPath, binName) {
  * to avoid launching a second Electron GUI instance that exits on the single-instance lock.
  */
 export function shouldInjectElectronRunAsNode(execPath = process.execPath, versions = process.versions) {
-  return Boolean(versions?.electron || /\bLocalMCP(?:\.exe)?$/i.test(String(execPath || "")));
+  return Boolean(versions?.electron || /\bLocalMCP(?:\s+Helper)?(?:\.exe)?$/i.test(String(execPath || "")));
+}
+
+/**
+ * Resolve a macOS Electron main app binary (`.../<App>.app/Contents/MacOS/<App>`) to its
+ * bundled `LSUIElement=true` Helper binary so background Node child processes (and any
+ * workers they spawn via `process.execPath`) never flash bouncing `exec` icons in the Dock.
+ */
+export function resolveElectronNodeExecPath(
+  execPath = process.execPath,
+  { platform = PLATFORM, existsSyncFn = existsSync } = {}
+) {
+  const raw = String(execPath || "").trim();
+  if (!raw || platform !== "darwin") return raw;
+  const m = raw.match(/^(.*\/[^/]+\.app)\/Contents\/MacOS\/([^/]+)$/);
+  if (!m) return raw;
+  const [, appBundle, binName] = m;
+  if (/Helper$/i.test(binName)) return raw;
+  const helperCandidates = [
+    path.join(appBundle, "Contents", "Frameworks", `${binName} Helper.app`, "Contents", "MacOS", `${binName} Helper`),
+    path.join(appBundle, "Contents", "Frameworks", "Electron Helper.app", "Contents", "MacOS", "Electron Helper"),
+  ];
+  for (const candidate of helperCandidates) {
+    if (existsSyncFn(candidate)) return candidate;
+  }
+  return raw;
 }
 
 /**
@@ -138,15 +163,17 @@ export function shouldInjectElectronRunAsNode(execPath = process.execPath, versi
  */
 export function resolveCliInvocation(bin, args = [], baseEnv = childEnvironment()) {
   const env = { ...baseEnv, FORCE_COLOR: "0" };
-  const electronNodeEnv = shouldInjectElectronRunAsNode() ? { ...env, ELECTRON_RUN_AS_NODE: "1" } : env;
+  const needsElectronNode = shouldInjectElectronRunAsNode();
+  const nodeExec = needsElectronNode ? resolveElectronNodeExecPath() : process.execPath;
+  const electronNodeEnv = needsElectronNode ? { ...env, ELECTRON_RUN_AS_NODE: "1" } : env;
   if (/\.(?:cjs|mjs|js)$/i.test(bin)) {
-    return { bin: process.execPath, args: [bin, ...args], env: electronNodeEnv };
+    return { bin: nodeExec, args: [bin, ...args], env: electronNodeEnv };
   }
   if (PLATFORM === "win32" && /\.(cmd|bat)$/i.test(bin)) {
     const name = path.basename(bin, path.extname(bin)).toLowerCase();
     const nodeEntry = resolveNodeEntryFromNpmCmdShim(bin, name);
     if (nodeEntry) {
-      return { bin: process.execPath, args: [nodeEntry, ...args], env: electronNodeEnv };
+      return { bin: nodeExec, args: [nodeEntry, ...args], env: electronNodeEnv };
     }
     if (name === "dsh") {
       const binDir = path.dirname(bin);

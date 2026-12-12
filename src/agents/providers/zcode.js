@@ -239,15 +239,16 @@ export function createZCodeAdapter({
       if (!bin) throw new Error("ZCode runtime is not installed and no ZCode window is open.");
       await guardMacAppQuarantine({ engine: "zcode", bin, checkQuarantine, allowCuaFallback: false });
       const desktopExe = typeof findBinOverride === "function" ? "" : findBundledAppExecutable("zcode", { home: effectiveHome, env: effectiveEnv });
+      const useAppServer = typeof spawnCliOverride !== "function" && supportsZCodeAppServer(bin);
       const cliRuntime = prepareZCodeCliRuntime({
         bin,
         home: effectiveHome,
         baseEnv: effectiveEnv,
         model,
         preferredEffort: effort,
+        preferNativeAccountAuth: useAppServer,
         skipOverlay: typeof findBinOverride === "function" && !homeDirOverride && !envOverride,
       });
-      const useAppServer = typeof spawnCliOverride !== "function" && supportsZCodeAppServer(bin);
       if (useAppServer) {
         const effectiveCwd = targetCwd || cwd || process.cwd();
         const newSessionId = generateZCodeSessionId();
@@ -261,6 +262,7 @@ export function createZCodeAdapter({
           prompt,
           modelSelection: cliRuntime.modelSelection,
           desktopModel: cliRuntime.desktopModel,
+          accountAuth: cliRuntime.accountAuth,
           title,
           surface: !headless && (desktopExe || winState.get().detected) ? "desktop" : "",
           taskId,
@@ -375,6 +377,7 @@ export function createZCodeAdapter({
       const desktopExe = typeof findBinOverride === "function" ? "" : findBundledAppExecutable("zcode", { home: effectiveHome, env: effectiveEnv });
       const sessionMeta = targetId ? lookupZCodeSessionMeta(effectiveHome, targetId) : null;
       const effectiveCwd = sessionMeta?.workspacePath || cwd || "";
+      const useAppServer = typeof spawnCliOverride !== "function" && supportsZCodeAppServer(bin);
       const cliRuntime = prepareZCodeCliRuntime({
         bin,
         home: effectiveHome,
@@ -382,9 +385,9 @@ export function createZCodeAdapter({
         model,
         sessionModel: sessionMeta?.model || "",
         preferredEffort: effort || sessionMeta?.thoughtLevel || "",
+        preferNativeAccountAuth: useAppServer,
         skipOverlay: typeof findBinOverride === "function" && !homeDirOverride && !envOverride,
       });
-      const useAppServer = typeof spawnCliOverride !== "function" && supportsZCodeAppServer(bin);
       if (useAppServer) {
         const child = runZCodeAppServerTurn({
           bin,
@@ -396,6 +399,7 @@ export function createZCodeAdapter({
           prompt: message,
           modelSelection: cliRuntime.modelSelection,
           desktopModel: cliRuntime.desktopModel,
+          accountAuth: cliRuntime.accountAuth,
           title: title || sessionMeta?.title || "",
           mode: sessionMeta?.mode || "",
           surface: desktopExe || winState.get().detected ? "desktop" : "",

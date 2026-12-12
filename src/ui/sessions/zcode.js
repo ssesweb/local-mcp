@@ -15,6 +15,17 @@ import {
   withSummaryCache,
 } from "./io-cache.js";
 
+function isHiddenZCodeMessage(m) {
+  return Boolean(
+    m?.metadata?.runtimeMessage ||
+      m?.visibility === "model-only" ||
+      m?.metadata?.visibility === "model-only" ||
+      m?.semantics?.uiVisibility === "hidden" ||
+      m?.semantics?.kind === "system_reminder" ||
+      m?.semantics?.kind === "timeline_event"
+  );
+}
+
 function buildZCodeSessionRecord({
   row,
   idx = 0,
@@ -48,7 +59,7 @@ function buildZCodeSessionRecord({
         try {
           const m = JSON.parse(item.mdata || "{}");
           const p = JSON.parse(item.pdata || "{}");
-          if (m?.metadata?.runtimeMessage || m?.visibility === "model-only" || p?.synthetic) continue;
+          if (isHiddenZCodeMessage(m) || p?.synthetic) continue;
           if (p?.type === "text" && typeof p.text === "string") {
             const clean = stripInjectedXml(p.text);
             if (clean) {
@@ -76,8 +87,10 @@ function buildZCodeSessionRecord({
       for (const mr of msgRows) {
         let mObj = null;
         try { mObj = JSON.parse(mr.data || "{}"); } catch {}
-        if (!mObj || mObj?.metadata?.runtimeMessage || mObj?.visibility === "model-only") continue;
-        if (mObj.modelID || mObj.model?.modelID) model = String(mObj.modelID || mObj.model?.modelID);
+        if (!mObj || isHiddenZCodeMessage(mObj)) continue;
+        const resolvedModel =
+          mObj.modelId || mObj.modelID || mObj.model?.modelId || mObj.model?.modelID || mObj.modelSelection?.modelId;
+        if (resolvedModel) model = String(resolvedModel);
         const tIn = Number(mObj.tokens?.input || 0) + Number(mObj.tokens?.cache?.read || 0);
         if (tIn > 0) contextTokens = tIn;
         const role = mObj.role;
