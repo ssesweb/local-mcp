@@ -426,6 +426,7 @@ async function buildBaseUnpacked(targetDir, { portable, icoPath }) {
 
   for (const rel of [
     "desktop/main.cjs",
+    "desktop/device-icon.cjs",
     "desktop/hot-updater.cjs",
     "desktop/migration.cjs",
     "desktop/perf-profile.cjs",

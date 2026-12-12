@@ -290,4 +290,21 @@ for (const platform of ["win32", "darwin", "linux"]) {
   }
 }
 
+// Release Bundle Completeness Gate: every top-level desktop/*.cjs module must be packaged on both Windows & macOS.
+{
+  const winReleaseSrc = readFileSync(path.resolve("desktop/build/build-release.cjs"), "utf8");
+  const macReleaseSrc = readFileSync(path.resolve("desktop/build/build-release-mac.cjs"), "utf8");
+  const desktopCjsFiles = readdirSync(path.resolve("desktop"), { withFileTypes: true })
+    .filter((e) => e.isFile() && e.name.endsWith(".cjs"))
+    .map((e) => `desktop/${e.name}`);
+  for (const rel of desktopCjsFiles) {
+    if (!winReleaseSrc.includes(`"${rel}"`)) {
+      throw new Error(`Release Gate failed: ${rel} is missing from desktop/build/build-release.cjs`);
+    }
+    if (!macReleaseSrc.includes(`"${rel}"`)) {
+      throw new Error(`Release Gate failed: ${rel} is missing from desktop/build/build-release-mac.cjs`);
+    }
+  }
+}
+
 console.log(`Syntax & version links OK: ${files.length} files (v${ver})`);

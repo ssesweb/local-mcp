@@ -2367,8 +2367,16 @@ async function doOpenDir(){
           await shell.openExternal(rawUrl);
           return { ok: true };
         }
-        case "getLogs":
-          return this.runtime.readLogsPage(payload.source || "audit", payload.limit || 300);
+        case "getLogs": {
+          const src = payload.source || "audit";
+          const lim = payload.limit || 300;
+          if (typeof this.runtime.readLogsPage === "function") {
+            return this.runtime.readLogsPage(src, lim);
+          }
+          const records = typeof this.runtime.readLogs === "function" ? this.runtime.readLogs(src, lim) : [];
+          const list = Array.isArray(records) ? records : [];
+          return { records: list, totalCount: list.length, truncated: false, omittedCount: 0 };
+        }
         case "clearLogs":
           return await this.runtime.clearLog(payload.source || "audit");
         case "openPath": {

@@ -6081,9 +6081,26 @@ test("release E2E gates verify renderer-dist integrity, mainProcessHash split-br
   // CRLF vs LF normalization must produce identical hash across Windows & Unix
   await writeFile(path.join(fakeApp, "desktop", "main.cjs"), "// v1\n", "utf8");
   assert.equal(hotUpdater.computeMainProcessHash(fakeApp), h1);
-  // Real main-process code change must change mainProcessHash
+  // Real main-process code change must change mainProcessHash (including runtime-manager & device-icon)
   await writeFile(path.join(fakeApp, "desktop", "main.cjs"), "// v2-new-ipc\n", "utf8");
-  assert.notEqual(hotUpdater.computeMainProcessHash(fakeApp), h1);
+  const h2 = hotUpdater.computeMainProcessHash(fakeApp);
+  assert.notEqual(h2, h1);
+  await writeFile(path.join(fakeApp, "desktop", "runtime-manager.cjs"), "// rm-v1\n", "utf8");
+  const h3 = hotUpdater.computeMainProcessHash(fakeApp);
+  assert.notEqual(h3, h2);
+  await writeFile(path.join(fakeApp, "desktop", "runtime-manager.cjs"), "// rm-v2-readLogsPage\n", "utf8");
+  assert.notEqual(hotUpdater.computeMainProcessHash(fakeApp), h3);
+
+  // Every top-level desktop/*.cjs module must be packaged in both Windows and macOS release builders
+  const winReleaseSrc = await readFile(path.join(root, "desktop", "build", "build-release.cjs"), "utf8");
+  const macReleaseSrc = await readFile(path.join(root, "desktop", "build", "build-release-mac.cjs"), "utf8");
+  const desktopEntries = await readdir(path.join(root, "desktop"), { withFileTypes: true });
+  for (const ent of desktopEntries) {
+    if (!ent.isFile() || !ent.name.endsWith(".cjs")) continue;
+    const rel = `desktop/${ent.name}`;
+    assert.ok(winReleaseSrc.includes(`"${rel}"`), `${rel} must be packaged in desktop/build/build-release.cjs`);
+    assert.ok(macReleaseSrc.includes(`"${rel}"`), `${rel} must be packaged in desktop/build/build-release-mac.cjs`);
+  }
 
   if (process.platform === "win32") {
     await verifyWindowsDetachedSurvival();

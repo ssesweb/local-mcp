@@ -46,12 +46,14 @@ function computeMainProcessHash(appDir) {
     h.update(norm);
     h.update("\n");
   }
-  const perfFile = path.join(appDir, "desktop/perf-profile.cjs");
-  if (fs.existsSync(perfFile)) {
-    const norm = fs.readFileSync(perfFile, "utf8").replace(/\r\n/g, "\n");
-    h.update(`desktop/perf-profile.cjs:${norm.length}\n`);
-    h.update(norm);
-    h.update("\n");
+  for (const optRel of ["desktop/perf-profile.cjs", "desktop/runtime-manager.cjs", "desktop/device-icon.cjs"]) {
+    const optFile = path.join(appDir, optRel);
+    if (fs.existsSync(optFile)) {
+      const norm = fs.readFileSync(optFile, "utf8").replace(/\r\n/g, "\n");
+      h.update(`${optRel}:${norm.length}\n`);
+      h.update(norm);
+      h.update("\n");
+    }
   }
   return h.digest("hex").slice(0, 16);
 }
