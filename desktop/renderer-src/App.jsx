@@ -5536,10 +5536,10 @@ export default function App() {
                       </div>
                     </div>
 
-                    <div className="flex flex-col divide-y divide-border border-t border-border px-5">
+                    <div className="flex flex-col divide-y divide-border border-t border-border px-4">
                       <div className="flex h-11 items-center justify-between gap-3">
                         <span className="text-[14px] text-foreground">{dCopy.about.policyLabel}</span>
-                        <div className="inline-flex h-8 shrink-0 items-center rounded-[2px] border border-border bg-muted/40 p-0.5">
+                        <div className="inline-grid h-8 w-[262px] shrink-0 grid-cols-[128px_64px_64px] items-center rounded-[2px] border border-border bg-muted/40 p-0.5">
                           {[
                             { id: "auto_hot_notify_restart", label: dCopy.about.policyAuto },
                             { id: "notify_only", label: dCopy.about.policyNotifyOnly },
@@ -5554,7 +5554,7 @@ export default function App() {
                                 type="button"
                                 variant={activePolicy === opt.id ? "default" : "ghost"}
                                 size="xs"
-                                className="h-full whitespace-nowrap px-2.5"
+                                className="h-full w-full whitespace-nowrap px-1.5"
                                 onClick={() => {
                                   void updateSetting({ updatePolicy: opt.id });
                                   pushToast(dCopy.about.policyUpdatedToast.replace("{policy}", opt.label));

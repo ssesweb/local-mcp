@@ -262,4 +262,26 @@ for (const platform of ["win32", "darwin", "linux"]) {
   }
 }
 
+// Pre-Release UI Mandatory Gate: verify modular pixel grid (U=64px -> 32/64/128/262px),
+// standard Button component usage, and absence of redundant subtitle copy on self-explanatory rows.
+{
+  const appJsx = readFileSync(path.resolve("desktop/renderer-src/App.jsx"), "utf8");
+  const pickerJsx = readFileSync(path.resolve("desktop/renderer-src/components/DeviceIconPicker.jsx"), "utf8");
+  if (!pickerJsx.includes("grid-cols-[repeat(6,32px)_64px]")) {
+    throw new Error("UI Gate failed: DeviceIconPicker.jsx must use 6x32px + 64px modular grid (256px inner / 262px outer)");
+  }
+  if (/<button\b/.test(pickerJsx)) {
+    throw new Error("UI Gate failed: DeviceIconPicker.jsx must use standard <Button> component instead of raw <button>");
+  }
+  if (!appJsx.includes("grid-cols-[128px_64px_64px]")) {
+    throw new Error("UI Gate failed: About updatePolicy segmented bar must use 128px+64px+64px modular grid (262px outer)");
+  }
+  if (appJsx.includes("auto-cols-[86px]")) {
+    throw new Error("UI Gate failed: Found forbidden non-multiple auto-cols-[86px] in App.jsx");
+  }
+  if (appJsx.includes("dCopy.about.policyAutoDesc")) {
+    throw new Error("UI Gate failed: Redundant updatePolicy description text must be removed from App.jsx");
+  }
+}
+
 console.log(`Syntax & version links OK: ${files.length} files (v${ver})`);
