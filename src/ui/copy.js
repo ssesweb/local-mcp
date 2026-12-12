@@ -679,6 +679,9 @@ const ZH_COPY = Object.freeze({
       about: "更新 / 关于",
       newVersionTip: "发现新版本 v{ver}",
       needsFullTip: "需要升级或补全完整安装包",
+      updateDownloadingTip: "更新下载 {pct}%",
+      updateVerifyingTip: "更新预检中",
+      updateReadyTip: "v{ver} 已就绪",
     },
     cfOverlay: {
       title: "等待 Cloudflare 域名授权…",
@@ -1905,6 +1908,9 @@ const EN_COPY = Object.freeze({
       about: "Update / About",
       newVersionTip: "Update available: v{ver}",
       needsFullTip: "Full runtime package update required",
+      updateDownloadingTip: "Downloading {pct}%",
+      updateVerifyingTip: "Verifying update",
+      updateReadyTip: "v{ver} ready",
     },
     cfOverlay: {
       title: "Waiting for Cloudflare Authorization…",
@@ -3131,6 +3137,9 @@ const JA_COPY = Object.freeze({
       about: "更新 / 概要",
       newVersionTip: "新バージョン v{ver} が利用可能",
       needsFullTip: "完全版パッケージの更新が必要です",
+      updateDownloadingTip: "更新DL {pct}%",
+      updateVerifyingTip: "更新検証中",
+      updateReadyTip: "v{ver} 準備完了",
     },
     cfOverlay: {
       title: "Cloudflare ドメイン認証を待機中…",

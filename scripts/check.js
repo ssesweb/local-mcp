@@ -1,7 +1,10 @@
 import "../src/core/require-node24.js";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
 import path from "node:path";
+
+const require = createRequire(import.meta.url);
 
 function sources(dir) {
   return readdirSync(dir, { withFileTypes: true }).flatMap(entry => {
@@ -326,6 +329,55 @@ for (const platform of ["win32", "darwin", "linux"]) {
     }
     if (!macReleaseSrc.includes(`"${rel}"`)) {
       throw new Error(`Release Gate failed: ${rel} is missing from desktop/build/build-release-mac.cjs`);
+    }
+  }
+}
+
+// POSIX Shell Compliance & sh -n Gate for all generated macOS #!/bin/sh scripts and scripts/install.sh.
+{
+  const hotUpdater = require("../desktop/hot-updater.cjs");
+  const shScripts = [
+    { name: "buildMacSilentUpdateScript", content: hotUpdater.buildMacSilentUpdateScript(), strictSh: true },
+    { name: "buildMacMoveFromDmgScript", content: hotUpdater.buildMacMoveFromDmgScript(), strictSh: true },
+    { name: "buildMacAppRelaunchScript", content: hotUpdater.buildMacAppRelaunchScript(), strictSh: true },
+    { name: "buildMacUninstallScript", content: hotUpdater.buildMacUninstallScript(), strictSh: true },
+    { name: "scripts/install.sh", content: readFileSync(path.resolve("scripts/install.sh"), "utf8"), strictSh: false },
+  ];
+
+  const resolvePosixSh = () => {
+    if (process.platform !== "win32") {
+      return existsSync("/bin/sh") ? "/bin/sh" : "";
+    }
+    const candidates = ["C:\\Program Files\\Git\\bin\\sh.exe", "C:\\Program Files\\Git\\usr\\bin\\sh.exe"];
+    try {
+      const whereRes = spawnSync("where.exe", ["sh"], { encoding: "utf8", windowsHide: true });
+      if (whereRes.status === 0 && whereRes.stdout) {
+        for (const line of whereRes.stdout.split(/\r?\n/)) {
+          const clean = line.trim();
+          if (clean) candidates.unshift(clean);
+        }
+      }
+    } catch {}
+    return candidates.find((p) => existsSync(p)) || "";
+  };
+
+  const shBin = resolvePosixSh();
+  for (const item of shScripts) {
+    const src = String(item.content || "");
+    if (/(?:^|[^=])(?:<\(|>\()/.test(src)) {
+      throw new Error(`POSIX Gate failed: Bash process substitution (<( or >() found in ${item.name}`);
+    }
+    if (/(?:^|[\s;&|()])\[\[(?:\s|$)/m.test(src)) {
+      throw new Error(`POSIX Gate failed: Bash conditional '[[' found in ${item.name}`);
+    }
+    if (item.strictSh && /(?:^|[\s;&|()])function\s+[A-Za-z_][A-Za-z0-9_]*/m.test(src)) {
+      throw new Error(`POSIX Gate failed: Bash 'function' keyword found in #!/bin/sh script ${item.name}`);
+    }
+    if (shBin) {
+      const syn = spawnSync(shBin, ["-n", "-s"], { input: src, encoding: "utf8", windowsHide: true });
+      if (syn.status !== 0) {
+        throw new Error(`POSIX sh -n syntax error in ${item.name}: ${syn.stderr || syn.stdout || `exit ${syn.status}`}`);
+      }
     }
   }
 }

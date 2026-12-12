@@ -57,6 +57,7 @@ function isSafeExternalUrl(rawUrl) {
 }
 const { pathToFileURL } = require("node:url");
 const {
+  applyPreparedFullUpdateLocked,
   cleanupLegacyHotUpdateArtifacts,
   cleanupLegacyNsisUserInstall,
   cleanupLegacyProgramFilesInstall,
@@ -233,6 +234,7 @@ class McpDesktopApplication {
     this.overrideRendererIndex = "";
     this.lastTrayLevel = "";
     this.lastMacAppMenuKey = "";
+    this._applyingUpdate = false;
     this.rendererWatcher = null;
     this.uiCopyMod = null;
     this.cfAuthOverlayWin = null;
@@ -1779,112 +1781,67 @@ async function doOpenDir(){
   }
 
   async launchPreparedFullUpdate({ prep = null, forceSilent = false } = {}) {
-    const prepared = prep || (await this.runtime.downloadAndPrepareUpdate());
-    if (prepared?.cancelled) {
-      return { ok: false, cancelled: true };
-    }
-    const targetVersion = String(
-      prepared?.version || this.runtime.updateInfo?.latestVersion || ""
-    ).trim();
-    if (!prepared?.installerPath || !fs.existsSync(prepared.installerPath)) {
-      throw new Error("未找到已校验的安装包文件");
-    }
-    const baseName = path.basename(prepared.installerPath);
-    const expectedSha = await this.runtime.resolveExpectedSha256(baseName, this.runtime.updateInfo);
-    const actualSha = await this.runtime.computeFileSha256(prepared.installerPath);
-    if (!expectedSha || !/^[0-9a-f]{64}$/i.test(expectedSha) || actualSha !== expectedSha) {
-      throw new Error("安装包二次 SHA-256 校验未通过，已中止应用更新");
-    }
-
-    const relaunchArgs = ["--hot-relaunch", forceSilent ? "--silent" : "--show-window"];
-    const markConnected = this.runtime.phase === "connected";
-    if (markConnected) {
-      relaunchArgs.push("--reconnect-once");
-    }
-    const prepareMarkers = () => {
-      if (markConnected) {
-        writeReconnectMarker(this.runtimePaths.dataDir);
+    return await applyPreparedFullUpdateLocked(this, async (markUpdaterLaunched) => {
+      const prepared = prep || (await this.runtime.downloadAndPrepareUpdate());
+      if (prepared?.cancelled) {
+        return { ok: false, cancelled: true };
       }
-      writePostUpdateMarker(this.runtimePaths.dataDir, {
-        targetVersion,
-        previousVersion: this.runtime.appVersion || "",
-        summary: this.runtime.updateInfo?.summary || "",
-        highlights: Array.isArray(this.runtime.updateInfo?.highlights) ? this.runtime.updateInfo.highlights : [],
-        releaseUrl: this.runtime.updateInfo?.releaseUrl || this.runtime.updateInfo?.releasePage || "",
-        showWindow: !forceSilent,
-      });
-    };
-    const notifyUpdateStart = () => {
-      if (!targetVersion) return;
-      const copy = this.getTrayCopy(this.runtime.getSnapshot());
-      const notice = copy?.desktop?.updateSystemNotice || {
-        startingTitle: "正在后台静默更新至 v{ver}",
-        startingBody: "安装约需 30–60 秒，完成后将自动重启。",
+      const targetVersion = String(
+        prepared?.version || this.runtime.updateInfo?.latestVersion || ""
+      ).trim();
+      if (!prepared?.installerPath || !fs.existsSync(prepared.installerPath)) {
+        throw new Error("未找到已校验的安装包文件");
+      }
+      const baseName = path.basename(prepared.installerPath);
+      const expectedSha = await this.runtime.resolveExpectedSha256(baseName, this.runtime.updateInfo);
+      const actualSha = await this.runtime.computeFileSha256(prepared.installerPath);
+      if (!expectedSha || !/^[0-9a-f]{64}$/i.test(expectedSha) || actualSha !== expectedSha) {
+        throw new Error("安装包二次 SHA-256 校验未通过，已中止应用更新");
+      }
+
+      const relaunchArgs = ["--hot-relaunch", forceSilent ? "--silent" : "--show-window"];
+      const markConnected = this.runtime.phase === "connected";
+      if (markConnected) {
+        relaunchArgs.push("--reconnect-once");
+      }
+      const prepareMarkers = () => {
+        if (markConnected) {
+          writeReconnectMarker(this.runtimePaths.dataDir);
+        }
+        writePostUpdateMarker(this.runtimePaths.dataDir, {
+          targetVersion,
+          previousVersion: this.runtime.appVersion || "",
+          summary: this.runtime.updateInfo?.summary || "",
+          highlights: Array.isArray(this.runtime.updateInfo?.highlights) ? this.runtime.updateInfo.highlights : [],
+          releaseUrl: this.runtime.updateInfo?.releaseUrl || this.runtime.updateInfo?.releasePage || "",
+          showWindow: !forceSilent,
+        });
       };
-      this.showSystemNotice({
-        title: String(notice.startingTitle || "").replace(/\{ver\}/g, targetVersion),
-        body: String(notice.startingBody || "").replace(/\{ver\}/g, targetVersion),
-        silent: true,
-      });
-    };
-
-    if (
-      process.platform === "win32" &&
-      (prepared.ext === ".exe" || prepared.ext === ".msi") &&
-      this.runtimePaths.mode === "installed"
-    ) {
-      prepareMarkers();
-      notifyUpdateStart();
-      launchWindowsSilentInstaller({
-        installerPath: prepared.installerPath,
-        currentPid: process.pid,
-        relaunchArgs,
-        targetVersion,
-        dataDir: this.runtimePaths.dataDir,
-      });
-      setTimeout(() => {
-        this.quitting = true;
-        app.quit();
-      }, 350);
-      return { ok: true, launchedInstaller: true, silent: true, installerPath: prepared.installerPath };
-    }
-
-    if (
-      process.platform === "win32" &&
-      prepared.ext === ".zip" &&
-      this.runtimePaths.mode === "portable"
-    ) {
-      prepareMarkers();
-      notifyUpdateStart();
-      launchWindowsPortableUpdater({
-        zipPath: prepared.installerPath,
-        currentPid: process.pid,
-        installDir: EXE_DIR,
-        relaunchArgs,
-        targetVersion,
-      });
-      setTimeout(() => {
-        this.quitting = true;
-        app.quit();
-      }, 350);
-      return {
-        ok: true,
-        launchedInstaller: true,
-        silent: true,
-        portable: true,
-        installerPath: prepared.installerPath,
+      const notifyUpdateStart = () => {
+        if (!targetVersion) return;
+        const copy = this.getTrayCopy(this.runtime.getSnapshot());
+        const notice = copy?.desktop?.updateSystemNotice || {
+          startingTitle: "正在后台静默更新至 v{ver}",
+          startingBody: "安装约需 30–60 秒，完成后将自动重启。",
+        };
+        this.showSystemNotice({
+          title: String(notice.startingTitle || "").replace(/\{ver\}/g, targetVersion),
+          body: String(notice.startingBody || "").replace(/\{ver\}/g, targetVersion),
+          silent: true,
+        });
       };
-    }
 
-    if (process.platform === "darwin" && prepared.ext === ".zip") {
-      const appBundlePath = resolveMacAppBundlePath(process.execPath);
-      if (appBundlePath) {
+      if (
+        process.platform === "win32" &&
+        (prepared.ext === ".exe" || prepared.ext === ".msi") &&
+        this.runtimePaths.mode === "installed"
+      ) {
         prepareMarkers();
         notifyUpdateStart();
-        launchMacSilentInstaller({
-          zipPath: prepared.installerPath,
+        markUpdaterLaunched();
+        launchWindowsSilentInstaller({
+          installerPath: prepared.installerPath,
           currentPid: process.pid,
-          appBundlePath,
           relaunchArgs,
           targetVersion,
           dataDir: this.runtimePaths.dataDir,
@@ -1895,10 +1852,89 @@ async function doOpenDir(){
         }, 350);
         return { ok: true, launchedInstaller: true, silent: true, installerPath: prepared.installerPath };
       }
-    }
 
-    await shell.openPath(prepared.installerPath);
-    return { ok: true, launchedInstaller: false, installerPath: prepared.installerPath };
+      if (
+        process.platform === "win32" &&
+        prepared.ext === ".zip" &&
+        this.runtimePaths.mode === "portable"
+      ) {
+        prepareMarkers();
+        notifyUpdateStart();
+        markUpdaterLaunched();
+        launchWindowsPortableUpdater({
+          zipPath: prepared.installerPath,
+          currentPid: process.pid,
+          installDir: EXE_DIR,
+          relaunchArgs,
+          targetVersion,
+        });
+        setTimeout(() => {
+          this.quitting = true;
+          app.quit();
+        }, 350);
+        return {
+          ok: true,
+          launchedInstaller: true,
+          silent: true,
+          portable: true,
+          installerPath: prepared.installerPath,
+        };
+      }
+
+      if (process.platform === "darwin" && prepared.ext === ".zip") {
+        const appBundlePath = resolveMacAppBundlePath(process.execPath);
+        if (appBundlePath) {
+          let stagedAppPath = String(
+            prepared.stagedAppBundlePath ||
+              this.runtime.updateInfo?.stagedAppBundlePath ||
+              this.runtime.getVerifiedStagedAppBundlePath?.(prepared.installerPath) ||
+              ""
+          ).trim();
+          if (!this.runtime.isValidMacStagedBundle?.(stagedAppPath)) {
+            stagedAppPath = await this.runtime
+              .ensureMacPrestagedApp?.({
+                zipPath: prepared.installerPath,
+                version: targetVersion,
+                sha256: actualSha,
+              })
+              .catch((err) => {
+                const msg = err?.message || String(err);
+                this.runtime.writeAppLog?.("warn", `On-demand macOS pre-staging fallback triggered: ${msg}`);
+                if (/mac_invalid_bundle_or_symlink|mac_pre_swap_smoke_failed|mac_zip_slip/.test(msg)) {
+                  throw err;
+                }
+                return "";
+              });
+          }
+          prepareMarkers();
+          notifyUpdateStart();
+          markUpdaterLaunched();
+          launchMacSilentInstaller({
+            zipPath: prepared.installerPath,
+            stagedAppPath,
+            currentPid: process.pid,
+            appBundlePath,
+            relaunchArgs,
+            targetVersion,
+            dataDir: this.runtimePaths.dataDir,
+          });
+          setTimeout(() => {
+            this.quitting = true;
+            app.quit();
+          }, 350);
+          return {
+            ok: true,
+            launchedInstaller: true,
+            silent: true,
+            installerPath: prepared.installerPath,
+            stagedAppPath,
+          };
+        }
+      }
+
+      await shell.openPath(prepared.installerPath);
+      return { ok: true, launchedInstaller: false, installerPath: prepared.installerPath };
+    });
   }
 
   clearAutoUpdateTimers() {

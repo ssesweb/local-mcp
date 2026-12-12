@@ -28,6 +28,7 @@ const {
   evaluateRolloutGate,
   isLegacyProgramFilesInstall,
   isUpdateBlockedByCircuit,
+  prestageMacZipUpdate,
   recordUpdateApplyFailure,
   safeRemoveDirSync,
   validateSafeDataDir,
@@ -517,6 +518,9 @@ class RuntimeManager extends EventEmitter {
     this.hotRetryDelaysMs = Array.isArray(options.hotRetryDelaysMs)
       ? options.hotRetryDelaysMs
       : [600, 1200, 2000];
+    this.prestageMacZipFn =
+      typeof options.prestageMacZipFn === "function" ? options.prestageMacZipFn : prestageMacZipUpdate;
+    this.enableMacPrestage = options.enableMacPrestage !== undefined ? Boolean(options.enableMacPrestage) : process.platform === "darwin";
     this.appVersion = this.readCurrentVersion();
     this.updateInfo = {
       state: "idle",
@@ -544,6 +548,7 @@ class RuntimeManager extends EventEmitter {
       expectedSha256: "",
       sha256Map: {},
       stagedInstallerPath: "",
+      stagedAppBundlePath: "",
       verifiedSha256: "",
       killSwitch: false,
       rolloutAllowed: true,
@@ -568,6 +573,7 @@ class RuntimeManager extends EventEmitter {
     this.auditDir = path.join(this.dataDir, ".mcp-audit");
     this.artifactDir = path.join(this.dataDir, ".mcp-artifacts");
     this.downloadsDir = path.join(this.artifactDir, "downloads");
+    this.macUpdateStageDir = path.join(this.artifactDir, "staged-mac-update");
     this.sessionEnvPath = path.join(this.artifactDir, "quick-session.env");
     this.settingsPath = path.join(this.artifactDir, "desktop-settings.json");
     this.settingsBackupPath = `${this.settingsPath}.bak`;
@@ -778,6 +784,11 @@ class RuntimeManager extends EventEmitter {
         rolloutGate.allowed &&
         !circuit.blocked &&
         this.hasVerifiedFullInstaller(latestVersion, downloadUrl, cached.sha256Map);
+      const cachedPath =
+        readyToApply && downloadUrl
+          ? path.join(this.downloadsDir, path.basename(new URL(downloadUrl).pathname))
+          : "";
+      const stagedBundle = readyToApply && cachedPath ? this.getVerifiedStagedAppBundlePath(cachedPath) : "";
       const notesI18n = {};
       if (cached.notesI18n && typeof cached.notesI18n === "object") {
         for (const k of ["zh", "en", "ja"]) {
@@ -815,6 +826,8 @@ class RuntimeManager extends EventEmitter {
         latestVersion,
         hasUpdate,
         readyToApply,
+        stagedInstallerPath: readyToApply ? cachedPath || this.updateInfo.stagedInstallerPath || "" : "",
+        stagedAppBundlePath: readyToApply ? stagedBundle : "",
         updateMode: hasUpdate ? "full" : "",
         expectedBytes: hasUpdate ? Number(cached.expectedBytes) || 0 : 0,
         notes: Array.isArray(cached.notes) ? cached.notes.map(String) : [],
@@ -1020,6 +1033,85 @@ class RuntimeManager extends EventEmitter {
     } catch {
       return false;
     }
+  }
+
+  isValidMacStagedBundle(bundlePath) {
+    try {
+      const p = String(bundlePath || "").trim();
+      if (!p || !p.endsWith(".app") || !fs.existsSync(p)) return false;
+      const st = fs.lstatSync(p);
+      if (st.isSymbolicLink() || !st.isDirectory()) return false;
+      return (
+        fs.existsSync(path.join(p, "Contents", "MacOS")) &&
+        fs.existsSync(path.join(p, "Contents", "Resources", "app", "desktop", "main.cjs"))
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  getVerifiedStagedAppBundlePath(installerPath) {
+    try {
+      if (!installerPath) return "";
+      const verifiedPath = `${installerPath}.verified.json`;
+      if (!fs.existsSync(verifiedPath)) return "";
+      const meta = JSON.parse(fs.readFileSync(verifiedPath, "utf8"));
+      const staged = String(meta?.stagedAppBundlePath || "").trim();
+      return this.isValidMacStagedBundle(staged) ? staged : "";
+    } catch {
+      return "";
+    }
+  }
+
+  async ensureMacPrestagedApp({
+    zipPath,
+    verifiedPath = `${zipPath}.verified.json`,
+    version = this.updateInfo.latestVersion || "",
+    url = "",
+    bytes = 0,
+    sha256 = "",
+    signal = null,
+  } = {}) {
+    if (!this.enableMacPrestage || path.extname(String(zipPath || "")).toLowerCase() !== ".zip") {
+      return "";
+    }
+    if (verifiedPath && fs.existsSync(verifiedPath)) {
+      try {
+        const prevMeta = JSON.parse(fs.readFileSync(verifiedPath, "utf8"));
+        const existing = String(prevMeta?.stagedAppBundlePath || "").trim();
+        if (existing && (!sha256 || prevMeta?.sha256 === sha256) && this.isValidMacStagedBundle(existing)) {
+          return existing;
+        }
+      } catch {}
+    }
+
+    const res = await this.prestageMacZipFn({
+      zipPath,
+      stageDir: this.macUpdateStageDir,
+      runSmokeCheck: true,
+      signal,
+    });
+    const stagedAppBundlePath = String(res?.stagedAppBundlePath || "").trim();
+    if (verifiedPath) {
+      try {
+        const existingMeta = fs.existsSync(verifiedPath) ? JSON.parse(fs.readFileSync(verifiedPath, "utf8")) : {};
+        fs.writeFileSync(
+          verifiedPath,
+          JSON.stringify({
+            ...existingMeta,
+            version: version || existingMeta.version || "",
+            url: url || existingMeta.url || "",
+            bytes: bytes || existingMeta.bytes || 0,
+            sha256: sha256 || existingMeta.sha256 || "",
+            expectedShaVerified: true,
+            stagedAppBundlePath,
+            verifiedAt: existingMeta.verifiedAt || new Date().toISOString(),
+          }),
+          "utf8"
+        );
+      } catch {}
+    }
+    return stagedAppBundlePath;
   }
 
   pickPlatformDownloadUrl(downloads, fallbackPage) {
@@ -1230,6 +1322,7 @@ class RuntimeManager extends EventEmitter {
     this.updateInfo = {
       ...this.updateInfo,
       readyToApply: false,
+      stagedAppBundlePath: "",
       downloading: false,
       retrying: false,
       verifying: false,
@@ -1238,6 +1331,7 @@ class RuntimeManager extends EventEmitter {
       totalBytes: 0,
       error: "",
     };
+    safeRemoveDirSync(this.macUpdateStageDir);
     this.saveCachedUpdateState();
     this.emitState();
     this.writeAppLog("info", "Update download cancelled by user (.part retained for resume)");
@@ -1477,6 +1571,10 @@ class RuntimeManager extends EventEmitter {
           checksumsUrl: best.checksumsUrl || "",
           sha256Map: best.sha256Map || {},
           stagedInstallerPath: readyToApply ? this.updateInfo.stagedInstallerPath : "",
+          stagedAppBundlePath:
+            readyToApply && this.isValidMacStagedBundle(this.updateInfo.stagedAppBundlePath)
+              ? this.updateInfo.stagedAppBundlePath
+              : "",
           verifiedSha256: readyToApply ? this.updateInfo.verifiedSha256 : "",
           killSwitch: false,
           rolloutAllowed: rolloutGate.allowed,
@@ -2042,6 +2140,7 @@ class RuntimeManager extends EventEmitter {
         } else {
           fs.rmSync(partPath, { force: true });
           fs.rmSync(metaPath, { force: true });
+          let stagedAppBundlePath = "";
           try {
             fs.writeFileSync(
               verifiedPath,
@@ -2056,12 +2155,28 @@ class RuntimeManager extends EventEmitter {
               "utf8"
             );
           } catch {}
+          if (this.enableMacPrestage && ext === ".zip") {
+            stagedAppBundlePath = await this.ensureMacPrestagedApp({
+              zipPath: destPath,
+              verifiedPath,
+              version: this.updateInfo.latestVersion || "",
+              url: rawUrl,
+              bytes: destSize,
+              sha256: actualSha,
+              signal: sessionAbortCtrl.signal,
+            });
+            if (!isSessionActive()) {
+              safeRemoveDirSync(this.macUpdateStageDir);
+              return { ok: false, cancelled: true };
+            }
+          }
           if (
             !updateSessionInfo({
               updateMode: "full",
               expectedBytes: knownTotal,
               readyToApply: true,
               stagedInstallerPath: destPath,
+              stagedAppBundlePath,
               verifiedSha256: actualSha,
               downloading: false,
               verifying: false,
@@ -2076,7 +2191,15 @@ class RuntimeManager extends EventEmitter {
           }
           this.saveCachedUpdateState();
           this.emitState();
-          return { ok: true, installerPath: destPath, ext, reused: true, bytes: destSize, sha256: actualSha };
+          return {
+            ok: true,
+            installerPath: destPath,
+            stagedAppBundlePath,
+            ext,
+            reused: true,
+            bytes: destSize,
+            sha256: actualSha,
+          };
         }
       }
     }
@@ -2449,6 +2572,7 @@ class RuntimeManager extends EventEmitter {
         );
       }
 
+      let stagedAppBundlePath = "";
       try {
         fs.writeFileSync(
           verifiedPath,
@@ -2464,10 +2588,27 @@ class RuntimeManager extends EventEmitter {
         );
       } catch {}
 
+      if (this.enableMacPrestage && ext === ".zip") {
+        stagedAppBundlePath = await this.ensureMacPrestagedApp({
+          zipPath: destPath,
+          verifiedPath,
+          version: this.updateInfo.latestVersion || "",
+          url: rawUrl,
+          bytes: finalSize,
+          sha256: actualSha,
+          signal: sessionAbortCtrl.signal,
+        });
+        if (!isSessionActive()) {
+          safeRemoveDirSync(this.macUpdateStageDir);
+          return { ok: false, cancelled: true };
+        }
+      }
+
       if (
         !updateSessionInfo({
           readyToApply: true,
           stagedInstallerPath: destPath,
+          stagedAppBundlePath,
           verifiedSha256: actualSha,
           downloading: false,
           verifying: false,
@@ -2482,19 +2623,34 @@ class RuntimeManager extends EventEmitter {
       }
       this.saveCachedUpdateState();
       this.emitState();
-      return { ok: true, installerPath: destPath, ext, bytes: finalSize, sha256: actualSha, attempts: attemptsUsed };
+      return {
+        ok: true,
+        installerPath: destPath,
+        stagedAppBundlePath,
+        ext,
+        bytes: finalSize,
+        sha256: actualSha,
+        attempts: attemptsUsed,
+      };
     } catch (err) {
       if (!isSessionActive()) {
+        safeRemoveDirSync(this.macUpdateStageDir);
         return { ok: false, cancelled: true };
       }
       const msg = err instanceof Error ? err.message : String(err);
+      this.writeAppLog("error", `Update prepare/verify failed: ${msg}`);
+      if (fs.existsSync(verifiedPath)) {
+        fs.rmSync(verifiedPath, { force: true });
+      }
+      safeRemoveDirSync(this.macUpdateStageDir);
       if (
         updateSessionInfo({
           readyToApply: false,
+          stagedAppBundlePath: "",
           downloading: false,
           verifying: false,
           retrying: false,
-          error: `下载失败: ${msg}`,
+          error: `下载或预检失败: ${msg}`,
         })
       ) {
         this.saveCachedUpdateState();

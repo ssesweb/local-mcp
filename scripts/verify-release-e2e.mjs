@@ -235,6 +235,101 @@ export function verifyLegacyHotUpdateCleanupSafety(bundledAppDir) {
   }
 }
 
+export async function verifyMacSilentSwapAndRollback() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "localmcp-e2e-mac-swap-"));
+  const appsDir = path.join(tmpDir, "Apps");
+  const dataDir = path.join(tmpDir, "data");
+  const stageParent = path.join(tmpDir, "staged");
+  const oldApp = path.join(appsDir, "LocalMCP.app");
+  const stagedGood = path.join(stageParent, "LocalMCP.app");
+  const makeDummyApp = (dir, tag, smokeExit = 0) => {
+    fs.mkdirSync(path.join(dir, "Contents", "MacOS"), { recursive: true });
+    fs.mkdirSync(path.join(dir, "Contents", "Resources", "app", "desktop"), { recursive: true });
+    const binPath = path.join(dir, "Contents", "MacOS", "LocalMCP");
+    fs.writeFileSync(
+      binPath,
+      [
+        "#!/bin/sh",
+        smokeExit === 0
+          ? `echo 'MCP_DESKTOP_SMOKE_OK:{"version":"${tag}","hasTray":true}'`
+          : 'echo "CRASH" >&2',
+        `exit ${smokeExit}`,
+      ].join("\n") + "\n",
+      { encoding: "utf8", mode: 0o755 }
+    );
+    fs.chmodSync(binPath, 0o755);
+    fs.writeFileSync(path.join(dir, "Contents", "Resources", "app", "desktop", "main.cjs"), `// ${tag}\n`, "utf8");
+  };
+
+  try {
+    for (const fn of [
+      hotUpdater.buildMacSilentUpdateScript,
+      hotUpdater.buildMacMoveFromDmgScript,
+      hotUpdater.buildMacAppRelaunchScript,
+      hotUpdater.buildMacUninstallScript,
+    ]) {
+      const s = fn();
+      assert.doesNotMatch(s, /(?:^|[^=])(?:<\(|>\()/);
+      execFileSync("/bin/sh", ["-n", "-s"], { input: s, encoding: "utf8" });
+    }
+
+    fs.mkdirSync(dataDir, { recursive: true });
+    makeDummyApp(oldApp, "v-old", 0);
+    makeDummyApp(stagedGood, "v-new", 0);
+
+    const scriptPath = path.join(tmpDir, "swap-good.sh");
+    fs.writeFileSync(scriptPath, hotUpdater.buildMacSilentUpdateScript() + "\n", { encoding: "utf8", mode: 0o700 });
+    execFileSync("/bin/sh", [scriptPath], {
+      env: {
+        ...process.env,
+        __MCP_UPD_PID: "9999999",
+        __MCP_UPD_ZIP: path.join(tmpDir, "missing.zip"),
+        __MCP_UPD_STAGED_APP: stagedGood,
+        __MCP_UPD_APP: oldApp,
+        __MCP_UPD_STAGE: path.join(tmpDir, "tmp-stage-1"),
+        __MCP_UPD_VERSION: "9.9.9",
+        __MCP_UPD_DATA_DIR: dataDir,
+        __MCP_UPD_SKIP_RELAUNCH: "1",
+      },
+      stdio: "pipe",
+    });
+
+    const swappedMarker = fs.readFileSync(path.join(oldApp, "Contents", "Resources", "app", "desktop", "main.cjs"), "utf8");
+    assert.match(swappedMarker, /v-new/);
+    const macLog = fs.readFileSync(path.join(dataDir, ".mcp-logs", "mac-updater.log"), "utf8");
+    assert.match(macLog, /using_prestaged_app/);
+    assert.match(macLog, /swap_ok/);
+
+    // Verify LKG rollback when staged app fails smoke test under post-swap verification
+    const badStaged = path.join(tmpDir, "staged-bad", "LocalMCP.app");
+    makeDummyApp(badStaged, "v-broken", 1);
+    const failScriptPath = path.join(tmpDir, "swap-bad.sh");
+    fs.writeFileSync(failScriptPath, hotUpdater.buildMacSilentUpdateScript() + "\n", { encoding: "utf8", mode: 0o700 });
+    execFileSync("/bin/sh", [failScriptPath], {
+      env: {
+        ...process.env,
+        __MCP_UPD_PID: "9999999",
+        __MCP_UPD_ZIP: path.join(tmpDir, "missing.zip"),
+        __MCP_UPD_STAGED_APP: badStaged,
+        __MCP_UPD_APP: oldApp,
+        __MCP_UPD_STAGE: path.join(tmpDir, "tmp-stage-2"),
+        __MCP_UPD_VERSION: "9.9.9",
+        __MCP_UPD_DATA_DIR: dataDir,
+        __MCP_UPD_SKIP_RELAUNCH: "1",
+        __MCP_UPD_POST_SWAP_SMOKE: "1",
+      },
+      stdio: "pipe",
+    });
+    const rolledBackMarker = fs.readFileSync(path.join(oldApp, "Contents", "Resources", "app", "desktop", "main.cjs"), "utf8");
+    assert.match(rolledBackMarker, /v-new/, "LKG previous working bundle must be restored on failed swap");
+    const circuit = JSON.parse(fs.readFileSync(path.join(dataDir, ".mcp-artifacts", "update-circuit.json"), "utf8"));
+    assert.equal(circuit.versions["9.9.9"].failedAttempts, 1);
+    console.log("[verify-e2e] OK macOS POSIX pre-staged swap, mac-updater.log, and LKG rollback");
+  } finally {
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+  }
+}
+
 export async function verifyWindowsDetachedSurvival() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "localmcp-e2e-wscript-"));
   const psPath = path.join(tmpDir, "survive-test.ps1");
@@ -505,6 +600,10 @@ async function main() {
       exePath: opts.exe,
       label: `${opts.platform}-desktop`,
     });
+  }
+  if (opts.platform === "darwin") {
+    verifyLegacyHotUpdateCleanupSafety(opts.appDir);
+    await verifyMacSilentSwapAndRollback();
   }
   if (opts.platform === "win32") {
     await verifyWindowsDetachedSurvival();

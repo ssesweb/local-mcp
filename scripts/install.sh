@@ -79,9 +79,10 @@ mkdir -p "$EXTRACT_DIR"
 echo "[LocalMCP] Extracting app bundle..."
 /usr/bin/ditto -x -k "$ZIP_PATH" "$EXTRACT_DIR"
 
-if /usr/bin/perl -MCwd=abs_path -e '
+if find "$EXTRACT_DIR" -type l -print0 | /usr/bin/perl -MCwd=abs_path -e '
   my $root = abs_path($ARGV[0]);
   exit 1 unless defined $root;
+  local $/ = "\0";
   while (my $line = <STDIN>) {
     chomp $line;
     next unless length $line;
@@ -91,7 +92,7 @@ if /usr/bin/perl -MCwd=abs_path -e '
     }
   }
   exit 0;
-' "$EXTRACT_DIR" < <(find "$EXTRACT_DIR" -type l); then
+' "$EXTRACT_DIR"; then
   :
 else
   echo "[LocalMCP] Symlink escape detected in extracted bundle." >&2

@@ -88,6 +88,33 @@ function getModShortBtnClass(label) {
     : "h-8 w-[64px] shrink-0 px-0 justify-center";
 }
 
+function resolveFooterUpdateBadge(updateInfo, settings, navCopy) {
+  const policy = settings?.updatePolicy || "auto_hot_notify_restart";
+  if (policy === "disabled" || !updateInfo) return null;
+  if (updateInfo.downloading || updateInfo.retrying) {
+    const pct = Math.max(0, Math.min(99, Number(updateInfo.downloadProgress) || 0));
+    return {
+      kind: "downloading",
+      label: String(navCopy?.updateDownloadingTip || "更新下载 {pct}%").replace("{pct}", String(pct)),
+    };
+  }
+  if (updateInfo.verifying) {
+    return {
+      kind: "verifying",
+      label: String(navCopy?.updateVerifyingTip || "更新预检中"),
+    };
+  }
+  if (updateInfo.readyToApply && updateInfo.hasUpdate) {
+    const ver = String(updateInfo.latestVersion || "").trim();
+    if (!ver) return null;
+    return {
+      kind: "ready",
+      label: String(navCopy?.updateReadyTip || "v{ver} 已就绪").replace("{ver}", ver),
+    };
+  }
+  return null;
+}
+
 function deriveCfPrefix(settings) {
   const host = String(settings?.cfAuthHostname || "").trim().toLowerCase();
   const zone = String(settings?.cfAuthZoneName || "").trim().toLowerCase();
@@ -6145,10 +6172,26 @@ export default function App() {
               )}
           </div>
 
-          <footer className="grid h-6 shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-3 border-t border-border bg-card px-3.5 font-mono text-[13px] text-muted-foreground">
+          <footer className="grid h-7 shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-3 border-t border-border bg-card px-3.5 font-mono text-[13px] text-muted-foreground">
             <StageCoord coordRef={coordRef} liteEffective={liteEffective} />
             <PerfHud resetHint={resolvedLang === "zh" ? "点击重置 1% Low 统计" : resolvedLang === "ja" ? "クリックで 1% Low をリセット" : "Click to reset 1% Low"} />
-            <span className="inline-flex items-center gap-1.5 justify-self-end whitespace-nowrap">
+            <span className="inline-flex min-w-0 items-center gap-1.5 justify-self-end whitespace-nowrap">
+              {(() => {
+                const badge = view !== "about" ? resolveFooterUpdateBadge(state.updateInfo, state.settings, dCopy.nav) : null;
+                if (!badge) return null;
+                return (
+                  <button
+                    type="button"
+                    data-footer-update-badge={badge.kind}
+                    onClick={() => setView("about")}
+                    title={dCopy.nav.about}
+                    className="inline-flex h-5 cursor-pointer items-center gap-1.5 rounded-[2px] border border-[#e0ac42]/45 bg-[#e0ac42]/12 px-2 font-sans text-[13px] leading-none font-medium text-[#b8821e] transition-colors hover:bg-[#e0ac42]/20 dark:border-[#dfb053]/40 dark:bg-[#dfb053]/12 dark:text-[#dfb053] dark:hover:bg-[#dfb053]/20"
+                  >
+                    <span className="size-1.5 shrink-0 rounded-full bg-[#e0ac42] dark:bg-[#dfb053]" />
+                    <span className="truncate">{badge.label}</span>
+                  </button>
+                );
+              })()}
               <button
                 type="button"
                 className="inline-flex cursor-pointer items-center gap-1.5 transition-colors hover:text-foreground"
@@ -6164,7 +6207,7 @@ export default function App() {
                 {(state.updateInfo?.hasUpdate || state.updateInfo?.needsFullInstaller) && (
                   <span className="size-1.5 shrink-0 rounded-full bg-[var(--hg-accent)]" />
                 )}
-                <span>v{state.updateInfo?.currentVersion || "0.2.5"}</span>
+                <span>v{state.updateInfo?.currentVersion || "0.2.8"}</span>
               </button>
               <span aria-hidden="true">·</span>
               <span>{state.allowedRoots.length} ROOTS</span>

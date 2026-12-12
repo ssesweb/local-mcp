@@ -1,11 +1,14 @@
 "use strict";
 
-const { execFileSync, spawn } = require("node:child_process");
+const { execFile, execFileSync, spawn } = require("node:child_process");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { promisify } = require("node:util");
 const { countActiveAgentTasks } = require("../src/core/update-state.cjs");
+
+const execFileAsync = promisify(execFile);
 
 function compareSemver(a, b) {
   const pa = String(a || "0.0.0")
@@ -1784,19 +1787,285 @@ function cleanupLegacyNsisUserInstall({
   return { triggered: true, scriptPath, vbsPath, legacyDir: legacyLowerWin };
 }
 
+function isInsideBoundaryPath(rootReal, candidatePath) {
+  const cmpRoot = process.platform === "win32" ? rootReal.toLowerCase() : rootReal;
+  const cmpCand = process.platform === "win32" ? candidatePath.toLowerCase() : candidatePath;
+  const sep = path.sep;
+  const prefix = cmpRoot.endsWith(sep) ? cmpRoot : cmpRoot + sep;
+  return cmpCand === cmpRoot || cmpCand.startsWith(prefix);
+}
+
+/**
+ * Recursively verify with native Node fs.promises lstat/realpath that no symlink escapes rootDir.
+ */
+async function assertNoEscapingSymlinks(rootDir) {
+  const rootReal = await fs.promises.realpath(rootDir);
+  const stack = [rootDir];
+  while (stack.length > 0) {
+    const curDir = stack.pop();
+    const entries = await fs.promises.readdir(curDir);
+    for (const name of entries) {
+      const fullPath = path.join(curDir, name);
+      const st = await fs.promises.lstat(fullPath);
+      if (st.isSymbolicLink()) {
+        let linkTarget = "";
+        try {
+          linkTarget = await fs.promises.readlink(fullPath);
+        } catch (err) {
+          throw new Error(`mac_invalid_bundle_or_symlink: unable to inspect symlink (${err?.message || err})`);
+        }
+        const syntacticTarget = path.resolve(path.dirname(fullPath), linkTarget);
+        if (!isInsideBoundaryPath(rootDir, syntacticTarget) && !isInsideBoundaryPath(rootReal, syntacticTarget)) {
+          throw new Error(`mac_invalid_bundle_or_symlink: symlink target escapes staging root (${name} -> ${linkTarget})`);
+        }
+        try {
+          const resolvedTarget = await fs.promises.realpath(fullPath);
+          if (!isInsideBoundaryPath(rootReal, resolvedTarget)) {
+            throw new Error(`mac_invalid_bundle_or_symlink: resolved symlink escapes staging root (${name})`);
+          }
+        } catch (err) {
+          if (err?.message?.startsWith("mac_invalid_bundle_or_symlink:")) throw err;
+          throw new Error(`mac_invalid_bundle_or_symlink: dangling or invalid symlink (${name})`);
+        }
+      } else if (st.isDirectory()) {
+        stack.push(fullPath);
+      }
+    }
+  }
+}
+
+async function findStagedMacAppBundle(stageDir) {
+  const queue = [{ dir: stageDir, depth: 0 }];
+  while (queue.length > 0) {
+    const { dir, depth } = queue.shift();
+    const entries = await fs.promises.readdir(dir);
+    for (const name of entries) {
+      const fullPath = path.join(dir, name);
+      const st = await fs.promises.lstat(fullPath);
+      if (st.isSymbolicLink() || !st.isDirectory()) continue;
+      if (name.endsWith(".app") && depth <= 2) {
+        return fullPath;
+      }
+      if (depth < 2) {
+        queue.push({ dir: fullPath, depth: depth + 1 });
+      }
+    }
+  }
+  return "";
+}
+
+async function runMacStagedBundleSmokeTest(appBundlePath, { signal = null, spawnFn = spawn, timeoutMs = 25000 } = {}) {
+  const macOsDir = path.join(appBundlePath, "Contents", "MacOS");
+  if (!fs.existsSync(macOsDir) || !fs.existsSync(path.join(appBundlePath, "Contents", "Resources", "app", "desktop", "main.cjs"))) {
+    throw new Error("mac_invalid_bundle_or_symlink: missing Contents/MacOS or Contents/Resources/app/desktop/main.cjs");
+  }
+  const bins = (await fs.promises.readdir(macOsDir)).filter((name) => {
+    try {
+      const p = path.join(macOsDir, name);
+      const st = fs.lstatSync(p);
+      if (!st.isFile() || st.isSymbolicLink()) return false;
+      return process.platform === "win32" || Boolean(st.mode & 0o111);
+    } catch {
+      return false;
+    }
+  });
+  if (bins.length === 0) {
+    throw new Error("mac_invalid_bundle_or_symlink: no executable binary inside Contents/MacOS");
+  }
+  const smokeExe = path.join(macOsDir, bins[0]);
+  const smokeTmp = await fs.promises.mkdtemp(path.join(os.tmpdir(), "localmcp-mac-smoke-"));
+  const smokeDataDir = path.join(smokeTmp, "data");
+  const smokeHomeDir = path.join(smokeTmp, "home");
+  await fs.promises.mkdir(smokeDataDir, { recursive: true });
+  await fs.promises.mkdir(smokeHomeDir, { recursive: true });
+
+  const childEnv = {
+    ...process.env,
+    LOCAL_MCP_SMOKE_DATA_DIR: smokeDataDir,
+    HOME: smokeHomeDir,
+  };
+  delete childEnv.ELECTRON_RUN_AS_NODE;
+  delete childEnv.LOCAL_MCP_HOT_OVERRIDE_ACTIVE;
+  delete childEnv.LOCAL_MCP_BUNDLED_APP_DIR;
+
+  let stdoutBuf = "";
+  let stderrBuf = "";
+  try {
+    const exitCode = await new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new Error("aborted"));
+        return;
+      }
+      const child = spawnFn(smokeExe, ["--smoke-test"], {
+        cwd: macOsDir,
+        env: childEnv,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let timer = null;
+      const onAbort = () => {
+        if (timer) clearTimeout(timer);
+        try {
+          child.kill("SIGKILL");
+        } catch {}
+        reject(new Error("aborted"));
+      };
+      if (signal) signal.addEventListener("abort", onAbort, { once: true });
+      timer = setTimeout(() => {
+        if (signal) signal.removeEventListener("abort", onAbort);
+        try {
+          child.kill("SIGKILL");
+        } catch {}
+        reject(new Error("mac_pre_swap_smoke_failed: staged --smoke-test timed out"));
+      }, timeoutMs);
+      timer.unref?.();
+      child.stdout?.on("data", (c) => {
+        stdoutBuf += String(c);
+      });
+      child.stderr?.on("data", (c) => {
+        stderrBuf += String(c);
+      });
+      child.once("error", (err) => {
+        clearTimeout(timer);
+        if (signal) signal.removeEventListener("abort", onAbort);
+        reject(err);
+      });
+      child.once("exit", (code) => {
+        clearTimeout(timer);
+        if (signal) signal.removeEventListener("abort", onAbort);
+        resolve(code ?? 1);
+      });
+    });
+    if (exitCode !== 0 || !stdoutBuf.includes("MCP_DESKTOP_SMOKE_OK:")) {
+      const detail = (stderrBuf || stdoutBuf || "").trim().split(/\r?\n/).pop() || `exit=${exitCode}`;
+      throw new Error(`mac_pre_swap_smoke_failed: ${detail}`);
+    }
+  } finally {
+    safeRemoveDirSync(smokeTmp);
+  }
+}
+
+/**
+ * In-process Stage 1 macOS pre-staging: extract .zip with ditto, validate symlink containment with native lstat/realpath,
+ * strip quarantine with xattr, validate bundle layout, and run staged --smoke-test while live app stays running.
+ */
+async function prestageMacZipUpdate({
+  zipPath,
+  stageDir,
+  runSmokeCheck = true,
+  signal = null,
+  execFileFn = execFileAsync,
+  spawnFn = spawn,
+  smokeCheckFn = null,
+} = {}) {
+  if (!zipPath || !fs.existsSync(zipPath)) {
+    throw new Error("mac_zip_missing: update archive not found for pre-staging");
+  }
+  if (!stageDir) {
+    throw new Error("mac_stage_dir_missing: stageDir is required");
+  }
+
+  // 1. Optional zipinfo Zip Slip precheck when zipinfo binary is available
+  try {
+    const zipRes = await execFileFn("zipinfo", ["-1", zipPath], { signal, maxBuffer: 8 * 1024 * 1024 });
+    const lines = String(zipRes?.stdout || "").split(/\r?\n/).filter(Boolean);
+    for (const entry of lines) {
+      const check = validateArchiveEntryPath(entry, stageDir);
+      if (!check.ok) {
+        throw new Error(`mac_zip_slip_or_extract_failed: unsafe archive entry (${entry}: ${check.reason})`);
+      }
+    }
+  } catch (err) {
+    if (err?.message?.startsWith("mac_zip_slip") || signal?.aborted) throw err;
+  }
+
+  safeRemoveDirSync(stageDir);
+  await fs.promises.mkdir(stageDir, { recursive: true });
+
+  try {
+    await execFileFn("/usr/bin/ditto", ["-x", "-k", zipPath, stageDir], {
+      signal,
+      maxBuffer: 8 * 1024 * 1024,
+    });
+    await assertNoEscapingSymlinks(stageDir);
+
+    const stagedAppBundlePath = await findStagedMacAppBundle(stageDir);
+    if (
+      !stagedAppBundlePath ||
+      !fs.existsSync(path.join(stagedAppBundlePath, "Contents", "MacOS")) ||
+      !fs.existsSync(path.join(stagedAppBundlePath, "Contents", "Resources", "app", "desktop", "main.cjs"))
+    ) {
+      throw new Error("mac_invalid_bundle_or_symlink: incomplete .app bundle in archive");
+    }
+
+    try {
+      await execFileFn("/usr/bin/xattr", ["-cr", stagedAppBundlePath], { signal });
+    } catch {}
+
+    if (runSmokeCheck) {
+      if (typeof smokeCheckFn === "function") {
+        await smokeCheckFn(stagedAppBundlePath, { signal });
+      } else {
+        await runMacStagedBundleSmokeTest(stagedAppBundlePath, { signal, spawnFn });
+      }
+    }
+    return { ok: true, stageDir, stagedAppBundlePath };
+  } catch (err) {
+    safeRemoveDirSync(stageDir);
+    throw err;
+  }
+}
+
+/**
+ * Single-flight re-entrancy guard for applying prepared full updates.
+ * Releases lock if aborted/cancelled/failed before spawning external updater; preserves lock once updater runs until exit.
+ */
+async function applyPreparedFullUpdateLocked(lockTarget, runApply) {
+  if (!lockTarget || typeof lockTarget !== "object") {
+    throw new Error("lockTarget is required");
+  }
+  if (lockTarget._applyingUpdate) {
+    return { ok: false, skipped: true, reason: "apply_in_progress" };
+  }
+  lockTarget._applyingUpdate = true;
+  let keepLockUntilQuit = false;
+  try {
+    const res = await runApply(() => {
+      keepLockUntilQuit = true;
+    });
+    if (res && res.launchedInstaller) {
+      keepLockUntilQuit = true;
+    }
+    return res;
+  } finally {
+    if (!keepLockUntilQuit) {
+      lockTarget._applyingUpdate = false;
+    }
+  }
+}
+
 function buildMacSilentUpdateScript() {
   return [
     "#!/bin/sh",
+    "mac_log() {",
+    "  if [ -n \"$__MCP_UPD_DATA_DIR\" ]; then",
+    "    mkdir -p \"$__MCP_UPD_DATA_DIR/.mcp-logs\" 2>/dev/null || true",
+    "    TS=$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || printf 'unknown-time')",
+    "    printf '%s %s\\n' \"$TS\" \"$1\" >> \"$__MCP_UPD_DATA_DIR/.mcp-logs/mac-updater.log\" 2>/dev/null || true",
+    "  fi",
+    "}",
+    "mac_log \"updater_started pid=${__MCP_UPD_PID:-0} app=${__MCP_UPD_APP:-none} staged=${__MCP_UPD_STAGED_APP:-none} ver=${__MCP_UPD_VERSION:-unknown}\"",
     "i=0",
     "while [ \"$i\" -lt 120 ]; do",
-    "  if ! kill -0 \"$__MCP_UPD_PID\" 2>/dev/null; then",
+    "  if [ -z \"$__MCP_UPD_PID\" ] || ! kill -0 \"$__MCP_UPD_PID\" 2>/dev/null; then",
     "    break",
     "  fi",
     "  sleep 0.25",
     "  i=$((i + 1))",
     "done",
+    "mac_log \"parent_exited pid=${__MCP_UPD_PID:-0}\"",
     "mac_record_failure() {",
     "  REASON=\"$1\"",
+    "  mac_log \"failure reason=$REASON target=$__MCP_UPD_APP staged=${__MCP_UPD_STAGED_APP:-none}\"",
     "  if [ -n \"$__MCP_UPD_DATA_DIR\" ]; then",
     "    rm -f \"$__MCP_UPD_DATA_DIR/.mcp-artifacts/post-update-state.json\"",
     "    mkdir -p \"$__MCP_UPD_DATA_DIR/.mcp-artifacts\"",
@@ -1827,9 +2096,14 @@ function buildMacSilentUpdateScript() {
     "    ' \"$__MCP_UPD_DATA_DIR/.mcp-artifacts/update-circuit.json\" \"$__MCP_UPD_VERSION\" \"$REASON\" 2>/dev/null || true",
     "  fi",
     "}",
+    "mac_check_symlinks() {",
+    "  CHK_ROOT=\"$1\"",
+    "  [ -d \"$CHK_ROOT\" ] || return 1",
+    "  find \"$CHK_ROOT\" -type l -print0 2>/dev/null | /usr/bin/perl -MCwd=abs_path -e 'my $r=abs_path($ARGV[0]); exit 1 unless defined $r; local $/=\"\\0\"; while(my $l=<STDIN>){chomp $l; next unless length $l; my $t=abs_path($l); if(!defined $t || ($t ne $r && index($t, $r.\"/\")!=0)){exit 2;}} exit 0;' \"$CHK_ROOT\"",
+    "}",
     "mac_smoke_check() {",
     "  APP_PATH=\"$1\"",
-    "  SMOKE_BIN=$(find \"$APP_PATH/Contents/MacOS\" -maxdepth 1 -type f -perm +111 2>/dev/null | head -n 1)",
+    "  SMOKE_BIN=$(find \"$APP_PATH/Contents/MacOS\" -maxdepth 1 -type f -perm -100 2>/dev/null | head -n 1)",
     "  [ -n \"$SMOKE_BIN\" ] || return 1",
     "  [ -f \"$APP_PATH/Contents/Resources/app/desktop/main.cjs\" ] || return 1",
     "  SMOKE_TMP=$(mktemp -d \"${TMPDIR:-/tmp}/localmcp-mac-smoke.XXXXXX\") || return 1",
@@ -1856,7 +2130,6 @@ function buildMacSilentUpdateScript() {
     "  [ \"$OUT_OK\" = \"1\" ]",
     "}",
     "rm -rf \"$__MCP_UPD_STAGE\"",
-    "mkdir -p \"$__MCP_UPD_STAGE\"",
     "LAUNCH_APP=\"$__MCP_UPD_APP\"",
     "APP_PARENT=$(dirname \"$__MCP_UPD_APP\")",
     "case \"$__MCP_UPD_APP\" in",
@@ -1867,75 +2140,113 @@ function buildMacSilentUpdateScript() {
     "if [ ! -w \"$APP_PARENT\" ] || { [ -e \"$__MCP_UPD_APP\" ] && [ ! -w \"$__MCP_UPD_APP\" ]; }; then",
     "  mac_record_failure \"macos_app_not_writable\"",
     "  rm -rf \"$__MCP_UPD_STAGE\" \"$__MCP_UPD_ZIP\"",
-    "  if [ -d \"$LAUNCH_APP\" ]; then /usr/bin/open -n -a \"$LAUNCH_APP\" --args --hot-relaunch; fi",
+    "  if [ -d \"$LAUNCH_APP\" ] && [ \"${__MCP_UPD_SKIP_RELAUNCH:-0}\" != \"1\" ]; then /usr/bin/open -n -a \"$LAUNCH_APP\" --args --hot-relaunch; fi",
     "  rm -f \"$0\"",
     "  exit 0",
     "fi",
-    "ZIP_SAFE=1",
-    "if command -v zipinfo >/dev/null 2>&1; then",
-    "  if zipinfo -1 \"$__MCP_UPD_ZIP\" 2>/dev/null | grep -Eq '(^|[\\/])\\.\\.([\\/]|$)|^/|\\\\|^[A-Za-z]:'; then",
-    "    ZIP_SAFE=0",
+    "PRESTAGED_OK=0",
+    "READY_TO_SWAP=0",
+    "NEW_APP=\"\"",
+    "if [ -n \"${__MCP_UPD_STAGED_APP:-}\" ] && [ -d \"$__MCP_UPD_STAGED_APP\" ] && [ ! -L \"$__MCP_UPD_STAGED_APP\" ] && [ -d \"$__MCP_UPD_STAGED_APP/Contents/MacOS\" ] && [ -f \"$__MCP_UPD_STAGED_APP/Contents/Resources/app/desktop/main.cjs\" ]; then",
+    "  if mac_check_symlinks \"$__MCP_UPD_STAGED_APP\"; then",
+    "    PRESTAGED_OK=1",
+    "    READY_TO_SWAP=1",
+    "    NEW_APP=\"$__MCP_UPD_STAGED_APP\"",
+    "    mac_log \"using_prestaged_app path=$NEW_APP\"",
+    "  else",
+    "    mac_log \"prestaged_symlink_check_failed path=$__MCP_UPD_STAGED_APP\"",
+    "    rm -rf \"$__MCP_UPD_STAGED_APP\"",
     "  fi",
     "fi",
-    "if [ \"$ZIP_SAFE\" = \"1\" ] && /usr/bin/ditto -x -k \"$__MCP_UPD_ZIP\" \"$__MCP_UPD_STAGE\"; then",
-    "  SYMLINK_SAFE=1",
-    "  if ! /usr/bin/perl -MCwd=abs_path -e 'my $r=abs_path($ARGV[0]); exit 1 unless defined $r; while(my $l=<STDIN>){chomp $l; next unless length $l; my $t=abs_path($l); if(!defined $t || ($t ne $r && index($t, $r.\"/\")!=0)){exit 2;}} exit 0;' \"$__MCP_UPD_STAGE\" < <(find \"$__MCP_UPD_STAGE\" -type l); then",
-    "    SYMLINK_SAFE=0",
+    "if [ \"$READY_TO_SWAP\" != \"1\" ]; then",
+    "  mkdir -p \"$__MCP_UPD_STAGE\"",
+    "  ZIP_SAFE=1",
+    "  if [ -z \"$__MCP_UPD_ZIP\" ] || [ ! -f \"$__MCP_UPD_ZIP\" ]; then",
+    "    ZIP_SAFE=0",
+    "  elif command -v zipinfo >/dev/null 2>&1; then",
+    "    if zipinfo -1 \"$__MCP_UPD_ZIP\" 2>/dev/null | grep -Eq '(^|[\\/])\\.\\.([\\/]|$)|^/|\\\\|^[A-Za-z]:'; then",
+    "      ZIP_SAFE=0",
+    "    fi",
     "  fi",
-    "  NEW_APP=$(find \"$__MCP_UPD_STAGE\" -maxdepth 2 -name '*.app' -type d | head -n 1)",
-    "  if [ \"$SYMLINK_SAFE\" = \"1\" ] && [ -n \"$NEW_APP\" ] && [ -d \"$NEW_APP/Contents/MacOS\" ] && [ -f \"$NEW_APP/Contents/Resources/app/desktop/main.cjs\" ]; then",
-    "    /usr/bin/xattr -cr \"$NEW_APP\" 2>/dev/null || true",
-    "    if ! mac_smoke_check \"$NEW_APP\"; then",
-    "      mac_record_failure \"mac_pre_swap_smoke_failed\"",
-    "    else",
-    "      TARGET_APP=\"$__MCP_UPD_APP\"",
-    "      NEW_BASE=$(basename \"$NEW_APP\")",
-    "      OLD_BASE=$(basename \"$__MCP_UPD_APP\")",
-    "      if [ \"$OLD_BASE\" = \"本地智控.app\" ] && [ \"$NEW_BASE\" = \"LocalMCP.app\" ]; then",
-    "        TARGET_APP=\"${APP_PARENT}/LocalMCP.app\"",
-    "      fi",
-    "      BACKUP_OLD=\"${__MCP_UPD_APP}.bak.$$\"",
-    "      BACKUP_TGT=\"\"",
-    "      OLD_MOVED=0",
-    "      TGT_MOVED=0",
-    "      rm -rf \"$BACKUP_OLD\"",
-    "      if [ ! -e \"$__MCP_UPD_APP\" ] || mv \"$__MCP_UPD_APP\" \"$BACKUP_OLD\"; then",
-    "        [ -d \"$BACKUP_OLD\" ] && OLD_MOVED=1",
-    "        if [ \"$TARGET_APP\" != \"$__MCP_UPD_APP\" ] && [ -e \"$TARGET_APP\" ]; then",
-    "          BACKUP_TGT=\"${TARGET_APP}.bak.$$\"",
-    "          rm -rf \"$BACKUP_TGT\"",
-    "          if mv \"$TARGET_APP\" \"$BACKUP_TGT\"; then",
-    "            TGT_MOVED=1",
-    "          fi",
-    "        fi",
-    "        if { mv \"$NEW_APP\" \"$TARGET_APP\" 2>/dev/null || /usr/bin/ditto \"$NEW_APP\" \"$TARGET_APP\"; } && mac_smoke_check \"$TARGET_APP\"; then",
-    "          /usr/bin/xattr -cr \"$TARGET_APP\" 2>/dev/null || true",
-    "          rm -rf \"$BACKUP_OLD\"",
-    "          [ -n \"$BACKUP_TGT\" ] && rm -rf \"$BACKUP_TGT\"",
-    "          LAUNCH_APP=\"$TARGET_APP\"",
-    "        else",
-    "          rm -rf \"$TARGET_APP\"",
-    "          if [ \"$TGT_MOVED\" = \"1\" ] && [ -d \"$BACKUP_TGT\" ]; then",
-    "            mv \"$BACKUP_TGT\" \"$TARGET_APP\"",
-    "          fi",
-    "          if [ \"$OLD_MOVED\" = \"1\" ] && [ -d \"$BACKUP_OLD\" ]; then",
-    "            mv \"$BACKUP_OLD\" \"$__MCP_UPD_APP\"",
-    "          fi",
-    "          LAUNCH_APP=\"$__MCP_UPD_APP\"",
-    "          mac_record_failure \"mac_swap_or_post_smoke_failed\"",
-    "        fi",
+    "  if [ \"$ZIP_SAFE\" = \"1\" ] && /usr/bin/ditto -x -k \"$__MCP_UPD_ZIP\" \"$__MCP_UPD_STAGE\"; then",
+    "    mac_log \"fallback_extract_zip_ok stage=$__MCP_UPD_STAGE\"",
+    "    SYMLINK_SAFE=1",
+    "    if ! mac_check_symlinks \"$__MCP_UPD_STAGE\"; then",
+    "      SYMLINK_SAFE=0",
+    "    fi",
+    "    NEW_APP=$(find \"$__MCP_UPD_STAGE\" -maxdepth 2 -name '*.app' -type d | head -n 1)",
+    "    if [ \"$SYMLINK_SAFE\" = \"1\" ] && [ -n \"$NEW_APP\" ] && [ -d \"$NEW_APP/Contents/MacOS\" ] && [ -f \"$NEW_APP/Contents/Resources/app/desktop/main.cjs\" ]; then",
+    "      /usr/bin/xattr -cr \"$NEW_APP\" 2>/dev/null || true",
+    "      if ! mac_smoke_check \"$NEW_APP\"; then",
+    "        mac_record_failure \"mac_pre_swap_smoke_failed\"",
     "      else",
-    "        mac_record_failure \"mac_backup_move_failed\"",
+    "        READY_TO_SWAP=1",
     "      fi",
+    "    else",
+    "      mac_record_failure \"mac_invalid_bundle_or_symlink\"",
     "    fi",
     "  else",
-    "    mac_record_failure \"mac_invalid_bundle_or_symlink\"",
+    "    mac_record_failure \"mac_zip_slip_or_extract_failed\"",
     "  fi",
-    "else",
-    "  mac_record_failure \"mac_zip_slip_or_extract_failed\"",
+    "fi",
+    "if [ \"$READY_TO_SWAP\" = \"1\" ]; then",
+    "  TARGET_APP=\"$__MCP_UPD_APP\"",
+    "  NEW_BASE=$(basename \"$NEW_APP\")",
+    "  OLD_BASE=$(basename \"$__MCP_UPD_APP\")",
+    "  if [ \"$OLD_BASE\" = \"本地智控.app\" ] && [ \"$NEW_BASE\" = \"LocalMCP.app\" ]; then",
+    "    TARGET_APP=\"${APP_PARENT}/LocalMCP.app\"",
+    "  fi",
+    "  BACKUP_OLD=\"${__MCP_UPD_APP}.bak.$$\"",
+    "  BACKUP_TGT=\"\"",
+    "  OLD_MOVED=0",
+    "  TGT_MOVED=0",
+    "  rm -rf \"$BACKUP_OLD\"",
+    "  mac_log \"swap_begin new=$NEW_APP target=$TARGET_APP prestaged=$PRESTAGED_OK\"",
+    "  if [ ! -e \"$__MCP_UPD_APP\" ] || mv \"$__MCP_UPD_APP\" \"$BACKUP_OLD\"; then",
+    "    [ -d \"$BACKUP_OLD\" ] && OLD_MOVED=1",
+    "    if [ \"$TARGET_APP\" != \"$__MCP_UPD_APP\" ] && [ -e \"$TARGET_APP\" ]; then",
+    "      BACKUP_TGT=\"${TARGET_APP}.bak.$$\"",
+    "      rm -rf \"$BACKUP_TGT\"",
+    "      if mv \"$TARGET_APP\" \"$BACKUP_TGT\"; then",
+    "        TGT_MOVED=1",
+    "      fi",
+    "    fi",
+    "    SWAP_OK=0",
+    "    if { mv \"$NEW_APP\" \"$TARGET_APP\" 2>/dev/null || /usr/bin/ditto \"$NEW_APP\" \"$TARGET_APP\"; } && [ -d \"$TARGET_APP/Contents/MacOS\" ] && [ -f \"$TARGET_APP/Contents/Resources/app/desktop/main.cjs\" ]; then",
+    "      if [ \"$PRESTAGED_OK\" = \"1\" ] && [ \"${__MCP_UPD_POST_SWAP_SMOKE:-0}\" != \"1\" ]; then",
+    "        SWAP_OK=1",
+    "      elif mac_smoke_check \"$TARGET_APP\"; then",
+    "        SWAP_OK=1",
+    "      fi",
+    "    fi",
+    "    if [ \"$SWAP_OK\" = \"1\" ]; then",
+    "      /usr/bin/xattr -cr \"$TARGET_APP\" 2>/dev/null || true",
+    "      rm -rf \"$BACKUP_OLD\"",
+    "      [ -n \"$BACKUP_TGT\" ] && rm -rf \"$BACKUP_TGT\"",
+    "      LAUNCH_APP=\"$TARGET_APP\"",
+    "      mac_log \"swap_ok target=$LAUNCH_APP\"",
+    "    else",
+    "      mac_log \"swap_failed_rollback target=$TARGET_APP old=$__MCP_UPD_APP\"",
+    "      rm -rf \"$TARGET_APP\"",
+    "      if [ \"$TGT_MOVED\" = \"1\" ] && [ -d \"$BACKUP_TGT\" ]; then",
+    "        mv \"$BACKUP_TGT\" \"$TARGET_APP\"",
+    "      fi",
+    "      if [ \"$OLD_MOVED\" = \"1\" ] && [ -d \"$BACKUP_OLD\" ]; then",
+    "        mv \"$BACKUP_OLD\" \"$__MCP_UPD_APP\"",
+    "      fi",
+    "      LAUNCH_APP=\"$__MCP_UPD_APP\"",
+    "      mac_record_failure \"mac_swap_or_post_smoke_failed\"",
+    "    fi",
+    "  else",
+    "    mac_record_failure \"mac_backup_move_failed\"",
+    "  fi",
     "fi",
     "rm -rf \"$__MCP_UPD_STAGE\" \"$__MCP_UPD_ZIP\"",
+    "if [ -n \"$__MCP_UPD_DATA_DIR\" ] && [ -d \"$__MCP_UPD_DATA_DIR/.mcp-artifacts/staged-mac-update\" ]; then",
+    "  rm -rf \"$__MCP_UPD_DATA_DIR/.mcp-artifacts/staged-mac-update\"",
+    "fi",
     "if [ -d \"$LAUNCH_APP\" ] && [ \"${__MCP_UPD_SKIP_RELAUNCH:-0}\" != \"1\" ]; then",
+    "  mac_log \"relaunch target=$LAUNCH_APP silent=${__MCP_UPD_SILENT:-0} reconnect=${__MCP_UPD_RECONNECT:-0}\"",
     "  if [ \"$__MCP_UPD_SILENT\" = \"1\" ] && [ \"$__MCP_UPD_RECONNECT\" = \"1\" ]; then",
     "    /usr/bin/open -n -g -j -a \"$LAUNCH_APP\" --args --hot-relaunch --silent --reconnect-once",
     "  elif [ \"$__MCP_UPD_SILENT\" = \"1\" ]; then",
@@ -1960,6 +2271,7 @@ function buildMacSilentUpdateScript() {
 
 function launchMacSilentInstaller({
   zipPath,
+  stagedAppPath = "",
   currentPid = process.pid,
   appBundlePath,
   relaunchArgs = [],
@@ -1976,6 +2288,13 @@ function launchMacSilentInstaller({
   if (!safeBundle.ok) {
     throw new Error(`Refusing unsafe macOS appBundlePath (${safeBundle.reason}): ${appBundlePath}`);
   }
+  let safeStagedApp = "";
+  if (stagedAppPath) {
+    const checkStaged = validateSafeMacAppBundle(stagedAppPath, { requireExisting: true });
+    if (checkStaged.ok && fs.existsSync(path.join(stagedAppPath, "Contents", "Resources", "app", "desktop", "main.cjs"))) {
+      safeStagedApp = process.platform === "darwin" ? checkStaged.resolved : path.resolve(stagedAppPath);
+    }
+  }
   const scriptPath = path.join(tmpDir, `localmcp-mac-update-${Date.now()}.sh`);
   const stageDir = path.join(tmpDir, `localmcp-mac-stage-${Date.now()}`);
   fs.writeFileSync(scriptPath, buildMacSilentUpdateScript() + "\n", { encoding: "utf8", mode: 0o700 });
@@ -1984,7 +2303,8 @@ function launchMacSilentInstaller({
   const childEnv = {
     ...env,
     __MCP_UPD_PID: String(currentPid),
-    __MCP_UPD_ZIP: zipPath,
+    __MCP_UPD_ZIP: String(zipPath || ""),
+    __MCP_UPD_STAGED_APP: safeStagedApp,
     __MCP_UPD_APP: safeBundle.resolved,
     __MCP_UPD_STAGE: stageDir,
     __MCP_UPD_VERSION: String(targetVersion || ""),
@@ -2000,7 +2320,7 @@ function launchMacSilentInstaller({
     env: childEnv,
   });
   child?.unref?.();
-  return { scriptPath, stageDir, appBundlePath: safeBundle.resolved };
+  return { scriptPath, stageDir, stagedAppPath: safeStagedApp, appBundlePath: safeBundle.resolved };
 }
 
 function buildMacAppRelaunchScript() {
@@ -2336,4 +2656,7 @@ module.exports = {
   launchWindowsUninstallScript,
   buildMacUninstallScript,
   launchMacUninstallScript,
+  assertNoEscapingSymlinks,
+  prestageMacZipUpdate,
+  applyPreparedFullUpdateLocked,
 };

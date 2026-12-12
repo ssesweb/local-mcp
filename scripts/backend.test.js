@@ -15439,6 +15439,203 @@ test("App.jsx modular short action buttons align to 64x32px with trilingual anti
   assert.equal(evalCls(getUiCopy("ja").desktop.connect.cancelBtn), "h-8 min-w-[64px] shrink-0 px-2 justify-center");
 });
 
+test("macOS in-process pre-staging rejects escaping symlinks/failed smoke without exiting, POSIX script syntax passes, and apply mutex blocks concurrent re-entry", async (t) => {
+  const dir = await temporary(t);
+  const outsideDir = await temporary(t);
+  await writeFile(path.join(outsideDir, "secret.txt"), "do-not-escape", "utf8");
+
+  // 1. assertNoEscapingSymlinks + prestageMacZipUpdate
+  const fakeZip = path.join(dir, "LocalMCP-9.9.9-mac-arm64.zip");
+  await writeFile(fakeZip, "PK-stub", "utf8");
+  const stageGood = path.join(dir, "stage-good");
+  const populateApp = async (targetDir, { withEscapingLink = false } = {}) => {
+    const appDir = path.join(targetDir, "LocalMCP.app");
+    await mkdir(path.join(appDir, "Contents", "MacOS"), { recursive: true });
+    await mkdir(path.join(appDir, "Contents", "Resources", "app", "desktop"), { recursive: true });
+    await writeFile(path.join(appDir, "Contents", "MacOS", "LocalMCP"), "#!/bin/sh\necho MCP_DESKTOP_SMOKE_OK:{\"version\":\"9.9.9\"}\n", "utf8");
+    await writeFile(path.join(appDir, "Contents", "Resources", "app", "desktop", "main.cjs"), "// main\n", "utf8");
+    if (withEscapingLink) {
+      const linkDest = path.join(appDir, "Contents", "Resources", "escape-link");
+      await symlink(outsideDir, linkDest, process.platform === "win32" ? "junction" : "dir");
+    }
+  };
+
+  let xattrCalled = false;
+  let smokeCalled = false;
+  const goodRes = await hotUpdater.prestageMacZipUpdate({
+    zipPath: fakeZip,
+    stageDir: stageGood,
+    execFileFn: async (bin, args) => {
+      if (bin === "zipinfo") return { stdout: "LocalMCP.app/Contents/MacOS/LocalMCP\n" };
+      if (bin === "/usr/bin/ditto") {
+        await populateApp(args[args.length - 1], { withEscapingLink: false });
+        return { stdout: "" };
+      }
+      if (bin === "/usr/bin/xattr") {
+        xattrCalled = true;
+        return { stdout: "" };
+      }
+      return { stdout: "" };
+    },
+    smokeCheckFn: async (appPath) => {
+      smokeCalled = true;
+      assert.ok(appPath.endsWith("LocalMCP.app"));
+    },
+  });
+  assert.equal(goodRes.ok, true);
+  assert.equal(xattrCalled, true);
+  assert.equal(smokeCalled, true);
+  assert.ok(existsSync(path.join(goodRes.stagedAppBundlePath, "Contents", "Resources", "app", "desktop", "main.cjs")));
+
+  // Escaping symlink/junction must fail and clean staging dir
+  const stageEscape = path.join(dir, "stage-escape");
+  await assert.rejects(
+    () =>
+      hotUpdater.prestageMacZipUpdate({
+        zipPath: fakeZip,
+        stageDir: stageEscape,
+        execFileFn: async (bin, args) => {
+          if (bin === "zipinfo") return { stdout: "" };
+          if (bin === "/usr/bin/ditto") {
+            await populateApp(args[args.length - 1], { withEscapingLink: true });
+          }
+          return { stdout: "" };
+        },
+        smokeCheckFn: async () => {},
+      }),
+    /mac_invalid_bundle_or_symlink/
+  );
+  assert.equal(existsSync(stageEscape), false, "failed pre-staging must clean up staging folder");
+
+  // 2. RuntimeManager keeps running on failed pre-staging, writes desktop-main.log + updateInfo.error, and preserves readyToApply=false
+  let prestageShouldFail = true;
+  let fakeZipBytes = Buffer.from("mac-update-zip-payload");
+  let fakeZipSha = createHash("sha256").update(fakeZipBytes).digest("hex");
+  const srv = createHttpServer((req, res) => {
+    if (req.url === "/SHA256SUMS.txt") {
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end(`${fakeZipSha}  LocalMCP-9.9.9-mac-arm64.zip\n`);
+      return;
+    }
+    res.writeHead(200, {
+      "content-type": "application/zip",
+      "content-length": String(fakeZipBytes.length),
+    });
+    res.end(fakeZipBytes);
+  });
+  await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => srv.close(() => resolve())));
+  const srvOrigin = `http://127.0.0.1:${srv.address().port}`;
+
+  const rtDir = path.join(dir, "rt-data");
+  const mgr = new RuntimeManager(root, {
+    dataDir: rtDir,
+    enableMacPrestage: true,
+    prestageMacZipFn: async ({ stageDir }) => {
+      assert.equal(mgr.updateInfo.verifying, true, "verifying must remain true during in-process pre-staging");
+      assert.equal(mgr.updateInfo.readyToApply, false, "readyToApply must stay false until pre-staging finishes");
+      if (prestageShouldFail) {
+        throw new Error("mac_pre_swap_smoke_failed: exit=1");
+      }
+      await populateApp(stageDir);
+      return { ok: true, stageDir, stagedAppBundlePath: path.join(stageDir, "LocalMCP.app") };
+    },
+  });
+  mgr.getTrustedReleaseHostRegex = () => /^http:\/\/127\.0\.0\.1:\d+\//;
+  mgr.updateInfo = {
+    ...mgr.updateInfo,
+    hasUpdate: true,
+    latestVersion: "9.9.9",
+    updateMode: "full",
+    expectedBytes: fakeZipBytes.length,
+    downloadUrl: `${srvOrigin}/LocalMCP-9.9.9-mac-arm64.zip`,
+    checksumsUrl: `${srvOrigin}/SHA256SUMS.txt`,
+    sha256Map: { "LocalMCP-9.9.9-mac-arm64.zip": fakeZipSha },
+  };
+  try {
+    await assert.rejects(() => mgr.downloadAndPrepareUpdate({ force: true }), /mac_pre_swap_smoke_failed/);
+    assert.equal(mgr.disposed, false, "pre-staging failure must never shut down running app");
+    assert.equal(mgr.updateInfo.readyToApply, false);
+    assert.equal(mgr.updateInfo.verifying, false);
+    assert.match(mgr.updateInfo.error, /mac_pre_swap_smoke_failed/);
+    const mainLog = await readFile(mgr.mainLogPath, "utf8");
+    assert.match(mainLog, /mac_pre_swap_smoke_failed/);
+
+    prestageShouldFail = false;
+    const okPrep = await mgr.downloadAndPrepareUpdate({ force: true });
+    assert.equal(okPrep.ok, true);
+    assert.equal(mgr.updateInfo.readyToApply, true);
+    assert.ok(okPrep.stagedAppBundlePath.endsWith("LocalMCP.app"));
+    assert.equal(mgr.updateInfo.stagedAppBundlePath, okPrep.stagedAppBundlePath);
+  } finally {
+    await mgr.dispose();
+  }
+
+  // 3. Re-entrancy mutex blocks concurrent invocation during async SHA-256 / launch window
+  const mutexState = { _applyingUpdate: false };
+  let launchCount = 0;
+  const pA = hotUpdater.applyPreparedFullUpdateLocked(mutexState, async (markLaunched) => {
+    await delay(40);
+    markLaunched();
+    launchCount += 1;
+    return { ok: true, launchedInstaller: true };
+  });
+  const pB = hotUpdater.applyPreparedFullUpdateLocked(mutexState, async () => {
+    launchCount += 1;
+    return { ok: true, launchedInstaller: true };
+  });
+  const [resA, resB] = await Promise.all([pA, pB]);
+  assert.equal(resA.ok, true);
+  assert.equal(resB.ok, false);
+  assert.equal(resB.skipped, true);
+  assert.equal(resB.reason, "apply_in_progress");
+  assert.equal(launchCount, 1);
+  assert.equal(mutexState._applyingUpdate, true, "lock must persist once detached updater spawned until exit");
+
+  const errState = { _applyingUpdate: false };
+  await assert.rejects(
+    () =>
+      hotUpdater.applyPreparedFullUpdateLocked(errState, async () => {
+        throw new Error("sha256_mismatch");
+      }),
+    /sha256_mismatch/
+  );
+  assert.equal(errState._applyingUpdate, false, "pre-launch failure must release lock cleanly");
+
+  // 4. All 4 macOS updater scripts & install.sh must have zero Bashisms; real sh -n and POSIX script swap/rollback
+  const macScript = hotUpdater.buildMacSilentUpdateScript();
+  assert.ok(macScript.includes("mac-updater.log"));
+  assert.match(macScript, /-print0(?:\s+2>\/dev\/null)?\s+\|\s+\/usr\/bin\/perl/);
+  assert.doesNotMatch(macScript, /(?:^|[^=])(?:<\(|>\()|(?:^|\s)\[\[(?:\s|$)/);
+  assert.doesNotMatch(await readFile(path.join(root, "scripts", "install.sh"), "utf8"), /(?:^|[^=])(?:<\(|>\()/);
+});
+
+test("footer background update indicator renders trilingual states only outside about page with >=13px and <=3px radius", async () => {
+  const { getUiCopy } = await import("../src/ui/copy.js");
+  const appSrc = await readFile(path.join(root, "desktop", "renderer-src", "App.jsx"), "utf8");
+  const fnMatch = appSrc.match(/function resolveFooterUpdateBadge\(updateInfo, settings, navCopy\) \{[\s\S]*?\n\}/);
+  assert.ok(fnMatch, "resolveFooterUpdateBadge helper must exist in App.jsx");
+  assert.match(appSrc, /view !== "about" \? resolveFooterUpdateBadge/);
+  assert.match(appSrc, /data-footer-update-badge=\{badge\.kind\}.*rounded-\[2px\].*text-\[13px\]/s);
+
+  const evalBadge = new Function(`${fnMatch[0]}; return resolveFooterUpdateBadge;`)();
+  for (const locale of ["zh", "en", "ja"]) {
+    const nav = getUiCopy(locale).desktop.nav;
+    assert.ok(nav.updateDownloadingTip && nav.updateVerifyingTip && nav.updateReadyTip);
+    const dl = evalBadge({ downloading: true, downloadProgress: 68 }, { updatePolicy: "auto_hot_notify_restart" }, nav);
+    assert.equal(dl.kind, "downloading");
+    assert.ok(dl.label.includes("68%"));
+    const ver = evalBadge({ verifying: true }, { updatePolicy: "auto_hot_notify_restart" }, nav);
+    assert.equal(ver.kind, "verifying");
+    assert.equal(ver.label, nav.updateVerifyingTip);
+    const rdy = evalBadge({ readyToApply: true, hasUpdate: true, latestVersion: "0.2.9" }, { updatePolicy: "auto_hot_notify_restart" }, nav);
+    assert.equal(rdy.kind, "ready");
+    assert.ok(rdy.label.includes("0.2.9"));
+    assert.equal(evalBadge({ downloading: true, downloadProgress: 50 }, { updatePolicy: "disabled" }, nav), null);
+  }
+});
+
+
 
 
 
