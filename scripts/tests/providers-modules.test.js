@@ -49,7 +49,17 @@ import { checkClaudeErrorText, parseClaudeLine } from "../../src/agents/provider
 import { parseGeminiLine } from "../../src/agents/providers/gemini.js";
 import { parseOpenCodeLine } from "../../src/agents/providers/opencode.js";
 import { parseCodeBuddyLine } from "../../src/agents/providers/workbuddy.js";
-import { parseZCodeLine } from "../../src/agents/providers/zcode.js";
+import {
+  buildZCodeOverlayConfig,
+  createZCodeAdapter,
+  lookupZCodeSessionMeta,
+  parseZCodeLine,
+  prepareZCodeCliRuntime,
+  supportsZCodeAppServer,
+  syncZCodeTasksIndex,
+} from "../../src/agents/providers/zcode.js";
+import { shouldInjectElectronRunAsNode } from "../../src/agents/process-utils.js";
+import { createAgentHub } from "../../src/agents/hub.js";
 import {
   decodeBase64Url,
   encodeBase64Url,
@@ -605,4 +615,322 @@ test("Antigravity cancel calls CancelCascadeInvocation via Connect-RPC, falls ba
   assert.deepEqual(res4, { processKilled: false, remoteStopSupported: false });
   assert.equal(rpcCalls.length, 0);
   assert.equal(agentApiCalls.length, 0);
+});
+
+test("shouldInjectElectronRunAsNode detects Electron runtime and LocalMCP executable across platforms", () => {
+  assert.equal(shouldInjectElectronRunAsNode("/Applications/LocalMCP.app/Contents/MacOS/LocalMCP", {}), true);
+  assert.equal(shouldInjectElectronRunAsNode("C:\\Users\\demo\\AppData\\Local\\Programs\\LocalMCP\\LocalMCP.exe", {}), true);
+  assert.equal(shouldInjectElectronRunAsNode("/usr/local/bin/node", { electron: "45.6.0" }), true);
+  assert.equal(shouldInjectElectronRunAsNode("/opt/homebrew/bin/node", { node: "26.3.0" }), false);
+});
+
+test("ZCode app-server overlay bridging, SQLite session lookup, tasks-index sync, and hub E2E dispatch/resume", async (t) => {
+  const { existsSync, readFileSync, realpathSync, statSync } = await import("node:fs");
+  const root = realpathSync(await makeTempDir(t));
+  const home = path.join(root, "home");
+  const projDir = path.join(root, "workspace-project");
+  const draftDir = path.join(home, ".zcode", "workspace", "draft-b481554e-dd81-4993-b5e5-f314314ce60b");
+  await mkdir(projDir, { recursive: true });
+  await mkdir(draftDir, { recursive: true });
+
+  // 1. Setup ZCode v2 config + provider_config + two cached builtin revisions
+  const v2Dir = path.join(home, ".zcode", "v2");
+  const rev10Dir = path.join(v2Dir, "runtime", "provider", "rev10");
+  const rev52Dir = path.join(v2Dir, "runtime", "provider", "rev52");
+  await mkdir(rev10Dir, { recursive: true });
+  await mkdir(rev52Dir, { recursive: true });
+
+  const builtinRev10 = path.join(rev10Dir, "zcode-builtin.json");
+  const builtinRev52 = path.join(rev52Dir, "zcode-builtin.json");
+  await writeFile(
+    builtinRev10,
+    JSON.stringify({
+      revision: 10,
+      config: { providerConfigRules: { templateRules: [{ templateId: "bigmodel-api", config: { builtinModelIds: ["GLM-5.2"] } }] } },
+    })
+  );
+  await writeFile(
+    builtinRev52,
+    JSON.stringify({
+      revision: 52,
+      config: {
+        providerConfigRules: {
+          templateRules: [
+            { templateId: "bigmodel-api", config: { builtinModelIds: ["GLM-5.4", "GLM-5.3", "GLM-5.3-Flash"] } },
+          ],
+        },
+        modelConfigRules: {
+          modelRules: [
+            { modelMatch: ".*", config: { optionSpecs: { reasoningLevel: { values: ["disabled", "enabled"] } } } },
+            { modelMatch: "(?:.*/)?glm[^/]*", config: { optionSpecs: { reasoningLevel: { values: ["low", "high", "max"] } } } },
+          ],
+        },
+      },
+    })
+  );
+
+  const originalProviderCfg = {
+    schemaVersion: 1,
+    config: {
+      providerOrder: ["opencode-go-responses"],
+      providerConfigRules: {
+        providerRules: [
+          { providerId: "opencode-go-responses", templateId: "opencode-go-responses", config: { access: { type: "api-key", apiKey: "oc_sk_exhausted" } } },
+          { providerId: "account:bigmodel-individual-coding-plan" },
+        ],
+      },
+      modelConfigRules: {},
+    },
+  };
+  const providerCfgPath = path.join(v2Dir, "provider_config.json");
+  await writeFile(providerCfgPath, JSON.stringify(originalProviderCfg, null, 2));
+  await writeFile(
+    path.join(v2Dir, "config.json"),
+    JSON.stringify({
+      provider: {
+        "builtin:bigmodel-coding-plan": {
+          enabled: true,
+          options: {
+            baseURL: "https://open.bigmodel.cn/api/anthropic",
+            apiKey: "test-coding-plan-plaintext-key-1234567890abcdef",
+          },
+        },
+      },
+    })
+  );
+
+  // Verify overlay bridging selects highest revision, maps sessionModel, sets 0o600, and leaves original untouched
+  const prepared = prepareZCodeCliRuntime({
+    bin: path.join(root, "zcode-app-server.cjs"),
+    home,
+    baseEnv: {},
+    sessionModel: "account:bigmodel-individual-coding-plan/GLM-5.3-Flash",
+  });
+  assert.equal(prepared.hasCustomEnv, true);
+  assert.equal(prepared.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE, builtinRev52);
+  assert.notEqual(prepared.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE, providerCfgPath);
+  assert.deepEqual(prepared.modelSelection, {
+    providerId: "localmcp-coding-plan-cli",
+    modelId: "GLM-5.3-Flash",
+    options: { reasoningLevel: "low" },
+  });
+  assert.equal(prepared.desktopModel, "account:bigmodel-individual-coding-plan/GLM-5.3-Flash");
+  if (process.platform !== "win32") {
+    assert.equal(statSync(prepared.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE).mode & 0o777, 0o600);
+  }
+  const overlayDoc = JSON.parse(readFileSync(prepared.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE, "utf8"));
+  assert.equal(overlayDoc.config.providerOrder[0], "localmcp-coding-plan-cli");
+  assert.deepEqual(overlayDoc.config.defaultModelSelection, {
+    providerId: "localmcp-coding-plan-cli",
+    modelId: "GLM-5.3-Flash",
+    options: { reasoningLevel: "low" },
+  });
+  assert.equal(readFileSync(providerCfgPath, "utf8"), JSON.stringify(originalProviderCfg, null, 2));
+  prepared.cleanup();
+  assert.equal(existsSync(prepared.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE), false);
+
+  // Verify buildZCodeOverlayConfig supports explicit reasoningLevel + effort matching
+  const zaiBuilt = buildZCodeOverlayConfig({
+    rawModel: "GLM-5.4",
+    preferredEffort: "high",
+    home,
+    personalDoc: originalProviderCfg,
+    builtinDoc: JSON.parse(readFileSync(builtinRev52, "utf8")),
+  });
+  assert.deepEqual(zaiBuilt.modelSelection, {
+    providerId: "localmcp-coding-plan-cli",
+    modelId: "GLM-5.4",
+    options: { reasoningLevel: "high" },
+  });
+
+  // 2. Populate SQLite db.sqlite & tasks-index.sqlite (when node:sqlite is available)
+  let DatabaseSync = null;
+  try {
+    ({ DatabaseSync } = await import("node:sqlite"));
+  } catch {}
+  const existingSid = "session_d55e19e4dbc817154136863141565e04";
+  if (DatabaseSync) {
+    const cliDbDir = path.join(home, ".zcode", "cli", "db");
+    await mkdir(cliDbDir, { recursive: true });
+    const cliDb = new DatabaseSync(path.join(cliDbDir, "db.sqlite"));
+    cliDb.exec(`
+      CREATE TABLE session (id text primary key, project_id text not null, workspace_id text, parent_id text, slug text not null, directory text not null, path text, title text not null, version text not null, time_created integer not null, time_updated integer not null, time_archived integer, time_deleted integer, last_outcome text);
+      CREATE TABLE message (id text primary key, session_id text not null, sequence integer not null, data text not null);
+      CREATE TABLE part (id text primary key, message_id text not null, session_id text not null, sequence integer not null, data text not null);
+    `);
+    cliDb
+      .prepare("INSERT INTO session (id, project_id, slug, directory, path, title, version, time_created, time_updated, last_outcome) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(existingSid, "proj_draft", existingSid, draftDir, draftDir, "hi", "0.17.0", 1700000000000, 1700000001000, "completed");
+    cliDb.close();
+
+    const tasksDb = new DatabaseSync(path.join(v2Dir, "tasks-index.sqlite"));
+    tasksDb.exec(`
+      CREATE TABLE project_roots (project_id TEXT NOT NULL, root_path TEXT NOT NULL, position INTEGER NOT NULL DEFAULT 0, is_primary INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(project_id, root_path));
+      CREATE TABLE tasks (workspace_key TEXT NOT NULL, workspace_path TEXT NOT NULL, task_id TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', task_status TEXT, provider TEXT, mode TEXT NOT NULL DEFAULT 'build', model TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_unread_at INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0, title_overridden INTEGER NOT NULL DEFAULT 0, meta_json TEXT NOT NULL DEFAULT '{}', searchable_text TEXT NOT NULL DEFAULT '', host_id TEXT, root_path TEXT, project_id TEXT, cli_title TEXT, handoff_pending INTEGER NOT NULL DEFAULT 0, cli_title_source TEXT, cli_created_at INTEGER, cli_updated_at INTEGER, cli_last_outcome TEXT, cli_deleted INTEGER, PRIMARY KEY (workspace_key, task_id));
+    `);
+    tasksDb.prepare("INSERT INTO project_roots (project_id, root_path) VALUES (?, ?)").run("proj-uuid-1", projDir);
+    tasksDb
+      .prepare(
+        "INSERT INTO tasks (workspace_key, workspace_path, task_id, title, task_status, provider, mode, model, created_at, updated_at, meta_json, searchable_text, host_id, root_path, cli_title, cli_title_source, cli_created_at, cli_updated_at, cli_last_outcome, cli_deleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+      )
+      .run(
+        draftDir,
+        draftDir,
+        existingSid,
+        "hi",
+        "completed",
+        "glm",
+        "yolo",
+        "account:bigmodel-individual-coding-plan/GLM-5.3-Flash",
+        1700000000000,
+        1700000001000,
+        JSON.stringify({ taskId: existingSid, model: "account:bigmodel-individual-coding-plan/GLM-5.3-Flash", status: "completed" }),
+        "hi",
+        "local",
+        draftDir,
+        "hi",
+        "generated",
+        1700000000000,
+        1700000001000,
+        "completed",
+        0
+      );
+    tasksDb.close();
+
+    const meta = lookupZCodeSessionMeta(home, existingSid);
+    assert.equal(meta?.workspacePath, draftDir);
+    assert.equal(meta?.model, "account:bigmodel-individual-coding-plan/GLM-5.3-Flash");
+    assert.equal(meta?.mode, "yolo");
+  }
+
+  // 3. Create mock ZCode app-server script (NDJSON RPC matching real zcode.cjs 0.17.0)
+  const rpcLogPath = path.join(root, "app-server-rpc.jsonl");
+  const mockAppServerPath = path.join(root, "zcode-app-server.cjs");
+  await writeFile(
+    mockAppServerPath,
+    [
+      "const fs = require('node:fs');",
+      "const args = process.argv.slice(2);",
+      `const logFile = ${JSON.stringify(rpcLogPath)};`,
+      "if (args[0] !== 'app-server' || !args.includes('--stdio')) { process.exit(2); }",
+      "let buf = '';",
+      "let waitingPrefId = null;",
+      "let pendingCreateOrResume = null;",
+      "const write = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');",
+      "process.stdin.setEncoding('utf8');",
+      "process.stdin.on('data', (chunk) => {",
+      "  buf += chunk;",
+      "  const lines = buf.split(/\\r?\\n/);",
+      "  buf = lines.pop() ?? '';",
+      "  for (const line of lines) {",
+      "    if (!line.trim()) continue;",
+      "    const msg = JSON.parse(line);",
+      "    fs.appendFileSync(logFile, JSON.stringify({ msg, hasBuiltin: Boolean(process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE), hasPersonal: Boolean(process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE) }) + '\\n');",
+      "    if (waitingPrefId && msg.id === waitingPrefId && msg.result) {",
+      "      const req = pendingCreateOrResume;",
+      "      waitingPrefId = null; pendingCreateOrResume = null;",
+      "      if (req.method === 'session/create') {",
+      "        write({ id: req.id, result: { session: { sessionId: req.params.sessionId || 'session_0123456789abcdef0123456789abcdef', workspace: req.params.workspace }, messages: [] } });",
+      "      } else {",
+      "        write({ id: req.id, result: { session: { sessionId: req.params.sessionId, workspace: req.params.workspace }, messages: [] } });",
+      "      }",
+      "      continue;",
+      "    }",
+      "    if (msg.method === 'session/create' || msg.method === 'session/resume') {",
+      "      waitingPrefId = 'srv-pref-' + msg.id;",
+      "      pendingCreateOrResume = msg;",
+      "      write({ id: waitingPrefId, method: 'session/requestRuntimePreferences', params: { sessionId: msg.params.sessionId || 'new', scope: 'runtime-materialization' } });",
+      "    } else if (msg.method === 'session/setModel') {",
+      "      write({ id: msg.id, result: { ok: true } });",
+      "    } else if (msg.method === 'session/subscribe') {",
+      "      write({ id: msg.id, result: { sessionId: msg.params.sessionId, eventSeq: 0, events: [] } });",
+      "    } else if (msg.method === 'session/send') {",
+      "      write({ id: msg.id, result: { accepted: true, sessionId: msg.params.sessionId, stateRevision: 2 } });",
+      "      const reply = 'ZCode reply [' + (msg.params.modelSelection?.modelId || 'none') + ']: ' + msg.params.content.split('\\n').pop();",
+      "      write({ method: 'session/event', params: { type: 'part.delta', payload: { messageId: 'm1', partId: 'p1', field: 'text', delta: reply } } });",
+      "      write({ method: 'session/event', params: { type: 'turn.completed', payload: { response: reply, tokenCount: 12, toolCallCount: 0, duration: 50 } } });",
+      "      write({ method: 'state.updated', params: { type: 'state.updated', scope: 'session', sessionId: msg.params.sessionId, revision: 3, reason: 'prompt_completed', patch: { status: 'idle' } } });",
+      "    } else if (msg.method === 'session/close') {",
+      "      write({ id: msg.id, result: { closed: true } });",
+      "    }",
+      "  }",
+      "});",
+      "process.stdin.on('end', () => process.exit(0));",
+    ].join("\n")
+  );
+  assert.equal(supportsZCodeAppServer(mockAppServerPath), true);
+
+  const mockCua = {
+    async callTool(name) {
+      if (name === "list_windows") {
+        return { structuredContent: { windows: [{ window_id: 1, pid: 9999, app_name: "ZCode", title: "ZCode", is_on_screen: true }] } };
+      }
+      return { structuredContent: { ok: true } };
+    },
+  };
+  const zcode = createZCodeAdapter({
+    findBin: () => mockAppServerPath,
+    homeDir: home,
+    env: {},
+    cuaClient: mockCua,
+  });
+  const hub = createAgentHub({
+    baseDir: path.join(root, "hub"),
+    defaultCwd: projDir,
+    homeDir: home,
+    providers: new Map([["zcode", zcode]]),
+  });
+
+  // 4. Verify listAgents reports zcode_cli (not cua_ui) even when ZCode Desktop window is open
+  if (DatabaseSync) {
+    const listed = await hub.listAgents({ engine: "zcode" });
+    const entry = listed.discoveredSessions.find((s) => s.sessionId === existingSid);
+    assert.ok(entry, "existing SQLite session should be discovered");
+    assert.equal(entry.transport, "zcode_cli");
+  }
+
+  // 5. New session dispatch via app-server --stdio
+  const created = await hub.dispatchTask({ engine: "zcode", prompt: "hi new", cwd: projDir, wait_seconds: 5 });
+  assert.equal(created.transport, "zcode_cli");
+  assert.equal(created.task.status, "completed");
+  assert.match(created.task.sessionId, /^session_[0-9a-f]{32}$/);
+  assert.equal(created.task.result.summary, "ZCode reply [GLM-5.4]: hi new");
+
+  // 6. Existing draft session dispatch WITHOUT cwd auto-resolves draftDir + GLM-5.3-Flash from SQLite
+  if (DatabaseSync) {
+    const resumed = await hub.dispatchTask({ target: `zcode:${existingSid}`, prompt: "hi draft", wait_seconds: 5 });
+    assert.equal(resumed.transport, "zcode_cli");
+    assert.equal(resumed.cwd, draftDir);
+    assert.equal(resumed.task.status, "completed");
+    assert.equal(resumed.task.sessionId, existingSid);
+    assert.equal(resumed.task.result.summary, "ZCode reply [GLM-5.3-Flash]: hi draft");
+
+    const logRows = readFileSync(rpcLogPath, "utf8")
+      .trim()
+      .split(/\r?\n/)
+      .map((l) => JSON.parse(l));
+    const resumeCall = logRows.find((r) => r.msg.method === "session/resume");
+    assert.equal(resumeCall.msg.params.workspace.workspacePath, draftDir);
+    assert.equal(resumeCall.hasBuiltin, true);
+    assert.equal(resumeCall.hasPersonal, true);
+    const setModelCall = logRows.find((r) => r.msg.method === "session/setModel");
+    assert.equal(setModelCall.msg.params.persistAsWorkspaceLastUsed, false);
+    assert.deepEqual(setModelCall.msg.params.model, {
+      providerId: "localmcp-coding-plan-cli",
+      modelId: "GLM-5.3-Flash",
+      options: { reasoningLevel: "low" },
+    });
+
+    // Verify tasks-index.sqlite has the new session bound to proj-uuid-1 AND preserved Desktop model on existing session
+    const verifyDb = new DatabaseSync(path.join(v2Dir, "tasks-index.sqlite"), { readOnly: true });
+    const newRow = verifyDb.prepare("SELECT task_id, project_id, model, task_status FROM tasks WHERE task_id = ?").get(created.task.sessionId);
+    assert.equal(newRow.project_id, "proj-uuid-1");
+    assert.equal(newRow.model, "account:bigmodel-individual-coding-plan/GLM-5.4");
+    assert.equal(newRow.task_status, "completed");
+    const oldRow = verifyDb.prepare("SELECT model, task_status, searchable_text FROM tasks WHERE task_id = ?").get(existingSid);
+    assert.equal(oldRow.model, "account:bigmodel-individual-coding-plan/GLM-5.3-Flash");
+    assert.equal(oldRow.task_status, "completed");
+    assert.match(oldRow.searchable_text, /hi draft/);
+    verifyDb.close();
+  }
 });

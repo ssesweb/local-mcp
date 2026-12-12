@@ -126,18 +126,27 @@ function resolveNodeEntryFromNpmCmdShim(cmdPath, binName) {
 }
 
 /**
+ * Return true when spawning a Node script through process.execPath requires ELECTRON_RUN_AS_NODE=1
+ * to avoid launching a second Electron GUI instance that exits on the single-instance lock.
+ */
+export function shouldInjectElectronRunAsNode(execPath = process.execPath, versions = process.versions) {
+  return Boolean(versions?.electron || /\bLocalMCP(?:\.exe)?$/i.test(String(execPath || "")));
+}
+
+/**
  * Resolve a CLI binary and arguments into a shell-free spawn specification.
  */
 export function resolveCliInvocation(bin, args = [], baseEnv = childEnvironment()) {
   const env = { ...baseEnv, FORCE_COLOR: "0" };
+  const electronNodeEnv = shouldInjectElectronRunAsNode() ? { ...env, ELECTRON_RUN_AS_NODE: "1" } : env;
   if (/\.(?:cjs|mjs|js)$/i.test(bin)) {
-    return { bin: process.execPath, args: [bin, ...args], env };
+    return { bin: process.execPath, args: [bin, ...args], env: electronNodeEnv };
   }
   if (PLATFORM === "win32" && /\.(cmd|bat)$/i.test(bin)) {
     const name = path.basename(bin, path.extname(bin)).toLowerCase();
     const nodeEntry = resolveNodeEntryFromNpmCmdShim(bin, name);
     if (nodeEntry) {
-      return { bin: process.execPath, args: [nodeEntry, ...args], env };
+      return { bin: process.execPath, args: [nodeEntry, ...args], env: electronNodeEnv };
     }
     if (name === "dsh") {
       const binDir = path.dirname(bin);

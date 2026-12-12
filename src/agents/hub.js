@@ -714,7 +714,7 @@ export class AgentHub {
                   inboxArmed: false,
                   foregroundPush: Boolean(p?.windowDetected),
                   queueSupported: false,
-                  transport: p?.windowDetected ? "cua_ui" : p?.bundledBin ? `${s.engine}_cli` : "inbox",
+                  transport: p?.cliReady || p?.bundledBin ? `${s.engine}_cli` : p?.windowDetected ? "cua_ui" : "inbox",
                 }
             : {};
         return {
@@ -1368,10 +1368,14 @@ export class AgentHub {
         );
       }
       chosenEngine = sessionSpec.engine;
+      const effectiveSessionCwd =
+        (!strictProjectWindow && typeof provider?.resolveSessionCwd === "function"
+          ? provider.resolveSessionCwd(sessionSpec.sessionId)
+          : "") || resolvedCwd;
       this._recordSessionIndex({
         engine: chosenEngine,
         sessionId: sessionSpec.sessionId,
-        cwd: resolvedCwd,
+        cwd: effectiveSessionCwd,
         title: title || "Follow-up task",
       });
       const shortAgent = formatShortAgentId(chosenEngine, sessionSpec.sessionId);
@@ -1384,7 +1388,7 @@ export class AgentHub {
         sessionId: sessionSpec.sessionId,
         title: title || "Follow-up task",
         prompt,
-        cwd: resolvedCwd,
+        cwd: effectiveSessionCwd,
         ttlMs,
         remoteStopSupported: useAcpSession ? true : chosenEngine !== "antigravity",
       });
@@ -1394,7 +1398,7 @@ export class AgentHub {
             task,
             engine: chosenEngine,
             prompt,
-            cwd: resolvedCwd,
+            cwd: effectiveSessionCwd,
             sessionId: sessionSpec.sessionId,
             modeId: mode || "",
             model,
@@ -1409,7 +1413,7 @@ export class AgentHub {
           targetId: sessionSpec.sessionId,
           title: title || `Task ${task.taskId}`,
           message: `${formatTaskDeliveryHeader(task.taskId, resolvedSender, resolvedReplyTo)}\n${prompt}`,
-          cwd: resolvedCwd,
+          cwd: effectiveSessionCwd,
           model,
           effort,
           asUser: as_user !== false,
@@ -1989,11 +1993,18 @@ export class AgentHub {
         transport = "acp";
         foregroundVisible = false;
       } else if (probe.available && provider.pushMessage && (pushTargetId || probe.windowDetected)) {
+        const effectivePushCwd =
+          resolvedCwd ||
+          reg?.workspace ||
+          (pushTargetId && typeof provider?.resolveSessionCwd === "function"
+            ? provider.resolveSessionCwd(pushTargetId)
+            : "") ||
+          this.defaultCwd;
         if (pushTargetId) {
           this._recordSessionIndex({
             engine: pushEngine,
             sessionId: pushTargetId,
-            cwd: resolvedCwd || reg?.workspace || this.defaultCwd,
+            cwd: effectivePushCwd,
             title: title || reg?.agentId || "",
           });
         }
@@ -2013,7 +2024,7 @@ export class AgentHub {
             targetId: pushTargetId,
             title: title || (resolvedSender ? `Message from ${resolvedSender}` : "Agent Notification"),
             message: `${deliveryPrefix}${message}`,
-            cwd: resolvedCwd || reg?.workspace || this.defaultCwd,
+            cwd: effectivePushCwd,
             strictProjectWindow: Boolean(resolvedCwd || reg?.workspace),
             asUser: as_user !== false,
             fromAgent: resolvedFromAgent || "",
@@ -2029,7 +2040,7 @@ export class AgentHub {
             this._recordSessionIndex({
               engine: pushEngine,
               sessionId: pushRes.sessionId,
-              cwd: resolvedCwd || reg?.workspace || this.defaultCwd,
+              cwd: effectivePushCwd,
               title: title || reg?.agentId || "",
             });
           }

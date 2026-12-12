@@ -371,17 +371,17 @@ function inspectZCodeV2Dir({
   const v2Config = existsSync(configJsonPath) ? readJsonSafe(configJsonPath) : null;
   if (v2Config && typeof v2Config === "object") {
     foundAnyFile = true;
-    const providerMap =
-      v2Config.provider && typeof v2Config.provider === "object" ? Object.values(v2Config.provider) : [];
-    for (const p of providerMap) {
+    const providerEntries =
+      v2Config.provider && typeof v2Config.provider === "object" ? Object.entries(v2Config.provider) : [];
+    for (const [providerKey, p] of providerEntries) {
       if (!p || typeof p !== "object" || p.enabled === false) continue;
-      if (
-        hasNonEmptyString(p.options?.apiKey) ||
-        hasNonEmptyString(p.options?.api_key) ||
-        hasNonEmptyString(p.apiKey)
-      ) {
+      const rawKey = p.options?.apiKey || p.options?.api_key || p.apiKey || "";
+      if (hasNonEmptyString(rawKey)) {
         hasCred = true;
-        if (p.models && typeof p.models === "object" && Object.keys(p.models).length > 0) {
+        if (
+          (p.models && typeof p.models === "object" && Object.keys(p.models).length > 0) ||
+          (/^builtin:(?:bigmodel|zai)-coding-plan$/i.test(providerKey) && !String(rawKey).trim().startsWith("enc:"))
+        ) {
           hasModel = true;
         }
       }
