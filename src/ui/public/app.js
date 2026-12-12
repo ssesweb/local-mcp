@@ -565,6 +565,7 @@ const state = {
   skillsLoaded: false,
   selectedSkillsBySession: new Map(),
   selectedCapabilitiesBySession: new Map(),
+  selectedPresetsBySession: new Map(),
   selectedAskOptionsBySession: new Map(),
   attachmentsBySession: new Map(),
   pastedSnippetsBySession: new Map(),
@@ -1059,6 +1060,15 @@ function getEngineQuickCapabilities(engine) {
   };
   const keys = orderByEngine[eng] || ["web_search", "plan_mode", "code_review"];
   return keys.map((k) => catalog[k]).filter(Boolean);
+}
+
+function getWorkflowPresets() {
+  const w = wbCopy();
+  return [
+    { id: "handoff", slash: "/handoff", label: w.presetHandoff || "Handoff /handoff", icon: ICONS.arrowUp },
+    { id: "advisor", slash: "/advisor", label: w.presetAdvisor || "Advisor /advisor", icon: ICONS.search },
+    { id: "committee", slash: "/committee", label: w.presetCommittee || "Committee /committee", icon: ICONS.layers },
+  ];
 }
 
 function resolveComposerPopoverLayout({
@@ -4316,6 +4326,10 @@ function renderComboListMarkup(kind) {
     const eng = state.activeDetail?.engine || "";
     const pickedSkills = new Set(state.selectedSkillsBySession.get(sid) || []);
     const pickedCaps = new Set(state.selectedCapabilitiesBySession.get(sid) || []);
+    const pickedPresets = new Set(state.selectedPresetsBySession.get(sid) || []);
+    const presets = getWorkflowPresets().filter(
+      (p) => !q || p.label.toLowerCase().includes(q) || p.id.toLowerCase().includes(q) || p.slash.toLowerCase().includes(q)
+    );
     const caps = getEngineQuickCapabilities(eng).filter(
       (c) => !q || c.label.toLowerCase().includes(q) || c.id.toLowerCase().includes(q)
     );
@@ -4327,6 +4341,32 @@ function renderComboListMarkup(kind) {
     );
     const w = wbCopy();
     const parts = [];
+    if (presets.length > 0) {
+      parts.push(`
+        <div class="composer-popover-section">
+          <div class="composer-section-head">
+            <span class="composer-section-label">${esc(w.presetsTitle || "Workflow Presets")}</span>
+          </div>
+          <div class="composer-cap-grid">
+            ${presets
+              .map(
+                (p) => `
+                  <button
+                    type="button"
+                    class="composer-cap-btn${pickedPresets.has(p.id) ? " is-active" : ""}"
+                    data-action="toggle-preset-item"
+                    data-preset="${esc(p.id)}"
+                  >
+                    ${p.icon}
+                    <span>${esc(p.label)}</span>
+                  </button>
+                `
+              )
+              .join("")}
+          </div>
+        </div>
+      `);
+    }
     if (caps.length > 0) {
       parts.push(`
         <div class="composer-popover-section">
@@ -5291,10 +5331,12 @@ function renderComposerChipsMarkup(detail) {
   const wb = wbCopy();
   const pickedSkills = state.selectedSkillsBySession.get(sid) || [];
   const pickedCaps = state.selectedCapabilitiesBySession.get(sid) || [];
+  const pickedPresets = state.selectedPresetsBySession.get(sid) || [];
   const attachments = getSessionAttachments(sid);
   const snippets = getSessionSnippets(sid);
   const capDefs = new Map(getEngineQuickCapabilities(detail.engine).map((c) => [c.id, c]));
-  const totalCount = pickedSkills.length + pickedCaps.length + attachments.length + snippets.length;
+  const presetDefs = new Map(getWorkflowPresets().map((p) => [p.id, p]));
+  const totalCount = pickedSkills.length + pickedCaps.length + pickedPresets.length + attachments.length + snippets.length;
   if (totalCount === 0) return "";
 
   const expandedSnip = snippets.find((sn) => sn.expanded) || null;
@@ -5330,6 +5372,18 @@ function renderComposerChipsMarkup(detail) {
                 <span>${esc(wb.snippetLabel || "Snippet")} · ${esc(statStr)}</span>
               </button>
               <button type="button" class="composer-chip-remove" data-action="remove-snippet" data-snippet-id="${esc(sn.id)}" aria-label="Remove snippet">${ICONS.close}</button>
+            </span>
+          `;
+        })
+        .join("")}
+      ${pickedPresets
+        .map((presetId) => {
+          const pre = presetDefs.get(presetId) || { id: presetId, slash: `/${presetId}`, icon: ICONS.layers };
+          return `
+            <span class="composer-chip is-preset">
+              ${pre.icon}
+              <span>${esc(pre.slash)}</span>
+              <button type="button" class="composer-chip-remove" data-action="remove-preset-chip" data-preset="${esc(presetId)}" aria-label="Remove preset">${ICONS.close}</button>
             </span>
           `;
         })
@@ -5383,6 +5437,7 @@ function patchComposerAttachmentTray() {
     const hasTools =
       (state.selectedSkillsBySession.get(sid) || []).length > 0 ||
       (state.selectedCapabilitiesBySession.get(sid) || []).length > 0 ||
+      (state.selectedPresetsBySession.get(sid) || []).length > 0 ||
       getSessionAttachments(sid).length > 0 ||
       getSessionSnippets(sid).length > 0;
     plusBtn.classList.toggle("is-active", state.openCombo === "plus" || state.openCombo === "mention" || state.openCombo === "skills" || hasTools);
@@ -5565,7 +5620,8 @@ function renderComposerPlusPopoverMarkup(detail) {
   const sid = detail.id || "";
   const toolsCount =
     (state.selectedSkillsBySession.get(sid) || []).length +
-    (state.selectedCapabilitiesBySession.get(sid) || []).length;
+    (state.selectedCapabilitiesBySession.get(sid) || []).length +
+    (state.selectedPresetsBySession.get(sid) || []).length;
   return `
     <div class="combo-popover composer-popover plus-popover" data-combo-popover="plus">
       <div class="composer-popover-head">
@@ -5765,6 +5821,7 @@ function renderDetailPaneMarkup() {
   const totalToolsSelected =
     pickedSkills.length +
     pickedCaps.length +
+    (state.selectedPresetsBySession.get(detail.id) || []).length +
     getSessionAttachments(detail.id).length +
     getSessionSnippets(detail.id).length;
 
@@ -8354,6 +8411,7 @@ function dismissOpenComboInPlace() {
     const hasPicked =
       (state.selectedSkillsBySession.get(sid) || []).length > 0 ||
       (state.selectedCapabilitiesBySession.get(sid) || []).length > 0 ||
+      (state.selectedPresetsBySession.get(sid) || []).length > 0 ||
       getSessionAttachments(sid).length > 0 ||
       getSessionSnippets(sid).length > 0;
     plusBtn.classList.toggle("is-active", hasPicked);
@@ -9042,6 +9100,31 @@ document.addEventListener("click", async (e) => {
     if (!capId || !sid) return;
     const prev = state.selectedCapabilitiesBySession.get(sid) || [];
     state.selectedCapabilitiesBySession.set(sid, prev.filter((x) => x !== capId));
+    render();
+    return;
+  }
+
+  if (action === "toggle-preset-item") {
+    const presetId = actionEl.dataset.preset || "";
+    const sid = state.activeDetail?.id || "";
+    if (!presetId || !sid) return;
+    const prev = state.selectedPresetsBySession.get(sid) || [];
+    const next = prev.includes(presetId) ? prev.filter((x) => x !== presetId) : [...prev, presetId];
+    state.selectedPresetsBySession.set(sid, next);
+    const listEl = document.getElementById("combo-list-region");
+    const prevTop = listEl ? listEl.scrollTop : 0;
+    render();
+    const nextList = document.getElementById("combo-list-region");
+    if (nextList) nextList.scrollTop = prevTop;
+    return;
+  }
+
+  if (action === "remove-preset-chip") {
+    const presetId = actionEl.dataset.preset || "";
+    const sid = state.activeDetail?.id || "";
+    if (!presetId || !sid) return;
+    const prev = state.selectedPresetsBySession.get(sid) || [];
+    state.selectedPresetsBySession.set(sid, prev.filter((x) => x !== presetId));
     render();
     return;
   }
@@ -9749,6 +9832,17 @@ document.addEventListener("input", async (e) => {
       state.comboQuery = "";
       if (!state.skillsLoaded) await ensureSkillsLoaded();
       render();
+    } else if (/^\/(?:handoff|advisor|committee|han|adv|com)/i.test(e.target.value) && !/\s/.test(e.target.value)) {
+      state.comboQuery = e.target.value.slice(1);
+      if (state.openCombo !== "skills") {
+        state.openCombo = "skills";
+        state.openComboFromPlus = false;
+        if (!state.skillsLoaded) await ensureSkillsLoaded();
+        render();
+      } else {
+        const listEl = document.getElementById("combo-list-region");
+        if (listEl) listEl.innerHTML = renderComboListMarkup("skills");
+      }
     } else if (/(?:^|\s)@$/.test(before) && getActiveWorkspaceCwd() && state.openCombo !== "mention") {
       state.openCombo = "mention";
       state.openComboFromPlus = false;
@@ -9933,14 +10027,14 @@ async function sendSessionPrompt(sid, promptText, { includeComposerExtras = true
   const prompt = String(promptText || "").trim();
   const atts = includeComposerExtras ? getSessionAttachments(sid) : [];
   const snips = includeComposerExtras ? getSessionSnippets(sid) : [];
+  const skills = includeComposerExtras ? state.selectedSkillsBySession.get(sid) || [] : [];
+  const capabilities = includeComposerExtras ? state.selectedCapabilitiesBySession.get(sid) || [] : [];
+  const presets = includeComposerExtras ? state.selectedPresetsBySession.get(sid) || [] : [];
   if (includeComposerExtras && atts.some((a) => a.uploading)) {
     pushToast(wbCopy().uploadingFile || "Uploading...", false);
     return false;
   }
-  if (!prompt && atts.length === 0 && snips.length === 0) return false;
-
-  const skills = includeComposerExtras ? state.selectedSkillsBySession.get(sid) || [] : [];
-  const capabilities = includeComposerExtras ? state.selectedCapabilitiesBySession.get(sid) || [] : [];
+  if (!prompt && presets.length === 0 && atts.length === 0 && snips.length === 0) return false;
   const eng = detail.engine || "";
   const model = getSavedModelPref(eng);
   const effOpts = resolveEffortOptionsForEngine(eng, model);
@@ -9962,6 +10056,7 @@ async function sendSessionPrompt(sid, promptText, { includeComposerExtras = true
       prompt,
       skills,
       capabilities,
+      presets,
       model,
       effort,
       attachments: atts.filter((a) => a.id).map((a) => ({ id: a.id })),
@@ -9974,6 +10069,7 @@ async function sendSessionPrompt(sid, promptText, { includeComposerExtras = true
       state.draftBySession.set(sid, "");
       state.selectedSkillsBySession.set(sid, []);
       state.selectedCapabilitiesBySession.set(sid, []);
+      state.selectedPresetsBySession.set(sid, []);
       clearSessionComposerExtras(sid);
     }
     if (res.data?.queued) {

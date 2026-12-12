@@ -21,6 +21,7 @@ export const ACP_AGENT_CATALOG = Object.freeze([
     protocolVersion: ACP_PROTOCOL_VERSION,
     aliases: ["ag", "antigravity-acp"],
     coreEngine: true,
+    installLink: "https://antigravity.google/",
     extraPaths({ home, env, platform }) {
       const localAppData = env?.LOCALAPPDATA || path.join(home, "AppData", "Local");
       return [
@@ -41,6 +42,7 @@ export const ACP_AGENT_CATALOG = Object.freeze([
     protocolVersion: ACP_PROTOCOL_VERSION,
     aliases: ["gemini-cli"],
     coreEngine: true,
+    installLink: "https://github.com/google-gemini/gemini-cli",
   },
   {
     engine: "cursor",
@@ -51,6 +53,7 @@ export const ACP_AGENT_CATALOG = Object.freeze([
     protocolVersion: ACP_PROTOCOL_VERSION,
     aliases: ["cursor-agent"],
     coreEngine: true,
+    installLink: "https://cursor.com/docs/cli/acp",
   },
   {
     engine: "opencode",
@@ -62,6 +65,7 @@ export const ACP_AGENT_CATALOG = Object.freeze([
     protocolVersion: ACP_PROTOCOL_VERSION,
     aliases: ["opencode-v2"],
     coreEngine: true,
+    installLink: "https://opencode.ai/",
     extraPaths({ home, platform }) {
       return [
         path.join(home, ".opencode", "bin", platform === "win32" ? "opencode.exe" : "opencode"),
@@ -79,6 +83,7 @@ export const ACP_AGENT_CATALOG = Object.freeze([
     protocolVersion: ACP_PROTOCOL_VERSION,
     aliases: ["codebuddy", "codebuddy-code", "cbc"],
     coreEngine: true,
+    installLink: "https://www.codebuddy.ai/cli/",
   },
   {
     engine: "claude",
@@ -90,6 +95,7 @@ export const ACP_AGENT_CATALOG = Object.freeze([
     protocolVersion: ACP_PROTOCOL_VERSION,
     aliases: ["claude-acp", "claude-agent-acp"],
     coreEngine: true,
+    installLink: "https://github.com/zed-industries/claude-agent-acp",
   },
   {
     engine: "codex",
@@ -101,6 +107,7 @@ export const ACP_AGENT_CATALOG = Object.freeze([
     protocolVersion: ACP_PROTOCOL_VERSION,
     aliases: ["codex-acp"],
     coreEngine: true,
+    installLink: "https://github.com/zed-industries/codex-acp",
   },
   {
     engine: "kimi",
@@ -112,6 +119,7 @@ export const ACP_AGENT_CATALOG = Object.freeze([
     protocolVersion: ACP_PROTOCOL_VERSION,
     aliases: ["kimi-code"],
     coreEngine: true,
+    installLink: "https://www.kimi.com/coding/docs/en/kimi-cli.html",
   },
   {
     engine: "qwen-code",
@@ -123,6 +131,31 @@ export const ACP_AGENT_CATALOG = Object.freeze([
     protocolVersion: ACP_PROTOCOL_VERSION,
     aliases: ["qwen", "qwen_code"],
     coreEngine: true,
+    installLink: "https://qwenlm.github.io/qwen-code-docs/en/users/overview",
+  },
+  {
+    engine: "pi",
+    registryId: "pi",
+    label: "Pi",
+    binNames: ["pi-acp"],
+    npmPackages: ["pi-acp"],
+    acpArgs: [],
+    protocolVersion: ACP_PROTOCOL_VERSION,
+    aliases: ["pi-acp", "pi-coding-agent"],
+    coreEngine: true,
+    installLink: "https://shittycodingagent.ai/",
+  },
+  {
+    engine: "omp",
+    registryId: "omp",
+    label: "Oh My Pi",
+    binNames: ["omp"],
+    npmPackages: ["@oh-my-pi/pi-coding-agent", "omp"],
+    acpArgs: ["--acp"],
+    protocolVersion: ACP_PROTOCOL_VERSION,
+    aliases: ["oh-my-pi"],
+    coreEngine: false,
+    installLink: "https://github.com/can1357/oh-my-pi",
   },
   {
     engine: "auggie",
@@ -134,6 +167,8 @@ export const ACP_AGENT_CATALOG = Object.freeze([
     protocolVersion: ACP_PROTOCOL_VERSION,
     aliases: [],
     coreEngine: false,
+    env: Object.freeze({ AUGMENT_DISABLE_AUTO_UPDATE: "1" }),
+    installLink: "https://www.augmentcode.com/",
   },
   {
     engine: "cline",
@@ -145,6 +180,7 @@ export const ACP_AGENT_CATALOG = Object.freeze([
     protocolVersion: ACP_PROTOCOL_VERSION,
     aliases: [],
     coreEngine: false,
+    installLink: "https://cline.bot/",
   },
   {
     engine: "github-copilot-cli",
@@ -156,6 +192,7 @@ export const ACP_AGENT_CATALOG = Object.freeze([
     protocolVersion: ACP_PROTOCOL_VERSION,
     aliases: ["copilot"],
     coreEngine: false,
+    installLink: "https://github.com/github/copilot-cli",
   },
   {
     engine: "qoder",
@@ -167,6 +204,7 @@ export const ACP_AGENT_CATALOG = Object.freeze([
     protocolVersion: ACP_PROTOCOL_VERSION,
     aliases: ["qodercli"],
     coreEngine: false,
+    installLink: "https://qoder.com",
   },
   {
     engine: "kiro",
@@ -177,6 +215,7 @@ export const ACP_AGENT_CATALOG = Object.freeze([
     protocolVersion: ACP_PROTOCOL_VERSION,
     aliases: ["kiro-cli"],
     coreEngine: false,
+    installLink: "https://kiro.dev/cli/",
   },
   {
     engine: "goose",
@@ -187,6 +226,357 @@ export const ACP_AGENT_CATALOG = Object.freeze([
     protocolVersion: ACP_PROTOCOL_VERSION,
     aliases: [],
     coreEngine: false,
+    installLink: "https://block.github.io/goose/",
+  },
+  {
+    engine: "agoragentic-acp",
+    registryId: "agoragentic-acp",
+    label: "Agoragentic",
+    binNames: ["agoragentic-mcp"],
+    npmPackages: ["agoragentic-mcp"],
+    acpArgs: ["--acp"],
+    protocolVersion: ACP_PROTOCOL_VERSION,
+    aliases: ["agoragentic"],
+    coreEngine: false,
+    installLink: "https://agoragentic.com",
+  },
+  {
+    engine: "amp-acp",
+    registryId: "amp-acp",
+    label: "Amp",
+    binNames: ["amp-acp"],
+    npmPackages: ["amp-acp"],
+    acpArgs: [],
+    protocolVersion: ACP_PROTOCOL_VERSION,
+    aliases: ["amp"],
+    coreEngine: false,
+    installLink: "https://github.com/tao12345666333/amp-acp",
+  },
+  {
+    engine: "autohand",
+    registryId: "autohand",
+    label: "Autohand Code",
+    binNames: ["autohand-acp"],
+    npmPackages: ["@autohandai/autohand-acp"],
+    acpArgs: [],
+    protocolVersion: ACP_PROTOCOL_VERSION,
+    aliases: ["autohand-acp"],
+    coreEngine: false,
+    installLink: "https://www.autohand.ai/cli/",
+  },
+  {
+    engine: "codewhale",
+    registryId: "codewhale",
+    label: "CodeWhale",
+    binNames: ["codewhale"],
+    acpArgs: ["serve", "--acp"],
+    protocolVersion: ACP_PROTOCOL_VERSION,
+    aliases: [],
+    coreEngine: false,
+    installLink: "https://codewhale.net/",
+  },
+  {
+    engine: "cortex-code",
+    registryId: "cortex-code",
+    label: "Cortex Code",
+    binNames: ["cortex"],
+    acpArgs: ["acp", "serve"],
+    protocolVersion: ACP_PROTOCOL_VERSION,
+    aliases: ["cortex"],
+    coreEngine: false,
+    installLink: "https://docs.snowflake.com/en/user-guide/cortex-code/cortex-code-cli",
+  },
+  {
+    engine: "corust-agent",
+    registryId: "corust-agent",
+    label: "Corust Agent",
+    binNames: ["corust-agent-acp"],
+    acpArgs: [],
+    protocolVersion: ACP_PROTOCOL_VERSION,
+    aliases: ["corust"],
+    coreEngine: false,
+    installLink: "https://github.com/Corust-ai/corust-agent-release/releases",
+  },
+  {
+    engine: "crow-cli",
+    registryId: "crow-cli",
+    label: "crow-cli",
+    binNames: ["crow-cli"],
+    acpArgs: ["acp"],
+    protocolVersion: ACP_PROTOCOL_VERSION,
+    aliases: ["crow"],
+    coreEngine: false,
+    installLink: "https://crow-ai.dev/",
+  },
+  {
+    engine: "deepagents",
+    registryId: "deepagents",
+    label: "DeepAgents",
+    binNames: ["deepagents-acp"],
+    npmPackages: ["deepagents-acp"],
+    acpArgs: [],
+    protocolVersion: ACP_PROTOCOL_VERSION,
+    aliases: [],
+    coreEngine: false,
+    installLink: "https://docs.langchain.com/oss/javascript/deepagents/overview",
+  },
+  {
+    engine: "devin",
+    registryId: "devin",
+    label: "Devin CLI",
+    binNames: ["devin"],
+    acpArgs: ["acp"],
+    protocolVersion: ACP_PROTOCOL_VERSION,
+    aliases: ["devin-cli"],
+    coreEngine: false,
+    installLink: "https://cli.devin.ai/docs",
+  },
+  {
+    engine: "dimcode",
+    registryId: "dimcode",
+    label: "DimCode",
+    binNames: ["dimcode"],
+    npmPackages: ["dimcode"],
+    acpArgs: ["acp"],
+    protocolVersion: ACP_PROTOCOL_VERSION,
+    aliases: [],
+    coreEngine: false,
+    installLink: "https://dimcode.dev/docs/acp.html",
+  },
+  {
+    engine: "dirac",
+    registryId: "dirac",
+    label: "Dirac",
+    binNames: ["dirac-cli", "dirac"],
+    npmPackages: ["dirac-cli"],
+    acpArgs: ["--acp"],
+    protocolVersion: ACP_PROTOCOL_VERSION,
+    aliases: ["dirac-cli"],
+    coreEngine: false,
+    installLink: "https://dirac.run",
+  },
+  {
+    engine: "factory-droid",
+    registryId: "factory-droid",
+    label: "Factory Droid",
+    binNames: ["droid"],
+    npmPackages: ["droid"],
+    acpArgs: ["exec", "--output-format", "acp-daemon"],
+    protocolVersion: ACP_PROTOCOL_VERSION,
+    aliases: ["droid"],
+    coreEngine: false,
+    env: Object.freeze({
+      DROID_DISABLE_AUTO_UPDATE: "true",
+      FACTORY_DROID_AUTO_UPDATE_ENABLED: "false",
+    }),
+    params: Object.freeze({ supportsMcpServers: false }),
+    installLink: "https://factory.ai/product/cli",
+  },
+  {
+    engine: "fast-agent",
+    registryId: "fast-agent",
+    label: "fast-agent",
+    binNames: ["fast-agent-acp"],
+    acpArgs: ["-x"],
+    protocolVersion: ACP_PROTOCOL_VERSION,
+    aliases: [],
+    coreEngine: false,
+    installLink: "https://fast-agent.ai/acp/",
+  },
+  {
+    engine: "fx",
+    registryId: "fx",
+    label: "fx",
+    binNames: ["fx"],
+    acpArgs: ["acp"],
+    protocolVersion: ACP_PROTOCOL_VERSION,
+    aliases: [],
+    coreEngine: false,
+    installLink: "https://fx.sh/docs/getting-started/installation",
+  },
+  {
+    engine: "gjc",
+    registryId: "gjc",
+    label: "Gajae Code",
+    binNames: ["gjc"],
+    acpArgs: ["acp"],
+    protocolVersion: ACP_PROTOCOL_VERSION,
+    aliases: ["gajae-code"],
+    coreEngine: false,
+    env: Object.freeze({ GJC_ACP_PERMISSION_MODE: "prompt" }),
+    installLink: "https://gajae-code.com",
+  },
+  {
+    engine: "glm-acp-agent",
+    registryId: "glm-acp-agent",
+    label: "GLM Agent",
+    binNames: ["glm-acp-agent"],
+    npmPackages: ["glm-acp-agent"],
+    acpArgs: [],
+    protocolVersion: ACP_PROTOCOL_VERSION,
+    aliases: ["glm-agent"],
+    coreEngine: false,
+    installLink: "https://github.com/stefandevo/glm-acp-agent",
+  },
+  {
+    engine: "grok",
+    registryId: "grok",
+    label: "Grok",
+    binNames: ["grok"],
+    acpArgs: ["agent", "stdio"],
+    protocolVersion: ACP_PROTOCOL_VERSION,
+    aliases: ["grok-cli"],
+    coreEngine: false,
+    installLink: "https://docs.x.ai/build/overview",
+  },
+  {
+    engine: "hermes",
+    registryId: "hermes",
+    label: "Hermes",
+    binNames: ["hermes"],
+    acpArgs: ["acp"],
+    protocolVersion: ACP_PROTOCOL_VERSION,
+    aliases: [],
+    coreEngine: false,
+    installLink: "https://hermes-agent.nousresearch.com/docs/user-guide/features/acp",
+  },
+  {
+    engine: "hoplite",
+    registryId: "hoplite",
+    label: "Hoplite",
+    binNames: ["hoplite"],
+    acpArgs: ["acp"],
+    protocolVersion: ACP_PROTOCOL_VERSION,
+    aliases: [],
+    coreEngine: false,
+    installLink: "https://hoplite.sh/docs/cli#install",
+  },
+  {
+    engine: "junie",
+    registryId: "junie",
+    label: "Junie",
+    binNames: ["junie"],
+    acpArgs: ["--acp", "true"],
+    protocolVersion: ACP_PROTOCOL_VERSION,
+    aliases: [],
+    coreEngine: false,
+    installLink: "https://junie.jetbrains.com/docs/junie-cli-acp.html",
+  },
+  {
+    engine: "kilo",
+    registryId: "kilo",
+    label: "Kilo",
+    binNames: ["kilo"],
+    acpArgs: ["acp"],
+    protocolVersion: ACP_PROTOCOL_VERSION,
+    aliases: ["kilo-code", "kilocode"],
+    coreEngine: false,
+    installLink: "https://kilo.ai/docs/code-with-ai/platforms/cli",
+  },
+  {
+    engine: "minimax-code",
+    registryId: "minimax-code",
+    label: "MiniMax Code",
+    binNames: ["mcode"],
+    npmPackages: ["@minimax-ai/code"],
+    acpArgs: ["acp"],
+    protocolVersion: ACP_PROTOCOL_VERSION,
+    aliases: ["mcode"],
+    coreEngine: false,
+    installLink: "https://agent.minimax.io",
+  },
+  {
+    engine: "minion-code",
+    registryId: "minion-code",
+    label: "Minion Code",
+    binNames: ["minion-code"],
+    acpArgs: ["acp"],
+    protocolVersion: ACP_PROTOCOL_VERSION,
+    aliases: [],
+    coreEngine: false,
+    installLink: "https://github.com/femto/minion-code",
+  },
+  {
+    engine: "mistral-vibe",
+    registryId: "mistral-vibe",
+    label: "Mistral Vibe",
+    binNames: ["vibe-acp"],
+    acpArgs: [],
+    protocolVersion: ACP_PROTOCOL_VERSION,
+    aliases: ["vibe-acp", "vibe"],
+    coreEngine: false,
+    installLink: "https://github.com/mistralai/mistral-vibe",
+  },
+  {
+    engine: "nova",
+    registryId: "nova",
+    label: "Nova",
+    binNames: ["nova"],
+    npmPackages: ["@compass-ai/nova"],
+    acpArgs: ["acp"],
+    protocolVersion: ACP_PROTOCOL_VERSION,
+    aliases: [],
+    coreEngine: false,
+    installLink: "https://www.compassap.ai/portfolio/nova.html",
+  },
+  {
+    engine: "poolside",
+    registryId: "poolside",
+    label: "Poolside",
+    binNames: ["pool"],
+    acpArgs: ["acp"],
+    protocolVersion: ACP_PROTOCOL_VERSION,
+    aliases: ["pool"],
+    coreEngine: false,
+    installLink: "https://docs.poolside.ai/cli/pool",
+  },
+  {
+    engine: "sigit",
+    registryId: "sigit",
+    label: "siGit Code",
+    binNames: ["sigit"],
+    acpArgs: [],
+    protocolVersion: ACP_PROTOCOL_VERSION,
+    aliases: [],
+    coreEngine: false,
+    installLink: "https://github.com/getsigit/sigit",
+  },
+  {
+    engine: "stakpak",
+    registryId: "stakpak",
+    label: "Stakpak",
+    binNames: ["stakpak"],
+    acpArgs: ["acp"],
+    protocolVersion: ACP_PROTOCOL_VERSION,
+    aliases: [],
+    coreEngine: false,
+    installLink: "https://stakpak.dev/",
+  },
+  {
+    engine: "traecli",
+    registryId: "traecli",
+    label: "TRAE CLI",
+    binNames: ["traecli"],
+    acpArgs: ["acp", "serve"],
+    protocolVersion: ACP_PROTOCOL_VERSION,
+    aliases: ["trae", "trae-cli"],
+    coreEngine: false,
+    installLink: "https://docs.trae.cn/cli_get-started-with-trae-cli",
+  },
+  {
+    engine: "vtcode",
+    registryId: "vtcode",
+    label: "VT Code",
+    binNames: ["vtcode"],
+    acpArgs: ["acp"],
+    protocolVersion: ACP_PROTOCOL_VERSION,
+    aliases: [],
+    coreEngine: false,
+    env: Object.freeze({
+      VT_ACP_ENABLED: "1",
+      VT_ACP_ZED_ENABLED: "1",
+    }),
+    installLink: "https://github.com/vinhnx/VTCode/blob/main/docs/guides/zed-acp.md",
   },
 ]);
 
@@ -206,6 +596,45 @@ export function resolveAcpAgentDefinition(engineOrId) {
   const key = String(engineOrId || "").trim().toLowerCase();
   if (!key) return null;
   return CATALOG_BY_KEY.get(key) || null;
+}
+
+/**
+ * Return a Map of all lowercase ACP engine names, registry IDs, and aliases to canonical engine IDs.
+ */
+export function getAcpAgentAliasMap() {
+  const aliases = new Map();
+  for (const def of ACP_AGENT_CATALOG) {
+    aliases.set(def.engine.toLowerCase(), def.engine);
+    aliases.set(def.registryId.toLowerCase(), def.engine);
+    for (const alias of def.aliases || []) {
+      const clean = String(alias || "").trim().toLowerCase();
+      if (clean && !aliases.has(clean)) aliases.set(clean, def.engine);
+    }
+  }
+  return aliases;
+}
+
+/**
+ * Build a localized installation hint for any cataloged ACP engine.
+ */
+export function getAcpInstallHint(engineOrDef, locale = "zh") {
+  const def = typeof engineOrDef === "string" ? resolveAcpAgentDefinition(engineOrDef) : engineOrDef;
+  if (!def) return "";
+  const label = def.label || def.engine;
+  const npmPkg = Array.isArray(def.npmPackages) && def.npmPackages[0] ? def.npmPackages[0] : "";
+  const link = def.installLink || "";
+  const cmdHint = npmPkg ? `npm install -g ${npmPkg}` : def.binNames?.[0] ? `${def.binNames[0]}` : "";
+  const lang = String(locale || "zh").slice(0, 2).toLowerCase();
+  if (lang === "en") {
+    const suffix = npmPkg ? `: ${cmdHint}` : "";
+    return `Install ${label} CLI${suffix}${link ? ` (${link})` : ""} and rescan.`;
+  }
+  if (lang === "ja") {
+    const suffix = npmPkg ? `（${cmdHint}）` : "";
+    return `${label} をインストール${suffix}${link ? `（${link}）` : ""}して再スキャンしてください。`;
+  }
+  const suffix = npmPkg ? `：${cmdHint}` : "";
+  return `请先安装 ${label}${suffix}${link ? `（参考 ${link}）` : ""}后重试，再刷新状态。`;
 }
 
 function findNpmPackageBinEntry(pkgNames = [], { env = process.env, home = os.homedir(), platform = PLATFORM } = {}) {
@@ -326,6 +755,9 @@ export function detectAcpAgent(
     protocolVersion: acpSupported ? def.protocolVersion || ACP_PROTOCOL_VERSION : null,
     onPath,
     source,
+    ...(def.env ? { env: { ...def.env } } : {}),
+    ...(def.params ? { params: { ...def.params } } : {}),
+    ...(def.installLink ? { installLink: def.installLink } : {}),
   };
 }
 

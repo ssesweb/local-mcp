@@ -15,9 +15,15 @@ import {
   evaluateEngineAvailability,
   findExecutableOnPath,
 } from "./availability.js";
-import { detectAcpAgent, enrichProbeWithAcp } from "./acp-registry.js";
+import { detectAcpAgent, enrichProbeWithAcp, getAcpAgentAliasMap } from "./acp-registry.js";
 import { AcpTaskManager, parsePermissionReplyMessage } from "./acp-runner.js";
 import { readTaskLogTail } from "./task-log.js";
+import {
+  WORKFLOW_PRESETS,
+  buildWorkflowPresetInstruction,
+  normalizeWorkflowPresetId,
+  parseSlashPresetCommand,
+} from "./workflow-presets.js";
 import { deliverEngineInboxMessage, readArmedEngineSession } from "./zcode-inbox.js";
 import {
   scanAntigravitySessions,
@@ -26,6 +32,7 @@ import {
   scanDshSessions,
   scanGeminiSessions,
   scanOpenCodeSessions,
+  scanPiSessions,
   scanSessionIdsByEngine,
   scanWorkBuddySessions,
   scanZCodeSessions,
@@ -33,40 +40,11 @@ import {
 import { createQuotaService, DEFAULT_AGENT_LIST_QUOTA_WAIT_MS } from "../ui/engine-quota.js";
 
 const ENGINE_ALIASES = new Map([
-  ["ag", "antigravity"],
-  ["antigravity", "antigravity"],
-  ["antigravity-acp", "antigravity"],
-  ["codex", "codex"],
-  ["codex-acp", "codex"],
-  ["claude", "claude"],
-  ["claude-acp", "claude"],
-  ["claude-agent-acp", "claude"],
-  ["gemini", "gemini"],
-  ["gemini-cli", "gemini"],
-  ["opencode", "opencode"],
-  ["opencode-v2", "opencode"],
+  ...getAcpAgentAliasMap().entries(),
   ["dsh", "dsh"],
-  ["workbuddy", "workbuddy"],
-  ["codebuddy", "workbuddy"],
-  ["codebuddy-code", "workbuddy"],
-  ["cbc", "workbuddy"],
-  ["cursor", "cursor"],
-  ["cursor-agent", "cursor"],
   ["windsurf", "windsurf"],
   ["zcode", "zcode"],
-  ["kimi", "kimi"],
-  ["kimi-code", "kimi"],
-  ["qwen-code", "qwen-code"],
-  ["qwen_code", "qwen-code"],
-  ["qwen", "qwen-code"],
-  ["auggie", "auggie"],
-  ["cline", "cline"],
-  ["github-copilot-cli", "github-copilot-cli"],
-  ["copilot", "github-copilot-cli"],
-  ["qoder", "qoder"],
-  ["kiro", "kiro"],
-  ["kiro-cli", "kiro"],
-  ["goose", "goose"],
+  ["pi", "pi"],
 ]);
 
 const ENGINE_NAMES = new Set(ENGINE_ALIASES.values());
@@ -317,13 +295,31 @@ export class AgentHub {
       homeDir: this.homeDir,
       ...(acpClientFactory ? { clientFactory: acpClientFactory } : {}),
     });
+    const handleProviderApproval = (taskObj, pendingPerm) => {
+      const currentTask = this.store.getTask(taskObj?.taskId || pendingPerm?.taskId) || taskObj;
+      if (!currentTask?.taskId) return;
+      this.deliverApprovalNotification(currentTask, {
+        source: currentTask.engine || "rpc",
+        approval: pendingPerm || currentTask.inputRequests?.acp_permission || null,
+      });
+      this.emitChange({
+        type: "task_updated",
+        taskId: currentTask.taskId,
+        status: "input_required",
+        pendingPermission: pendingPerm || currentTask.inputRequests?.acp_permission || null,
+      });
+    };
     this.providers =
       providers ||
       createDefaultProviders({
         env: process.env,
         homeDir: this.homeDir,
         acpManager: this.acpManager,
+        onApprovalRequired: handleProviderApproval,
       });
+    for (const provider of this.providers.values()) {
+      provider?.setApprovalHandler?.(handleProviderApproval);
+    }
     this.audit = audit || (async () => {});
     this.events = new EventEmitter();
     this.events.setMaxListeners(50);
@@ -360,8 +356,8 @@ export class AgentHub {
     this.reconcileStaleTasks({ atStartup: true });
   }
 
-  respondToAcpPermission({ taskId = "", sessionId = "", requestId = "", optionId = "", allow, cancelled = false } = {}) {
-    return this.acpManager.respondToPermission({
+  async respondToAcpPermission({ taskId = "", sessionId = "", requestId = "", optionId = "", allow, cancelled = false } = {}) {
+    const acpRes = this.acpManager.respondToPermission({
       taskId,
       sessionId,
       requestId,
@@ -369,6 +365,28 @@ export class AgentHub {
       allow,
       cancelled,
     });
+    if (acpRes?.ok) return acpRes;
+
+    const targetTask = taskId
+      ? this.store.getTask(taskId)
+      : sessionId
+      ? this.store
+          .listTasks({ limit: 50 })
+          .find((t) => t.status === "input_required" && (t.sessionId === sessionId || `${t.engine}:${t.sessionId}` === sessionId))
+      : null;
+    const provider = targetTask?.engine ? this.providers.get(normalizeEngineName(targetTask.engine)) : null;
+    if (typeof provider?.respondToPermission === "function") {
+      const res = await provider.respondToPermission({
+        taskId: targetTask?.taskId || taskId,
+        sessionId: targetTask?.sessionId || sessionId,
+        requestId,
+        optionId,
+        allow,
+        cancelled,
+      });
+      if (res?.ok) return res;
+    }
+    return acpRes;
   }
 
   async close() {
@@ -377,7 +395,10 @@ export class AgentHub {
     this._unsubStoreOutput?.();
     this._unsubTaskUpdate?.();
     this.quotaService?.close?.();
-    await this.acpManager.close();
+    await Promise.allSettled([
+      this.acpManager.close(),
+      ...Array.from(this.providers.values()).map((p) => p?.close?.()),
+    ]);
   }
 
   _recordSessionIndex({ engine, sessionId, cwd = "", title = "", updatedAt = "" } = {}) {
@@ -1030,6 +1051,13 @@ export class AgentHub {
 
   _isNativeQueueEligible({ engine = "", sessionId = "", probe = null, headless = false, activeTasks = [] } = {}) {
     if (headless) return false;
+    const isPersistentRpcTransport =
+      (engine === "codex" && probe?.transport === "codex_app_server") ||
+      (engine === "pi" && probe?.transport === "pi_rpc") ||
+      (engine === "opencode" && probe?.transport === "opencode_http" && probe?.sseSupported);
+    if (isPersistentRpcTransport && probe?.queueSupported) {
+      return !activeTasks.some((t) => t.status === "input_required" || t.status === "queued");
+    }
     const hasBlockedOrQueued = activeTasks.some(
       (t) => Boolean(t.pid) || t.status === "input_required" || t.status === "queued"
     );
@@ -1394,6 +1422,7 @@ export class AgentHub {
         ["claude", scanClaudeSessions],
         ["dsh", scanDshSessions],
         ["opencode", scanOpenCodeSessions],
+        ["pi", scanPiSessions],
         ["zcode", scanZCodeSessions],
         ["workbuddy", scanWorkBuddySessions],
         ["gemini", scanGeminiSessions],
@@ -1704,6 +1733,9 @@ export class AgentHub {
         if (typeof pushRes?.foregroundVisible === "boolean") {
           patch.foregroundVisible = pushRes.foregroundVisible;
         }
+        if (typeof pushRes?.remoteStopSupported === "boolean") {
+          patch.remoteStopSupported = pushRes.remoteStopSupported;
+        }
         if (pushRes?.sessionId) {
           this._recordSessionIndex({
             engine: task.engine,
@@ -1839,6 +1871,7 @@ export class AgentHub {
       model = "",
       effort = "",
       profile = "",
+      preset = "",
       mode = "",
       as_user = true,
       headless = false,
@@ -1847,11 +1880,31 @@ export class AgentHub {
       from_session = "",
       reply_to = "",
       ttl_seconds,
+      _committeeSubtask = false,
     },
     { caller = null } = {}
   ) {
     if (!String(prompt || "").trim()) {
       throw new Error("prompt is required.");
+    }
+    const parsedSlash = parseSlashPresetCommand(prompt);
+    const activePresetId = normalizeWorkflowPresetId(preset || parsedSlash.presetId);
+    const activePresetMeta = activePresetId ? WORKFLOW_PRESETS[activePresetId] : null;
+    if (activePresetMeta) {
+      const directive = buildWorkflowPresetInstruction({
+        presets: [activePresetId],
+        profileArg: parsedSlash.profileArg,
+        forwardedSkills: parsedSlash.forwardedSkills,
+      });
+      const bodyText = parsedSlash.matched ? parsedSlash.remainingPrompt : String(prompt || "").trim();
+      prompt = [directive, bodyText].filter(Boolean).join("\n\n");
+      if (!title) {
+        const shortTopic = (bodyText || activePresetMeta.slash).replace(/\s+/g, " ").slice(0, 60);
+        title = `${activePresetMeta.titlePrefix} ${shortTopic}`.trim();
+      }
+      if (activePresetMeta.prefersNewSession && !new_session && !String(target || "").includes(":")) {
+        new_session = true;
+      }
     }
     const { resolvedFromAgent, resolvedFromSession, resolvedSender, resolvedReplyTo } = resolveCallerOrigin(
       { from_agent, from_session, reply_to },
@@ -2133,6 +2186,7 @@ export class AgentHub {
             cwd: regCwd,
             model,
             effort,
+            profile,
             asUser: as_user !== false,
             headless: Boolean(headless),
             taskId: task.taskId,
@@ -2280,6 +2334,7 @@ export class AgentHub {
             cwd: effectiveSessionCwd,
             model,
             effort,
+            profile,
             asUser: as_user !== false,
             headless: Boolean(headless),
             taskId: task.taskId,
@@ -2353,6 +2408,7 @@ export class AgentHub {
           acpCapable &&
           (latestProbe?.transport === "acp" ||
             forceAcp ||
+            (!latestProbe?.installed && acpInfo.acpSupported) ||
             (resolvedEngine === "antigravity" &&
               !latestProbe?.running &&
               !latestProbe?.foregroundPush &&
@@ -2505,11 +2561,55 @@ export class AgentHub {
         : {}),
     });
 
+    let committeeViews = null;
+    if (
+      activePresetId === "committee" &&
+      !_committeeSubtask &&
+      !queued &&
+      resolvedSpec.kind !== "session" &&
+      resolvedSpec.kind !== "registered" &&
+      task?.engine
+    ) {
+      const probes = this.probeEngines();
+      const contrastEngine = probes.find(
+        (p) => p.available && p.engine !== task.engine && (p.supportsPush || p.acpSupported)
+      );
+      if (contrastEngine) {
+        try {
+          const second = await this.dispatchTask(
+            {
+              engine: contrastEngine.engine,
+              prompt,
+              cwd: task.cwd,
+              project,
+              new_session: true,
+              title: `${WORKFLOW_PRESETS.committee.titlePrefix} [Panel B] ${task.title || ""}`.trim(),
+              preset: "committee",
+              headless,
+              from_agent,
+              from_session,
+              reply_to,
+              ttl_seconds,
+              _committeeSubtask: true,
+            },
+            { caller }
+          );
+          if (second?.task) {
+            committeeViews = [this._formatTaskView(task), second.task];
+          }
+        } catch {
+          // Single-panel fallback if contrasting member fails to dispatch.
+        }
+      }
+    }
+
     const resolvedProjectName = projectTarget?.projectName || (task.cwd ? path.basename(task.cwd) : "");
     return this._withPiggyback(
       {
         ok: true,
         delivery,
+        ...(activePresetId ? { preset: activePresetId } : {}),
+        ...(committeeViews ? { committeeTasks: committeeViews } : {}),
         ...(queued ? { queued: true, queuePosition, ...(blockingTaskId ? { blockingTaskId } : {}) } : {}),
         ...(interruptedTaskIds.length > 0 ? { interrupted: true, interruptedTaskIds } : {}),
         ...(transport || task.transport ? { transport: transport || task.transport } : {}),
@@ -2849,7 +2949,7 @@ export class AgentHub {
       const pendingPerm = existingTaskBefore.inputRequests?.acp_permission || {};
       const parsed = parsePermissionReplyMessage(message, pendingPerm.options || []);
       if (parsed.matched) {
-        const permRes = this.acpManager.respondToPermission({
+        const permRes = await this.respondToAcpPermission({
           taskId: task_id,
           optionId: parsed.optionId || "",
           allow: parsed.allow,

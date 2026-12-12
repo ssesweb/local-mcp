@@ -3,6 +3,56 @@
 
 export const SUPPORTED_UI_LOCALES = Object.freeze(["zh", "en", "ja"]);
 
+const ACP_EXTRA_ENGINE_NAMES = Object.freeze({
+  pi: "Pi",
+  omp: "Oh My Pi",
+  "agoragentic-acp": "Agoragentic",
+  "amp-acp": "Amp",
+  autohand: "Autohand Code",
+  codewhale: "CodeWhale",
+  "cortex-code": "Cortex Code",
+  "corust-agent": "Corust Agent",
+  "crow-cli": "crow-cli",
+  deepagents: "DeepAgents",
+  devin: "Devin CLI",
+  dimcode: "DimCode",
+  dirac: "Dirac",
+  "factory-droid": "Factory Droid",
+  "fast-agent": "fast-agent",
+  fx: "fx",
+  gjc: "Gajae Code",
+  "glm-acp-agent": "GLM Agent",
+  grok: "Grok",
+  hermes: "Hermes",
+  hoplite: "Hoplite",
+  junie: "Junie",
+  kilo: "Kilo",
+  "minimax-code": "MiniMax Code",
+  "minion-code": "Minion Code",
+  "mistral-vibe": "Mistral Vibe",
+  nova: "Nova",
+  poolside: "Poolside",
+  sigit: "siGit Code",
+  stakpak: "Stakpak",
+  traecli: "TRAE CLI",
+  vtcode: "VT Code",
+});
+
+const ACP_EXTRA_NPM_PACKAGES = Object.freeze({
+  pi: "@mariozechner/pi-coding-agent",
+  omp: "@oh-my-pi/pi-coding-agent",
+  "agoragentic-acp": "agoragentic-mcp",
+  "amp-acp": "amp-acp",
+  autohand: "@autohandai/autohand-acp",
+  deepagents: "deepagents-acp",
+  dimcode: "dimcode",
+  dirac: "dirac-cli",
+  "factory-droid": "droid",
+  "glm-acp-agent": "glm-acp-agent",
+  "minimax-code": "@minimax-ai/code",
+  nova: "@compass-ai/nova",
+});
+
 const ZH_COPY = Object.freeze({
   langCode: "zh",
   brand: {
@@ -95,6 +145,7 @@ const ZH_COPY = Object.freeze({
     kiro: "Kiro CLI",
     goose: "Goose",
     trae: "Trae",
+    ...ACP_EXTRA_ENGINE_NAMES,
     custom: "自定义目录",
   },
   status: {
@@ -410,6 +461,7 @@ const ZH_COPY = Object.freeze({
   },
   agentHints: {
     notInstalledDefault: "请先安装 {engine} 后重试，再刷新状态。",
+    installNpmTemplate: "请先安装 {engine}：npm install -g {pkg}。",
     installByEngine: {
       claude: "请先安装 Claude Code CLI：npm install -g @anthropic-ai/claude-code。",
       codex: "请先安装 Codex CLI（npm install -g @openai/codex）或 Codex 桌面端。",
@@ -508,6 +560,10 @@ const ZH_COPY = Object.freeze({
     capCodeReview: "代码审查",
     capPlanMode: "深度规划",
     capBrowserTask: "浏览器操作",
+    presetsTitle: "协作预设",
+    presetHandoff: "交接 /handoff",
+    presetAdvisor: "顾问 /advisor",
+    presetCommittee: "会审 /committee",
     closePopover: "收起",
     goalBtn: "GOAL",
     goalTitle: "开启标准目标模式：持续推进直到目标完成并验证",
@@ -1413,6 +1469,7 @@ const EN_COPY = Object.freeze({
     kiro: "Kiro CLI",
     goose: "Goose",
     trae: "Trae",
+    ...ACP_EXTRA_ENGINE_NAMES,
     custom: "Custom Folder",
   },
   status: {
@@ -1728,6 +1785,7 @@ const EN_COPY = Object.freeze({
   },
   agentHints: {
     notInstalledDefault: "Install {engine} and rescan.",
+    installNpmTemplate: "Install {engine}: npm install -g {pkg}.",
     installByEngine: {
       claude: "Install Claude Code CLI: npm install -g @anthropic-ai/claude-code.",
       codex: "Install Codex CLI (npm install -g @openai/codex) or Codex desktop app.",
@@ -1826,6 +1884,10 @@ const EN_COPY = Object.freeze({
     capCodeReview: "Code Review",
     capPlanMode: "Deep Plan",
     capBrowserTask: "Browser",
+    presetsTitle: "Workflow Presets",
+    presetHandoff: "Handoff /handoff",
+    presetAdvisor: "Advisor /advisor",
+    presetCommittee: "Committee /committee",
     closePopover: "Close",
     goalBtn: "GOAL",
     goalTitle: "Enable standard Goal mode: execute thoroughly until verified",
@@ -2731,6 +2793,7 @@ const JA_COPY = Object.freeze({
     kiro: "Kiro CLI",
     goose: "Goose",
     trae: "Trae",
+    ...ACP_EXTRA_ENGINE_NAMES,
     custom: "カスタム",
   },
   status: {
@@ -3046,6 +3109,7 @@ const JA_COPY = Object.freeze({
   },
   agentHints: {
     notInstalledDefault: "{engine} をインストールして再スキャンしてください。",
+    installNpmTemplate: "{engine} をインストールしてください：npm install -g {pkg}。",
     installByEngine: {
       claude: "Claude Code CLI をインストールしてください：npm install -g @anthropic-ai/claude-code。",
       codex: "Codex CLI（npm install -g @openai/codex）または Codex デスクトップ版を導入してください。",
@@ -3144,6 +3208,10 @@ const JA_COPY = Object.freeze({
     capCodeReview: "コードレビュー",
     capPlanMode: "詳細計画",
     capBrowserTask: "ブラウザ操作",
+    presetsTitle: "協調プリセット",
+    presetHandoff: "引き継ぎ /handoff",
+    presetAdvisor: "アドバイザー /advisor",
+    presetCommittee: "委員会 /committee",
     closePopover: "閉じる",
     goalBtn: "GOAL",
     goalTitle: "標準 Goal モード：完了・検証まで継続して実行",
@@ -4344,7 +4412,12 @@ export function resolveAgentAvailabilityHint(row = {}, copyOrLocale = null) {
   const hints = activeCopy?.agentHints || {};
 
   if (issue === "not_installed" || activationMode === "not_installed") {
-    const tpl = (engine && hints.installByEngine?.[engine]) || hints.notInstalledDefault || rawNext;
+    const npmPkg = engine && ACP_EXTRA_NPM_PACKAGES[engine];
+    const tpl =
+      (engine && hints.installByEngine?.[engine]) ||
+      (npmPkg && hints.installNpmTemplate ? hints.installNpmTemplate.replace("{pkg}", npmPkg) : "") ||
+      hints.notInstalledDefault ||
+      rawNext;
     return String(tpl || "").replace("{engine}", engineLabel);
   }
   if (issue === "not_logged_in") {

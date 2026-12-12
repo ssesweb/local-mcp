@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { getAcpInstallHint } from "./acp-registry.js";
 
 const PLATFORM = os.platform();
 const authStatusCache = new Map();
@@ -173,6 +174,7 @@ export function findNvmAndNpmGlobalDirs({ env = process.env, home = os.homedir()
     }
   }
   pushIf(path.join(home, ".local", "bin"));
+  pushIf(path.join(home, ".cargo", "bin"));
   return dirs.filter((d) => existsSync(d));
 }
 
@@ -956,6 +958,46 @@ export function inspectDshAuth({ home = os.homedir(), env = process.env, dshHome
   return { loggedIn: false, reason: "no_credentials" };
 }
 
+export function inspectPiAuth({ home = os.homedir(), env = process.env } = {}) {
+  const envKeys = [
+    "PI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "GROQ_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "MISTRAL_API_KEY",
+    "XAI_API_KEY",
+  ];
+  for (const k of envKeys) {
+    if (hasNonEmptyString(env?.[k])) {
+      return { loggedIn: true, reason: `env:${k}` };
+    }
+  }
+  const piDir = path.join(home, ".pi");
+  for (const rel of [
+    ["agent", "auth.json"],
+    ["auth.json"],
+    ["agent", "models.json"],
+    ["agent", "settings.json"],
+  ]) {
+    const parsed = readJsonSafe(path.join(piDir, ...rel));
+    if (parsed && typeof parsed === "object" && Object.keys(parsed).length > 0) {
+      if (rel[rel.length - 1] === "auth.json") {
+        if (Object.values(parsed).some((v) => hasCredentialValue(v))) {
+          return { loggedIn: true, reason: rel.join("/") };
+        }
+      } else if (parsed.providers && typeof parsed.providers === "object" && Object.keys(parsed.providers).length > 0) {
+        return { loggedIn: true, reason: rel.join("/") };
+      } else if (hasNonEmptyString(parsed.defaultProvider) || hasNonEmptyString(parsed.defaultModel)) {
+        return { loggedIn: true, reason: rel.join("/") };
+      }
+    }
+  }
+  return { loggedIn: false, reason: "no_credentials" };
+}
+
 export function inspectWorkBuddyAuth({ home = os.homedir(), env = process.env, platform = PLATFORM } = {}) {
   if (hasNonEmptyString(env?.CODEBUDDY_AUTH_TOKEN)) {
     return { loggedIn: true, reason: "env_auth_token" };
@@ -1253,7 +1295,9 @@ export function resolveActivationMode(probe, issue) {
 }
 
 export function applyAvailabilityToProbe(baseProbe, availability) {
-  const isCliTransport = /^(?:acp$|.+_(?:cli|exec|queue|exec_resume)$)/i.test(String(baseProbe?.transport || ""));
+  const isCliTransport = /^(?:acp$|.+_(?:cli|exec|queue|exec_resume|app_server|rpc)$)/i.test(
+    String(baseProbe?.transport || "")
+  );
   const merged = {
     ...baseProbe,
     cliInstalled:
@@ -1315,6 +1359,7 @@ export function evaluateEngineAvailability(
     workbuddyAuth,
     opencodeAuth,
     geminiAuth,
+    piAuth,
     skipLiveAuthCommand = false,
   } = {}
 ) {
@@ -1324,6 +1369,7 @@ export function evaluateEngineAvailability(
       issue: ISSUE_CODES.NOT_INSTALLED,
       nextStep:
         OFFICIAL_INSTALL_HINTS[engine] ||
+        getAcpInstallHint(engine, "zh") ||
         `请先安装 ${probe?.engine || "目标智能体"} 后重试，再运行 list 刷新状态。`,
     };
   }
@@ -1476,6 +1522,20 @@ export function evaluateEngineAvailability(
     return { issue: null, nextStep: "" };
   }
 
+  if (engine === "pi" && bin && /^pi_/i.test(String(probe?.transport || ""))) {
+    const auth = piAuth || inspectPiAuth({ home, env });
+    if (!auth.loggedIn) {
+      return {
+        issue: ISSUE_CODES.NOT_LOGGED_IN,
+        nextStep: "Pi CLI 尚未配置模型凭据，请运行 pi /login 或配置 ~/.pi/agent/auth.json 或对应 API Key。",
+      };
+    }
+    if (onPath === false) {
+      return buildNotOnPathHint(probe.engine, bin);
+    }
+    return { issue: null, nextStep: "" };
+  }
+
   if (probe.available) {
     if (probe.executable && onPath === false && !LIVE_NON_CLI_TRANSPORTS.has(probe.transport)) {
       return buildNotOnPathHint(probe.engine, probe.executable);
@@ -1488,6 +1548,7 @@ export function evaluateEngineAvailability(
       issue: ISSUE_CODES.NOT_INSTALLED,
       nextStep:
         OFFICIAL_INSTALL_HINTS[engine] ||
+        getAcpInstallHint(engine, "zh") ||
         `请先安装 ${probe?.engine || "目标智能体"} 后重试，再运行 list 刷新状态。`,
     };
   }

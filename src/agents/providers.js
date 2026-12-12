@@ -30,6 +30,7 @@ import {
 } from "./providers/dsh.js";
 import { createGeminiCliAdapter } from "./providers/gemini.js";
 import { createOpenCodeAdapter } from "./providers/opencode.js";
+import { createPiAdapter } from "./providers/pi.js";
 import { createWorkBuddyAdapter } from "./providers/workbuddy.js";
 import { createZCodeAdapter } from "./providers/zcode.js";
 
@@ -52,6 +53,7 @@ export {
   createClaudeAdapter,
   createGeminiCliAdapter,
   createOpenCodeAdapter,
+  createPiAdapter,
   readDshBrowserSessionSecret,
   mintDshAuthCookie,
   createDshAdapter,
@@ -69,6 +71,7 @@ export function createDefaultProviders(options = {}) {
     createClaudeAdapter(options),
     createGeminiCliAdapter(options),
     createOpenCodeAdapter(options),
+    createPiAdapter(options),
     createDshAdapter(options),
     createWorkBuddyAdapter(options),
     createZCodeAdapter(options),

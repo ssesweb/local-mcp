@@ -11051,9 +11051,13 @@ test("Short session IDs resolve across immediate new_session index, task store, 
   // 2. Across hub reload (fresh in-memory _sessionIndex, still no disk brainDir), task store preserves short-ID resolution;
   //    poisoned legacy tasks with truncated sessionId are ignored.
   hub.store.createTask({ engine: "antigravity", sessionId: "4312c958", title: "legacy poisoned", prompt: "stale" });
+  await hub.close();
   const reloaded = makeHubAndRegistry();
   hub = reloaded.hub;
   registry = reloaded.registry;
+  t.after(async () => {
+    await hub?.close?.();
+  });
   apiCalls.length = 0;
   const postReload = await callTool("agent_dispatch", { target: "ag:4312c958", prompt: "after reload" });
   assert.equal(postReload.isError, undefined);
@@ -11082,6 +11086,7 @@ test("Short session IDs resolve across immediate new_session index, task store, 
   assert.equal(agDiskFollow.isError, undefined);
   assert.equal(agDiskFollow.structuredContent.task.sessionId, diskOnlyUuid);
   assert.ok(apiCalls[0].includes(diskOnlyUuid));
+  await callTool("agent_result", { task_id: agDiskFollow.structuredContent.task.taskId, action: "complete", result_text: "disk done" });
 
   const codexShort = await callTool("agent_dispatch", { target: "codex:019c8888", prompt: "short codex" });
   assert.equal(codexShort.isError, undefined);

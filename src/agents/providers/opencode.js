@@ -23,6 +23,7 @@ import {
   formatCuaDispatchResult,
   spawnAsyncCli,
 } from "./cli-runner.js";
+import { createOpenCodeRpcRuntime } from "./opencode-rpc.js";
 
 export function parseOpenCodeLine(line, state) {
   try {
@@ -47,6 +48,10 @@ export function createOpenCodeAdapter({
   spawnCli: spawnCliOverride,
   serverUrls: serverUrlsOverride,
   probeServer: probeServerOverride,
+  manageServer: manageServerOption,
+  sse: sseOption,
+  spawnServer,
+  onApprovalRequired,
   cuaClient,
   checkQuarantine,
   env: envOverride,
@@ -68,6 +73,25 @@ export function createOpenCodeAdapter({
   const findBin = () => resolveOpenCodeBin().path;
   const runFetch = typeof fetchOverride === "function" ? fetchOverride : fetch;
   const runSpawnCli = typeof spawnCliOverride === "function" ? spawnCliOverride : spawnAsyncCli;
+  const hasMockTransport = Boolean(
+    typeof probeServerOverride === "function" ||
+      typeof fetchOverride === "function" ||
+      typeof spawnCliOverride === "function"
+  );
+  const rpcRuntime = createOpenCodeRpcRuntime({
+    env: effectiveEnv,
+    homeDir: effectiveHome,
+    fetchImpl: runFetch,
+    spawnServer,
+    onApprovalRequired,
+  });
+  const shouldUseRpcStream = ({ activeUrl = "", profile = "" } = {}) => {
+    if (profile === "rpc" || sseOption === true || manageServerOption === true || typeof spawnServer === "function") {
+      return true;
+    }
+    if (hasMockTransport || typeof findBinOverride === "function" || manageServerOption === false) return false;
+    return Boolean(activeUrl);
+  };
 
   const candidateUrls = () => {
     if (Array.isArray(serverUrlsOverride)) return serverUrlsOverride.filter(Boolean);
@@ -115,9 +139,18 @@ export function createOpenCodeAdapter({
     return "";
   };
 
+  const baseInspector = createCliProcessInspector("OpenCode process");
+  const baseCanceller = createCliProcessCanceller({ remoteStopFromPid: false });
+
   return {
     name: "opencode",
     supportsPush: true,
+    setApprovalHandler(fn) {
+      rpcRuntime.setApprovalHandler(fn);
+    },
+    async respondToPermission(opts) {
+      return await rpcRuntime.respondToPermission(opts);
+    },
     async refreshProbe(opts = {}) {
       await Promise.all([probeServerUrl({ force: true }), winState.refresh(opts)]);
     },
@@ -130,13 +163,15 @@ export function createOpenCodeAdapter({
           : findBundledAppExecutable("opencode", { home: effectiveHome, env: effectiveEnv });
       const dataDir = path.join(effectiveHome, ".local", "share", "opencode");
       const envUrl = String(effectiveEnv.OPENCODE_SERVER_URL || effectiveEnv.OPENCODE_URL || "").trim().replace(/\/+$/, "");
-      const activeUrl = cachedServerUrl || (cachedServerAt === 0 ? envUrl : "");
+      const managedUrl = rpcRuntime.getManagedUrl();
+      const activeUrl = managedUrl || cachedServerUrl || (cachedServerAt === 0 ? envUrl : "");
       const win = winState.get();
       const windowDetected = Boolean(win.detected);
       const opencodeAuth = !activeUrl && bin ? inspectOpenCodeAuth({ home: effectiveHome, env: effectiveEnv }) : undefined;
       const cliReady = Boolean(bin && opencodeAuth?.loggedIn);
       const desktopInstalled = Boolean(desktopExe || activeUrl || windowDetected);
       const desktopRunning = Boolean(activeUrl || windowDetected);
+      const sseSupported = Boolean(sseOption === true || manageServerOption === true || typeof spawnServer === "function" || (!hasMockTransport && (activeUrl || cliReady)));
       const transport = activeUrl
         ? "opencode_http"
         : cliReady
@@ -158,14 +193,15 @@ export function createOpenCodeAdapter({
         desktopRunning,
         supportsPush: available,
         foregroundPush: desktopRunning,
-        queueSupported: Boolean(activeUrl),
+        queueSupported: Boolean(activeUrl || (cliReady && sseSupported)),
+        sseSupported,
         bundledBin: Boolean(bin || desktopExe),
         windowDetected,
         transport,
         foregroundHint: activeUrl
           ? `Live foreground push via OpenCode HTTP server (${activeUrl})`
           : cliReady
-          ? "Background execution via opencode run (start opencode serve/web for live foreground push)"
+          ? "Persistent SSE serve + prompt_async (or opencode run fallback)"
           : windowDetected
           ? "OpenCode Desktop window open (CUA foreground push ready)"
           : desktopInstalled
@@ -192,9 +228,37 @@ export function createOpenCodeAdapter({
       });
       return applyAvailabilityToProbe(baseProbe, availability);
     },
-    async dispatch({ prompt, cwd, model = "", title = "", foreground = false, taskId, store }) {
+    async dispatch({ prompt, cwd, model = "", title = "", profile = "", foreground = false, taskId, store }) {
       const targetCwd = resolveCwdPath(cwd);
-      const activeUrl = await probeServerUrl();
+      let activeUrl = rpcRuntime.getManagedUrl() || (await probeServerUrl());
+      const bin = findBin();
+      if (!foreground && !activeUrl && bin && (manageServerOption === true || profile === "rpc" || typeof spawnServer === "function" || (!hasMockTransport && typeof findBinOverride !== "function" && manageServerOption !== false))) {
+        try {
+          activeUrl = await rpcRuntime.ensureServer({ bin, cwd: targetCwd || effectiveHome });
+          cachedServerUrl = activeUrl;
+          cachedServerAt = Date.now();
+        } catch {
+          activeUrl = "";
+        }
+      }
+      if (!foreground && activeUrl && shouldUseRpcStream({ activeUrl, profile })) {
+        try {
+          return await rpcRuntime.dispatchPrompt({
+            baseUrl: activeUrl,
+            prompt,
+            title,
+            cwd: targetCwd,
+            model,
+            taskId,
+            store,
+            bin,
+          });
+        } catch (err) {
+          if (manageServerOption === true || sseOption === true || profile === "rpc") {
+            throw err;
+          }
+        }
+      }
       const ocModelObj =
         model && model.includes("/")
           ? { providerID: model.split("/")[0], modelID: model.split("/").slice(1).join("/") }
@@ -245,7 +309,6 @@ export function createOpenCodeAdapter({
         }
       }
 
-      const bin = findBin();
       if (foreground || !bin) {
         await winState.refresh();
         if (winState.get().detected) {
@@ -268,9 +331,37 @@ export function createOpenCodeAdapter({
         foregroundVisible: false,
       };
     },
-    async pushMessage({ targetId, message, cwd, model = "", taskId, store }) {
+    async pushMessage({ targetId, message, cwd, model = "", profile = "", taskId, store }) {
       const targetCwd = resolveCwdPath(cwd);
-      const activeUrl = await probeServerUrl();
+      let activeUrl = rpcRuntime.getManagedUrl() || (await probeServerUrl());
+      const bin = findBin();
+      if (!activeUrl && bin && targetId && (manageServerOption === true || profile === "rpc" || typeof spawnServer === "function" || (!hasMockTransport && typeof findBinOverride !== "function" && manageServerOption !== false))) {
+        try {
+          activeUrl = await rpcRuntime.ensureServer({ bin, cwd: targetCwd || effectiveHome });
+          cachedServerUrl = activeUrl;
+          cachedServerAt = Date.now();
+        } catch {
+          activeUrl = "";
+        }
+      }
+      if (activeUrl && targetId && shouldUseRpcStream({ activeUrl, profile })) {
+        try {
+          return await rpcRuntime.dispatchPrompt({
+            baseUrl: activeUrl,
+            sessionId: targetId,
+            prompt: message,
+            cwd: targetCwd,
+            model,
+            taskId,
+            store,
+            bin,
+          });
+        } catch (err) {
+          if (manageServerOption === true || sseOption === true || profile === "rpc") {
+            throw err;
+          }
+        }
+      }
       const ocModelObj =
         model && model.includes("/")
           ? { providerID: model.split("/")[0], modelID: model.split("/").slice(1).join("/") }
@@ -311,7 +402,6 @@ export function createOpenCodeAdapter({
         }
       }
 
-      const bin = findBin();
       if (!bin || !targetId) {
         await winState.refresh();
         if (winState.get().detected) {
@@ -340,7 +430,20 @@ export function createOpenCodeAdapter({
         pid: child.pid || null,
       };
     },
-    inspect: createCliProcessInspector("OpenCode process"),
-    cancel: createCliProcessCanceller({ remoteStopFromPid: false }),
+    async inspect(task) {
+      if (task?.transport === "opencode_http" && task?.remoteStopSupported) {
+        return null;
+      }
+      return await baseInspector(task);
+    },
+    async cancel(task, reason) {
+      if (task?.transport === "opencode_http" && task?.remoteStopSupported) {
+        return await rpcRuntime.abortTurn(task, reason);
+      }
+      return await baseCanceller(task, reason);
+    },
+    async close() {
+      await rpcRuntime.close();
+    },
   };
 }

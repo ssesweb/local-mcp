@@ -45,10 +45,14 @@ import {
   readAntigravityDefaultPlanModel,
   readTranscriptTail,
 } from "../../src/agents/providers/antigravity-transcript.js";
-import { parseCodexLine } from "../../src/agents/providers/codex.js";
+import { createCodexAdapter, parseCodexLine } from "../../src/agents/providers/codex.js";
 import { checkClaudeErrorText, parseClaudeLine } from "../../src/agents/providers/claude.js";
 import { parseGeminiLine } from "../../src/agents/providers/gemini.js";
-import { parseOpenCodeLine } from "../../src/agents/providers/opencode.js";
+import { createOpenCodeAdapter, parseOpenCodeLine } from "../../src/agents/providers/opencode.js";
+import { createPiAdapter } from "../../src/agents/providers/pi.js";
+import { getEngineModelCatalogSync } from "../../src/agents/model-catalog.js";
+import { inspectPiAuth } from "../../src/agents/availability.js";
+import { scanPiSessions } from "../../src/ui/sessions/pi.js";
 import { parseCodeBuddyLine } from "../../src/agents/providers/workbuddy.js";
 import {
   buildZCodeOverlayConfig,
@@ -1219,4 +1223,409 @@ test("spawnAsyncCli and zcode app-server stream redacted logs to ~/.local-mcp/lo
       rmSync(tempRoot, { recursive: true, force: true });
     } catch {}
   });
+});
+
+test("Codex app-server persistent bidirectional RPC streams deltas, bridges approvals, steers mid-turn, and closes cleanly", async (t) => {
+  const { spawn } = await import("node:child_process");
+  const { readFileSync } = await import("node:fs");
+  const dir = await makeTempDir(t);
+  const codexHome = path.join(dir, ".codex");
+  await mkdir(codexHome, { recursive: true });
+  await writeFile(path.join(codexHome, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "sk-test-codex-rpc" }));
+
+  const mockAppServerJs = path.join(dir, "mock-codex-app-server.mjs");
+  const decisionLogPath = path.join(dir, "decisions.json");
+  await writeFile(
+    mockAppServerJs,
+    [
+      'import { writeFileSync } from "node:fs";',
+      'import readline from "node:readline";',
+      `const decPath = ${JSON.stringify(decisionLogPath)};`,
+      "const recorded = { methods: [], decisions: [], steered: [] };",
+      'const save = () => writeFileSync(decPath, JSON.stringify(recorded), "utf8");',
+      "const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });",
+      "let activeTurn = '';",
+      "rl.on('line', (line) => {",
+      "  const trimmed = line.trim();",
+      "  if (!trimmed) return;",
+      "  const msg = JSON.parse(trimmed);",
+      "  if (msg.method) {",
+      "    recorded.methods.push(msg.method);",
+      "    save();",
+      "    if (msg.method === 'initialize') {",
+      "      process.stdout.write(JSON.stringify({ id: msg.id, result: { userAgent: 'codex-mock/1.0' } }) + '\\n');",
+      "    } else if (msg.method === 'thread/start') {",
+      "      process.stdout.write(JSON.stringify({ id: msg.id, result: { thread: { id: 'thr_rpc_01' } } }) + '\\n');",
+      "    } else if (msg.method === 'turn/start') {",
+      "      activeTurn = 'turn_rpc_01';",
+      "      process.stdout.write(JSON.stringify({ id: msg.id, result: { turn: { id: activeTurn } } }) + '\\n');",
+      "      setTimeout(() => {",
+      "        process.stdout.write(JSON.stringify({ method: 'item/agentMessage/delta', params: { threadId: 'thr_rpc_01', turnId: activeTurn, delta: 'Checking... ' } }) + '\\n');",
+      "        process.stdout.write(JSON.stringify({ id: 901, method: 'item/commandExecution/requestApproval', params: { itemId: 'cmd_1', threadId: 'thr_rpc_01', turnId: activeTurn, command: 'npm test', reason: 'Verify fix' } }) + '\\n');",
+      "      }, 25);",
+      "    } else if (msg.method === 'turn/steer') {",
+      "      recorded.steered.push(msg.params);",
+      "      save();",
+      "      process.stdout.write(JSON.stringify({ id: msg.id, result: { turn: { id: activeTurn } } }) + '\\n');",
+      "      process.stdout.write(JSON.stringify({ method: 'item/agentMessage/delta', params: { threadId: 'thr_rpc_01', turnId: activeTurn, delta: 'Steered & Done.' } }) + '\\n');",
+      "      setTimeout(() => {",
+      "        process.stdout.write(JSON.stringify({ method: 'turn/completed', params: { threadId: 'thr_rpc_01', turn: { id: activeTurn, status: 'completed' } } }) + '\\n');",
+      "      }, 20);",
+      "    }",
+      "  } else if (msg.id === 901) {",
+      "    recorded.decisions.push(msg.result);",
+      "    save();",
+      "    process.stdout.write(JSON.stringify({ method: 'item/agentMessage/delta', params: { threadId: 'thr_rpc_01', turnId: activeTurn, delta: 'Approved!' } }) + '\\n');",
+      "  }",
+      "});",
+    ].join("\n"),
+    "utf8"
+  );
+
+  const codex = createCodexAdapter({
+    findBin: () => mockAppServerJs,
+    homeDir: dir,
+    env: { CODEX_HOME: codexHome, OPENAI_API_KEY: "sk-test-codex-rpc" },
+    appServer: true,
+    spawnAppServer: ({ cwd, env }) =>
+      spawn(process.execPath, [mockAppServerJs], { cwd, env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true }),
+  });
+
+  assert.equal(codex.probe().transport, "codex_app_server");
+  assert.equal(codex.probe().queueSupported, true);
+
+  const hub = createAgentHub({
+    baseDir: path.join(dir, "hub"),
+    defaultCwd: dir,
+    homeDir: dir,
+    providers: new Map([["codex", codex]]),
+  });
+  t.after(async () => {
+    await hub.close();
+  });
+
+  const dispatched = await hub.dispatchTask({
+    engine: "codex",
+    prompt: "Run checks",
+    cwd: dir,
+    wait_seconds: 1,
+  });
+  assert.equal(dispatched.transport, "codex_app_server");
+  assert.equal(dispatched.task.sessionId, "thr_rpc_01");
+
+  let pausedTask = null;
+  for (let i = 0; i < 60; i += 1) {
+    const tView = hub.store.getTask(dispatched.task.taskId);
+    if (tView?.status === "input_required") {
+      pausedTask = tView;
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.ok(pausedTask, "Expected Codex task to pause at input_required for approval");
+  assert.equal(pausedTask.inputRequests?.acp_permission?.command, "npm test");
+
+  const permRes = await hub.respondToAcpPermission({
+    taskId: pausedTask.taskId,
+    allow: true,
+  });
+  assert.equal(permRes.ok, true);
+
+  for (let i = 0; i < 40; i += 1) {
+    const cur = hub.store.getTask(pausedTask.taskId);
+    if (cur?.status === "working" && String(cur.output || "").includes("Approved!")) break;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+
+  const steerRes = await hub.dispatchTask({
+    target: "codex:thr_rpc_01",
+    prompt: "wrap up now",
+    cwd: dir,
+  });
+  assert.equal(steerRes.transport, "codex_app_server");
+
+  let finalTask = null;
+  for (let i = 0; i < 60; i += 1) {
+    const cur = hub.store.getTask(pausedTask.taskId);
+    if (cur?.status === "completed") {
+      finalTask = cur;
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.ok(finalTask, "Expected turn/completed to finish task");
+  const codexOutput = hub.store.readTaskOutput(pausedTask.taskId).text;
+  assert.match(codexOutput, /Checking\.\.\..*Approved!.*Steered & Done\./);
+  assert.match(finalTask.result?.summary || "", /Checking\.\.\..*Approved!.*Steered & Done\./);
+
+  const recorded = JSON.parse(readFileSync(decisionLogPath, "utf8"));
+  assert.deepEqual(recorded.decisions, [{ decision: "accept" }]);
+  assert.equal(recorded.steered.length, 1);
+  assert.equal(recorded.steered[0].threadId, "thr_rpc_01");
+});
+
+test("OpenCode persistent SSE runtime streams /event deltas, bridges /permission/:id/reply, and completes on idle", async (t) => {
+  const http = await import("node:http");
+  const dir = await makeTempDir(t);
+  let sseResRef = null;
+  const recordedReplies = [];
+
+  const srv = http.createServer((req, res) => {
+    const urlPath = (req.url || "").split("?")[0];
+    if (req.method === "GET" && urlPath === "/event") {
+      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+      res.write("data: {\"type\":\"server.connected\"}\n\n");
+      sseResRef = res;
+      req.on("close", () => {
+        if (sseResRef === res) sseResRef = null;
+      });
+      return;
+    }
+    if (req.method === "POST" && urlPath === "/session") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ id: "ses_sse_01" }));
+      return;
+    }
+    if (req.method === "POST" && urlPath === "/session/ses_sse_01/prompt_async") {
+      res.writeHead(204).end();
+      setTimeout(() => {
+        if (!sseResRef) return;
+        sseResRef.write(
+          `data: ${JSON.stringify({ type: "message.part.delta", properties: { sessionID: "ses_sse_01", delta: "Analyzing... ", field: "text" } })}\n\n`
+        );
+        sseResRef.write(
+          `data: ${JSON.stringify({ type: "permission.asked", properties: { id: "perm_oc_1", sessionID: "ses_sse_01", permission: "edit", title: "Write src/app.js", patterns: ["src/app.js"] } })}\n\n`
+        );
+      }, 25);
+      return;
+    }
+    if (req.method === "POST" && urlPath === "/permission/perm_oc_1/reply") {
+      const chunks = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        recordedReplies.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        setTimeout(() => {
+          if (!sseResRef) return;
+          sseResRef.write(
+            `data: ${JSON.stringify({ type: "message.part.updated", properties: { part: { id: "p1", sessionID: "ses_sse_01", type: "text", text: "Done editing." } } })}\n\n`
+          );
+          sseResRef.write(
+            `data: ${JSON.stringify({ type: "session.status", properties: { sessionID: "ses_sse_01", status: { type: "idle" } } })}\n\n`
+          );
+        }, 20);
+      });
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const baseUrl = `http://127.0.0.1:${srv.address().port}`;
+  t.after(() => {
+    try { sseResRef?.end?.(); } catch {}
+    srv.closeAllConnections?.();
+    srv.close();
+  });
+
+  const opencode = createOpenCodeAdapter({
+    findBin: () => "opencode",
+    homeDir: dir,
+    env: { OPENCODE_API_KEY: "sk-test-oc" },
+    probeServer: async () => baseUrl,
+    sse: true,
+  });
+  const hub = createAgentHub({
+    baseDir: path.join(dir, "hub"),
+    defaultCwd: dir,
+    homeDir: dir,
+    providers: new Map([["opencode", opencode]]),
+  });
+  t.after(async () => {
+    await hub.close();
+  });
+
+  const launched = await hub.dispatchTask({
+    engine: "opencode",
+    prompt: "Patch app.js",
+    cwd: dir,
+  });
+  assert.equal(launched.transport, "opencode_http");
+  assert.equal(launched.task.sessionId, "ses_sse_01");
+
+  let paused = null;
+  for (let i = 0; i < 60; i += 1) {
+    const tView = hub.store.getTask(launched.task.taskId);
+    if (tView?.status === "input_required") {
+      paused = tView;
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.ok(paused, "Expected OpenCode SSE permission.asked to pause task");
+  assert.equal(paused.inputRequests?.acp_permission?.requestId, "perm_oc_1");
+
+  const resolved = await hub.respondToAcpPermission({ taskId: paused.taskId, allow: true });
+  assert.equal(resolved.ok, true);
+
+  let finished = null;
+  for (let i = 0; i < 60; i += 1) {
+    const cur = hub.store.getTask(paused.taskId);
+    if (cur?.status === "completed") {
+      finished = cur;
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.ok(finished, "Expected OpenCode session.status idle to complete task");
+  const ocOutput = hub.store.readTaskOutput(paused.taskId).text;
+  assert.match(ocOutput, /Analyzing\.\.\.\s*Done editing\./);
+  assert.match(finished.result?.summary || "", /Analyzing\.\.\.\s*Done editing\./);
+  assert.deepEqual(recordedReplies, [{ reply: "once" }]);
+});
+
+test("Pi persistent --mode rpc provider, extension UI confirmation, session scanner, auth, and model catalog work end-to-end", async (t) => {
+  const { spawn } = await import("node:child_process");
+  const { readFileSync } = await import("node:fs");
+  const dir = await makeTempDir(t);
+  const piAgentDir = path.join(dir, ".pi", "agent");
+  const piSessDir = path.join(piAgentDir, "sessions", "proj-a");
+  await mkdir(piSessDir, { recursive: true });
+  await writeFile(path.join(piAgentDir, "auth.json"), JSON.stringify({ anthropic: { type: "api_key", key: "sk-pi-test" } }));
+  await writeFile(
+    path.join(piAgentDir, "settings.json"),
+    JSON.stringify({ defaultProvider: "anthropic", defaultModel: "claude-sonnet-4-5" })
+  );
+  await writeFile(
+    path.join(piAgentDir, "models.json"),
+    JSON.stringify({ providers: { openai: { models: [{ id: "gpt-5.4", name: "GPT 5.4" }] } } })
+  );
+  await writeFile(
+    path.join(piSessDir, "2026-12-12_pi_hist_01.jsonl"),
+    [
+      JSON.stringify({ type: "session", id: "pi_hist_01", cwd: dir, timestamp: "2026-12-12T10:00:00Z" }),
+      JSON.stringify({ type: "message", timestamp: "2026-12-12T10:00:01Z", message: { role: "user", content: "Inspect Pi repo" } }),
+      JSON.stringify({
+        type: "message",
+        timestamp: "2026-12-12T10:00:02Z",
+        message: { role: "assistant", model: "claude-sonnet-4-5", content: [{ type: "text", text: "Inspected." }] },
+      }),
+    ].join("\n") + "\n",
+    "utf8"
+  );
+
+  assert.equal(inspectPiAuth({ home: dir, env: {} }).loggedIn, true);
+  const scanned = scanPiSessions(dir, "pi:pi_hist_01");
+  assert.equal(scanned.length, 1);
+  assert.equal(scanned[0].id, "pi:pi_hist_01");
+  assert.equal(scanned[0].title, "Inspect Pi repo");
+  assert.ok(scanned[0].timeline.length >= 2);
+  const cat = getEngineModelCatalogSync({ homeDir: dir });
+  assert.equal(cat.pi.defaultModel, "anthropic/claude-sonnet-4-5");
+  assert.ok(cat.pi.models.some((m) => m.id === "openai/gpt-5.4"));
+
+  const mockPiJs = path.join(dir, "mock-pi-rpc.mjs");
+  const uiReplyPath = path.join(dir, "pi-ui-reply.json");
+  await writeFile(
+    mockPiJs,
+    [
+      'import { writeFileSync } from "node:fs";',
+      'import readline from "node:readline";',
+      `const replyFile = ${JSON.stringify(uiReplyPath)};`,
+      "const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });",
+      "const steered = [];",
+      "rl.on('line', (line) => {",
+      "  const trimmed = line.trim();",
+      "  if (!trimmed) return;",
+      "  const msg = JSON.parse(trimmed);",
+      "  if (msg.type === 'get_state') {",
+      "    process.stdout.write(JSON.stringify({ type: 'response', id: msg.id, command: 'get_state', success: true, data: { sessionId: 'pi_live_01', thinkingLevel: 'medium', isStreaming: false, isCompacting: false, messageCount: 0, pendingMessageCount: 0 } }) + '\\n');",
+      "  } else if (msg.type === 'prompt') {",
+      "    process.stdout.write(JSON.stringify({ type: 'agent_start' }) + '\\n');",
+      "    process.stdout.write(JSON.stringify({ type: 'response', id: msg.id, command: 'prompt', success: true, data: { agentInvoked: true } }) + '\\n');",
+      "    setTimeout(() => {",
+      "      process.stdout.write(JSON.stringify({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'Pi working... ' } }) + '\\n');",
+      "      process.stdout.write(JSON.stringify({ type: 'extension_ui_request', id: 'ui_confirm_1', method: 'confirm', title: 'Apply change?', message: 'Confirm Pi extension action' }) + '\\n');",
+      "    }, 20);",
+      "  } else if (msg.type === 'extension_ui_response') {",
+      "    writeFileSync(replyFile, JSON.stringify({ response: msg, steered }), 'utf8');",
+      "    process.stdout.write(JSON.stringify({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'Confirmed!' } }) + '\\n');",
+      "  } else if (msg.type === 'steer') {",
+      "    steered.push(msg.message);",
+      "    writeFileSync(replyFile, JSON.stringify({ steered }), 'utf8');",
+      "    process.stdout.write(JSON.stringify({ type: 'response', id: msg.id, command: 'steer', success: true }) + '\\n');",
+      "    process.stdout.write(JSON.stringify({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'Steered!' } }) + '\\n');",
+      "    setTimeout(() => process.stdout.write(JSON.stringify({ type: 'agent_end', messages: [] }) + '\\n'), 20);",
+      "  }",
+      "});",
+    ].join("\n"),
+    "utf8"
+  );
+
+  const pi = createPiAdapter({
+    findBin: () => mockPiJs,
+    homeDir: dir,
+    env: {},
+    spawnRpc: ({ cwd, env }) =>
+      spawn(process.execPath, [mockPiJs], { cwd, env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true }),
+  });
+
+  assert.equal(pi.probe().transport, "pi_rpc");
+  assert.equal(pi.probe().queueSupported, true);
+
+  const hub = createAgentHub({
+    baseDir: path.join(dir, "hub"),
+    defaultCwd: dir,
+    homeDir: dir,
+    providers: new Map([["pi", pi]]),
+  });
+  t.after(async () => {
+    await hub.close();
+  });
+
+  const started = await hub.dispatchTask({ engine: "pi", prompt: "Audit codebase", cwd: dir });
+  assert.equal(started.transport, "pi_rpc");
+  assert.equal(started.task.sessionId, "pi_live_01");
+
+  let uiPaused = null;
+  for (let i = 0; i < 60; i += 1) {
+    const cur = hub.store.getTask(started.task.taskId);
+    if (cur?.status === "input_required") {
+      uiPaused = cur;
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.ok(uiPaused, "Expected extension_ui_request confirm to pause Pi task");
+
+  const okReply = await hub.respondToAcpPermission({ taskId: uiPaused.taskId, allow: true });
+  assert.equal(okReply.ok, true);
+
+  for (let i = 0; i < 40; i += 1) {
+    const cur = hub.store.getTask(uiPaused.taskId);
+    const out = hub.store.readTaskOutput(uiPaused.taskId).text;
+    if (cur?.status === "working" && out.includes("Confirmed!")) break;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+
+  const steered = await hub.dispatchTask({ target: "pi:pi_live_01", prompt: "Focus on tests", cwd: dir });
+  assert.equal(steered.transport, "pi_rpc");
+
+  let done = null;
+  for (let i = 0; i < 60; i += 1) {
+    const cur = hub.store.getTask(uiPaused.taskId);
+    if (cur?.status === "completed") {
+      done = cur;
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.ok(done, "Expected Pi agent_end to complete task");
+  const piOutput = hub.store.readTaskOutput(uiPaused.taskId).text;
+  assert.match(piOutput, /Pi working\.\.\..*Confirmed!.*Steered!/);
+  assert.match(done.result?.summary || "", /Pi working\.\.\..*Confirmed!.*Steered!/);
+  const savedReply = JSON.parse(readFileSync(uiReplyPath, "utf8"));
+  assert.equal(savedReply.steered.length, 1);
+  assert.match(savedReply.steered[0], /Focus on tests/);
 });

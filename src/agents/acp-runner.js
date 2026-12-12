@@ -7,7 +7,7 @@ import {
   extractAcpContentText,
   pickPermissionOption,
 } from "./acp-client.js";
-import { detectAcpAgent } from "./acp-registry.js";
+import { detectAcpAgent, resolveAcpAgentDefinition } from "./acp-registry.js";
 import { sanitizeSensitiveText } from "./store.js";
 
 const DEFAULT_POOL_IDLE_MS = 5 * 60_000;
@@ -439,11 +439,13 @@ export class AcpTaskManager {
       }
     }
 
+    const def = resolveAcpAgentDefinition(spec.engine);
+    const mergedEnv = def?.env ? { ...def.env, ...(this.env || {}) } : this.env;
     const client = this.clientFactory({
       command: spec.bin,
       args: spec.args,
       cwd,
-      env: this.env,
+      env: mergedEnv,
       config: this.config,
       policyMode,
     });

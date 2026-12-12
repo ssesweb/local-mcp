@@ -5,6 +5,7 @@ import { scanCodexSessionIds, scanCodexSessions } from "./sessions/codex.js";
 import { scanDshSessionIds, scanDshSessions } from "./sessions/dsh.js";
 import { scanGeminiSessionIds, scanGeminiSessions } from "./sessions/gemini.js";
 import { scanOpenCodeSessionIds, scanOpenCodeSessions } from "./sessions/opencode.js";
+import { scanPiSessionIds, scanPiSessions } from "./sessions/pi.js";
 import { scanWorkBuddySessionIds, scanWorkBuddySessions } from "./sessions/workbuddy.js";
 import { scanZCodeSessionIds, scanZCodeSessions } from "./sessions/zcode.js";
 import { createSessionController } from "./sessions/controller.js";
@@ -16,6 +17,7 @@ export {
   scanClaudeSessions,
   scanDshSessions,
   scanOpenCodeSessions,
+  scanPiSessions,
   scanWorkBuddySessions,
   scanGeminiSessions,
   scanZCodeSessions,
@@ -28,6 +30,7 @@ const SESSION_ID_SCANNERS = {
   claude: scanClaudeSessionIds,
   dsh: scanDshSessionIds,
   opencode: scanOpenCodeSessionIds,
+  pi: scanPiSessionIds,
   zcode: scanZCodeSessionIds,
   workbuddy: scanWorkBuddySessionIds,
   gemini: scanGeminiSessionIds,

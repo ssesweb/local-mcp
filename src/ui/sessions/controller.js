@@ -618,7 +618,7 @@ export function createSessionController({ config, agentHub, homeDir = os.homedir
         if (found.sessionId) resolvedSessionId = found.sessionId;
       }
     }
-    const res = agentHub.respondToAcpPermission({
+    const res = await agentHub.respondToAcpPermission({
       taskId: resolvedTaskId,
       sessionId: resolvedSessionId,
       requestId,

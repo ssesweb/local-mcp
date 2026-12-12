@@ -1764,3 +1764,136 @@ test("trilingual engines, availability hints, quota labels, reset countdowns, B-
   const parsedClaude = parseSingleClaudeJsonl({ full: jsonlPath, mtimeMs: Date.now(), size: 512 }, { sessionId: "synth" });
   assert.equal(parsedClaude.usage?.model, "claude-opus-4-6");
 });
+
+test("Workflow presets (/handoff, /advisor, /committee), trilingual 47+ engine names, and composer integration contracts", async (t) => {
+  const { buildWorkflowPresetInstruction, parseSlashPresetCommand } = await import("../src/agents/workflow-presets.js");
+
+  const pAdv = parseSlashPresetCommand('/advisor --profile "UI Work" /unslop inspect styles');
+  assert.equal(pAdv.matched, true);
+  assert.equal(pAdv.presetId, "advisor");
+  assert.equal(pAdv.profileArg, "UI Work");
+  assert.deepEqual(pAdv.forwardedSkills, ["unslop"]);
+  assert.equal(pAdv.remainingPrompt, "inspect styles");
+
+  const advInst = buildWorkflowPresetInstruction({
+    presets: [pAdv.presetId],
+    profileArg: pAdv.profileArg,
+    forwardedSkills: pAdv.forwardedSkills,
+  });
+  assert.match(advInst, /\[WORKFLOW PRESET: \/advisor\]/);
+  assert.match(advInst, /Do NOT edit, create, or delete any files/);
+  assert.match(advInst, /Invoke the `unslop` skill/);
+
+  // 1. Trilingual copy coverage for Paseo ACP catalog engines + workflow presets
+  for (const loc of ["zh", "en", "ja"]) {
+    const c = getUiCopy(loc);
+    for (const eng of ["pi", "omp", "vtcode", "traecli", "factory-droid", "mistral-vibe", "devin", "junie"]) {
+      assert.ok(c.engines[eng], `Missing ${loc}.engines.${eng}`);
+    }
+    assert.ok(c.workbench.presetsTitle);
+    assert.match(c.workbench.presetHandoff, /\/handoff/);
+    assert.match(c.workbench.presetAdvisor, /\/advisor/);
+    assert.match(c.workbench.presetCommittee, /\/committee/);
+  }
+  assert.match(
+    resolveAgentAvailabilityHint({ engine: "omp", agentIssue: "not_installed" }, "en"),
+    /@oh-my-pi\/pi-coding-agent/
+  );
+  assert.match(
+    resolveAgentAvailabilityHint({ engine: "vtcode", agentIssue: "not_installed" }, "ja"),
+    /VT Code/
+  );
+
+  // 2. Hub parallel committee fan-out across contrasting providers
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "lmcp-presets-test-"));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+  const dispatchedCalls = [];
+  const makeMockProv = (name) => ({
+    name,
+    supportsPush: true,
+    probe: () => ({ engine: name, available: true, installed: true, supportsPush: true, transport: `${name}_cli`, issue: null }),
+    dispatch: async ({ prompt, title }) => {
+      dispatchedCalls.push({ name, prompt, title });
+      return { sessionId: `${name}_ses_${dispatchedCalls.length}`, status: "working", transport: `${name}_cli` };
+    },
+    cancel: async () => ({ processKilled: false, remoteStopSupported: true }),
+    close: async () => {},
+  });
+  const hub = createAgentHub({
+    baseDir: path.join(tmpDir, "hub"),
+    defaultCwd: tmpDir,
+    homeDir: tmpDir,
+    providers: new Map([
+      ["codex", makeMockProv("codex")],
+      ["claude", makeMockProv("claude")],
+    ]),
+  });
+  t.after(async () => {
+    await hub.close();
+  });
+
+  const committeeRes = await hub.dispatchTask({
+    engine: "codex",
+    preset: "committee",
+    prompt: "Compare caching tradeoffs",
+    cwd: tmpDir,
+  });
+  assert.equal(committeeRes.ok, true);
+  assert.equal(committeeRes.preset, "committee");
+  assert.equal(committeeRes.committeeTasks?.length, 2, "Expected 2 parallel committee members on contrasting engines");
+  assert.equal(dispatchedCalls.length, 2);
+  assert.notEqual(dispatchedCalls[0].name, dispatchedCalls[1].name);
+  assert.match(dispatchedCalls[0].prompt, /\[WORKFLOW PRESET: \/committee\]/);
+  assert.match(dispatchedCalls[1].prompt, /Do NOT edit, create, or delete any files/);
+
+  const handoffRes = await hub.dispatchTask({
+    engine: "codex",
+    prompt: "/handoff Fix auth race",
+    cwd: tmpDir,
+  });
+  assert.equal(handoffRes.preset, "handoff");
+  assert.match(dispatchedCalls[2].prompt, /\[WORKFLOW PRESET: \/handoff\]/);
+  assert.match(dispatchedCalls[2].title, /^\[Handoff\]/);
+
+  // 3. /api/ui/sessions/create forwards `presets` cleanly into buildEnhancedPrompt -> dispatchTask
+  const cfg = createRuntimeConfig({
+    cwd: tmpDir,
+    env: { SECRET_KEY: "preset-http-secret", CONNECTION_MODE: "local", LOCAL_CONTROL_ROOTS: tmpDir },
+  });
+  const auth = createAuthService({ config: cfg });
+  const audit = createAuditLogger({ auditDir: cfg.state.auditDir });
+  const router = createUiRouter({ config: cfg, auth, audit, agentHub: hub, homeDir: tmpDir, dbPath: "" });
+  const httpSrv = http.createServer((req, res) => {
+    const u = new URL(req.url || "/", "http://127.0.0.1");
+    void router.handle(req, res, u);
+  });
+  await new Promise((r) => httpSrv.listen(0, "127.0.0.1", r));
+  const origin = `http://127.0.0.1:${httpSrv.address().port}`;
+  t.after(async () => {
+    router.close();
+    httpSrv.closeAllConnections?.();
+    await new Promise((r) => httpSrv.close(r));
+  });
+
+  const beforeUiCount = dispatchedCalls.length;
+  const uiCreateRes = await fetch(`${origin}/api/ui/sessions/create`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ engine: "codex", cwd: tmpDir, prompt: "Audit router", presets: ["advisor", "handoff"] }),
+  });
+  assert.equal(uiCreateRes.status, 200);
+  const createdJson = await uiCreateRes.json();
+  assert.equal(createdJson.ok, true);
+  assert.equal(dispatchedCalls.length, beforeUiCount + 1);
+  const lastPrompt = dispatchedCalls[dispatchedCalls.length - 1].prompt;
+  assert.match(lastPrompt, /\[WORKFLOW PRESET: \/advisor\]/);
+  assert.match(lastPrompt, /\[WORKFLOW PRESET: \/handoff\]/);
+  assert.match(lastPrompt, /Audit router$/);
+
+  // 4. Web workbench composer UI exposes preset hooks without bypassing existing primitives
+  const appJs = readFileSync(path.resolve("src/ui/public/app.js"), "utf8");
+  assert.match(appJs, /selectedPresetsBySession/);
+  assert.match(appJs, /toggle-preset-item/);
+  assert.match(appJs, /remove-preset-chip/);
+  assert.match(appJs, /getWorkflowPresets/);
+});

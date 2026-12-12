@@ -2612,7 +2612,8 @@ html.dark .sh-bool {
   word-break: break-word;
 }
 
-.composer-chip.is-cap {
+.composer-chip.is-cap,
+.composer-chip.is-preset {
   background: var(--gold-soft);
   border-color: var(--gold);
   color: var(--fg);

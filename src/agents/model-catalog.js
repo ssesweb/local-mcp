@@ -597,6 +597,42 @@ function discoverOpenCodeCatalog(homeDir) {
   };
 }
 
+function discoverPiCatalog(homeDir) {
+  const piAgentDir = path.join(homeDir, ".pi", "agent");
+  const settings = readJsonSafe(path.join(piAgentDir, "settings.json")) || {};
+  const modelsJson = readJsonSafe(path.join(piAgentDir, "models.json")) || {};
+  const defaultProvider = String(settings.defaultProvider || "").trim();
+  const defaultModelId = String(settings.defaultModel || "").trim();
+  const defaultModel =
+    defaultModelId && defaultProvider && !defaultModelId.includes("/")
+      ? `${defaultProvider}/${defaultModelId}`
+      : defaultModelId;
+  const models = [];
+  const seen = new Set();
+  if (defaultModel) {
+    addUniqueModel(models, seen, { id: defaultModel, label: defaultModel });
+  }
+  const providers = modelsJson.providers && typeof modelsJson.providers === "object" ? modelsJson.providers : {};
+  for (const [provName, provCfg] of Object.entries(providers)) {
+    const provModels = Array.isArray(provCfg?.models) ? provCfg.models : [];
+    for (const m of provModels) {
+      const mid = String(m?.id || m || "").trim();
+      if (!mid) continue;
+      const fullId = mid.includes("/") ? mid : `${provName}/${mid}`;
+      addUniqueModel(models, seen, { id: fullId, label: m?.name || fullId });
+    }
+  }
+  return {
+    engine: "pi",
+    defaultModel,
+    defaultEffort: normalizeEffortToken(settings.defaultThinkingLevel || ""),
+    models,
+    efforts: [],
+    supportsEffort: false,
+    effortType: "none",
+  };
+}
+
 function discoverZCodeCatalog(homeDir) {
   const models = [];
   const seen = new Set();
@@ -730,6 +766,7 @@ export function getEngineModelCatalogSync({ homeDir = os.homedir(), probes = [],
     antigravity: discoverAntigravityCatalog(homeDir, agyProbe, cachedAgyModels, cachedHubConfigs),
     dsh: discoverDshCatalog(homeDir),
     opencode: discoverOpenCodeCatalog(homeDir),
+    pi: discoverPiCatalog(homeDir),
     zcode: discoverZCodeCatalog(homeDir),
   };
 

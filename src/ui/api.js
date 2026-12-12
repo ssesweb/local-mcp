@@ -22,6 +22,10 @@ import {
   isSafeInlinePreviewMime,
   MAX_ATTACHMENT_BYTES,
 } from "./attachments.js";
+import {
+  buildWorkflowPresetInstruction,
+  parseSlashPresetCommand,
+} from "../agents/workflow-presets.js";
 import { getUiCopy } from "./copy.js";
 import {
   AMBIGUOUS_MPEG_TS_EXTS,
@@ -544,8 +548,9 @@ export function createUiRouter({
     browser_task: "Browser Automation: Use the browser capability to inspect or interact with the live web page directly.",
   };
 
-  function buildEnhancedPrompt({ prompt, skills, capabilities, goalMode, attachments = [], snippets = [] }) {
-    const basePrompt = String(prompt || "").trim();
+  function buildEnhancedPrompt({ prompt, skills, capabilities, presets = [], goalMode, attachments = [], snippets = [] }) {
+    const parsedSlash = parseSlashPresetCommand(prompt);
+    const basePrompt = parsedSlash.matched ? parsedSlash.remainingPrompt : String(prompt || "").trim();
     const cleanAttachments = Array.isArray(attachments) ? attachments.filter((a) => a && a.path) : [];
     const cleanSnippets = Array.isArray(snippets)
       ? snippets
@@ -556,8 +561,20 @@ export function createUiRouter({
           .filter((s) => s.content)
           .slice(0, 8)
       : [];
-    if (!basePrompt && cleanAttachments.length === 0 && cleanSnippets.length === 0) return "";
+    const combinedPresets = [
+      ...(Array.isArray(presets) ? presets : []),
+      ...(parsedSlash.matched && parsedSlash.presetId ? [parsedSlash.presetId] : []),
+    ];
+    if (!basePrompt && combinedPresets.length === 0 && cleanAttachments.length === 0 && cleanSnippets.length === 0) return "";
     const parts = [];
+    const presetBlock = buildWorkflowPresetInstruction({
+      presets: combinedPresets,
+      profileArg: parsedSlash.profileArg,
+      forwardedSkills: parsedSlash.forwardedSkills,
+    });
+    if (presetBlock) {
+      parts.push(presetBlock);
+    }
     if (goalMode) {
       parts.push(
         "[GOAL MODE]\nWork continuously toward the user's goal: plan, implement, verify with real checks, fix blockers on your own, and summarize concrete verified results before stopping."
@@ -1055,6 +1072,7 @@ export function createUiRouter({
           prompt: body.prompt,
           skills: body.skills,
           capabilities: body.capabilities,
+          presets: body.presets,
           goalMode: Boolean(body.goalMode),
           attachments: verifiedAttachments,
           snippets: body.snippets,
@@ -1087,6 +1105,7 @@ export function createUiRouter({
           prompt: body.prompt,
           skills: body.skills,
           capabilities: body.capabilities,
+          presets: body.presets,
           goalMode: Boolean(body.goalMode),
           attachments: verifiedAttachments,
           snippets: body.snippets,

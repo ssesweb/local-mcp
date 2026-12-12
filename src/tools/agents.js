@@ -134,6 +134,7 @@ export function createAgentTools({ config, auth, agentHub }) {
           title: { type: "string" },
           model: { type: "string" },
           profile: { type: "string" },
+          preset: { type: "string", enum: ["handoff", "advisor", "committee"] },
           as_user: { type: "boolean" },
           headless: { type: "boolean" },
           wait_seconds: { type: "integer", minimum: 0, maximum: 20 },

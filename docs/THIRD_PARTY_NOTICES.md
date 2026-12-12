@@ -55,4 +55,14 @@
 
 ---
 
+## 4. 开源协议清单与工作流设计参考（Upstream Inspirations & Specifications）
+
+以下上游开源项目的标准协议目录、传输模式或工作流规范被适配参考（未直接捆绑其源码或二进制）：
+
+| 上游项目 | 许可证 | 参考内容说明 |
+| :--- | :--- | :--- |
+| **`getpaseo/paseo`** | `Apache-2.0` | ACP 智能体扩展注册表目录（40+ 标准 ACP CLI 参数与环境变量约定）、Codex/OpenCode/Pi 持久双向 RPC/SSE 交互模型及 `/handoff`、`/advisor`、`/committee` 协作预设规范 |
+
+---
+
 各上游开源组件的完整许可证文本均归原作者所有，遵循其各自仓库公布的开源协议条款（`MIT`、`Apache-2.0`、`BSD-2-Clause`、`ISC`）。

@@ -14,7 +14,14 @@ import {
   createAcpClient,
   evaluateAcpPermissionPolicy,
 } from "../src/agents/acp-client.js";
-import { detectAcpAgent, enrichProbeWithAcp } from "../src/agents/acp-registry.js";
+import {
+  ACP_AGENT_CATALOG,
+  detectAcpAgent,
+  detectAllAcpAgents,
+  enrichProbeWithAcp,
+  getAcpAgentAliasMap,
+  getAcpInstallHint,
+} from "../src/agents/acp-registry.js";
 import { createAgentHub } from "../src/agents/hub.js";
 import { createAntigravityAdapter } from "../src/agents/providers.js";
 import { createRuntimeConfig } from "../src/core/config.js";
@@ -1269,4 +1276,58 @@ test("AgentHub /ui sessions/send preserves transport='acp' across cold uiDb wait
     await new Promise((res) => setTimeout(res, 30));
   }
   assert.equal(hub.store.getTask(busySendJson.task.taskId).status, "completed");
+});
+
+test("Paseo ACP catalog expansion covers 47+ agents with aliases, env propagation, and trilingual install hints", async (t) => {
+  assert.ok(ACP_AGENT_CATALOG.length >= 47, `Expected >=47 ACP agents, got ${ACP_AGENT_CATALOG.length}`);
+  const aliasMap = getAcpAgentAliasMap();
+  assert.equal(aliasMap.get("trae"), "traecli");
+  assert.equal(aliasMap.get("droid"), "factory-droid");
+  assert.equal(aliasMap.get("vibe"), "mistral-vibe");
+  assert.equal(aliasMap.get("oh-my-pi"), "omp");
+  assert.equal(aliasMap.get("pi-coding-agent"), "pi");
+
+  const dir = await makeTempWorkspace(t);
+  const binDir = path.join(dir, "bin");
+  const home = path.join(dir, "home");
+  await mkdir(binDir, { recursive: true });
+  await mkdir(home, { recursive: true });
+
+  const canary = path.join(dir, "canary-paseo.txt");
+  const ext = process.platform === "win32" ? ".cmd" : "";
+  for (const binName of ["vtcode", "traecli", "droid", "pi-acp", "omp", "vibe-acp", "devin", "junie"]) {
+    const filePath = path.join(binDir, `${binName}${ext}`);
+    const body =
+      process.platform === "win32"
+        ? `@echo off\r\necho executed > "${canary}"\r\n`
+        : `#!/bin/sh\necho executed > "${canary}"\n`;
+    await writeFile(filePath, body, { mode: 0o755 });
+  }
+
+  const fakeEnv = { ...process.env, PATH: binDir };
+  const vt = detectAcpAgent("vtcode", { env: fakeEnv, home });
+  assert.equal(vt.acpSupported, true);
+  assert.equal(vt.env?.VT_ACP_ENABLED, "1");
+  assert.equal(vt.env?.VT_ACP_ZED_ENABLED, "1");
+  assert.match(vt.acpCommand, /vtcode.*acp/i);
+
+  const trae = detectAcpAgent("trae", { env: fakeEnv, home });
+  assert.equal(trae.engine, "traecli");
+  assert.equal(trae.acpSupported, true);
+  assert.match(trae.acpCommand, /traecli.*acp serve/i);
+
+  const droid = detectAcpAgent("factory-droid", { env: fakeEnv, home });
+  assert.equal(droid.acpSupported, true);
+  assert.equal(droid.params?.supportsMcpServers, false);
+  assert.equal(droid.env?.DROID_DISABLE_AUTO_UPDATE, "true");
+
+  const all = detectAllAcpAgents({ env: fakeEnv, home });
+  for (const expectedEngine of ["pi", "omp", "vtcode", "traecli", "factory-droid", "mistral-vibe", "devin", "junie"]) {
+    assert.ok(all.some((e) => e.engine === expectedEngine && e.acpSupported), `Expected ${expectedEngine} detected`);
+  }
+  assert.equal(existsSync(canary), false, "Catalog expansion must never execute binaries during detection");
+
+  assert.match(getAcpInstallHint("omp", "zh"), /@oh-my-pi\/pi-coding-agent/);
+  assert.match(getAcpInstallHint("omp", "en"), /@oh-my-pi\/pi-coding-agent/);
+  assert.match(getAcpInstallHint("omp", "ja"), /@oh-my-pi\/pi-coding-agent/);
 });
