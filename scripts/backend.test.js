@@ -62,7 +62,10 @@ import {
 } from "../src/agents/providers.js";
 import { pushViaCua } from "../src/agents/cua-push.js";
 import { createSessionController, scanZCodeSessions } from "../src/ui/sessions.js";
+import { createShellManager } from "../src/ui/shell-manager.js";
+import { createUiRouter } from "../src/ui/api.js";
 import { createToolRegistry } from "../src/tools/registry.js";
+import { handleClassicStatelessRpc } from "../src/core/protocol.js";
 import { createRuntimeConfig } from "../src/core/config.js";
 import { installMesh, uninstallMesh, meshInstalled } from "../src/core/mesh.js";
 import { buildServerInstructions, discoverLocalSkills, invalidateDiscoveryCache } from "../src/core/context-discovery.js";
@@ -16743,6 +16746,445 @@ test("Dispatch reliability: Antigravity busy queueing vs interrupt=true, waiting
   assert.equal(failedRes.task.logPath, cliFail.task.logPath);
   assert.match(failedRes.logTail || "", /boom failure line/);
   assert.match(failedRes.logTail || "", /\[exit\] code=9/);
+});
+
+test("OAuth multi-instance persistence merges clients without overwrite, enforces strict redirect_uri, and keeps ?secret-key= /mcp working across restarts", async t => {
+  const dir = await temporary(t);
+  const envFile = path.join(dir, ".env");
+  const secretKey = "multi-oauth-secret-key-alpha-123";
+  await writeFile(
+    envFile,
+    [
+      "CONNECTION_MODE=tunnel",
+      "HOST=127.0.0.1",
+      `SECRET_KEY=${secretKey}`,
+      `PUBLIC_MCP_URL=https://multi.example.com`,
+      `LOCAL_CONTROL_ROOTS=${dir}`,
+      "ALLOW_AGENTS=0",
+    ].join("\n") + "\n",
+    "utf8"
+  );
+
+  const req = (body = "", method = "POST", headers = {}) => ({
+    method,
+    headers: { "content-type": "application/json", ...headers },
+    async *[Symbol.asyncIterator]() {
+      if (body) yield Buffer.from(body);
+    },
+  });
+  const resObj = () => ({
+    status: 0,
+    headers: {},
+    body: "",
+    writeHead(status, headers = {}) {
+      this.status = status;
+      this.headers = headers;
+      return this;
+    },
+    end(body = "") {
+      this.body = body;
+    },
+  });
+
+  // 1. Overlapping multi-instance createAuthService sharing runtimeDir: registering Client 2 must NOT overwrite Client 1
+  const cfgA = createRuntimeConfig({ cwd: dir });
+  const cfgB = createRuntimeConfig({ cwd: dir });
+  const authA = createAuthService({ config: cfgA });
+  const authB = createAuthService({ config: cfgB });
+
+  const regA = resObj();
+  await authA.handleRegister(
+    req(JSON.stringify({ client_name: "ClientA", redirect_uris: ["http://localhost:4101/callback"] })),
+    regA
+  );
+  assert.equal(regA.status, 201);
+  const clientA = JSON.parse(regA.body).client_id;
+
+  const regB = resObj();
+  await authB.handleRegister(
+    req(JSON.stringify({ client_name: "ClientB", redirect_uris: ["http://localhost:4102/callback"] })),
+    regB
+  );
+  assert.equal(regB.status, 201);
+  const clientB = JSON.parse(regB.body).client_id;
+
+  const persisted = JSON.parse(await readFile(path.join(cfgA.state.artifactDir, "oauth-clients.json"), "utf8"));
+  const ids = persisted.clients.map((c) => c.clientId);
+  assert.ok(ids.includes(clientA), "ClientA must survive concurrent ClientB registration");
+  assert.ok(ids.includes(clientB), "ClientB must be persisted");
+
+  // 2. Strict redirect_uri comparison in register, authorize (GET & POST), and token exchange
+  const badReg = resObj();
+  await authA.handleRegister(
+    req(JSON.stringify({ client_name: "BadPad", redirect_uris: [" http://localhost:4101/callback "] })),
+    badReg
+  );
+  assert.equal(badReg.status, 400);
+
+  const verifier = randomUUID() + randomUUID();
+  const challenge = createHash("sha256").update(verifier).digest("base64url");
+  for (const mismatchRedirect of [
+    "http://localhost:4101/callback/",
+    "http://localhost:4109/callback",
+    "http://127.0.0.1:4101/callback",
+    "",
+  ]) {
+    const q = new URLSearchParams({
+      client_id: clientA,
+      redirect_uri: mismatchRedirect,
+      code_challenge: challenge,
+      code_challenge_method: "S256",
+    });
+    const getBad = resObj();
+    await authB.handleAuthorize(req("", "GET"), getBad, new URL(`http://localhost/oauth/authorize?${q}`));
+    assert.equal(getBad.status, 400);
+    assert.match(String(getBad.body), /Unknown client_id or redirect_uri/);
+
+    const postBad = resObj();
+    await authB.handleAuthorize(
+      req(new URLSearchParams({
+        client_id: clientA,
+        redirect_uri: mismatchRedirect,
+        code_challenge: challenge,
+        code_challenge_method: "S256",
+        approve: "1",
+        pin: secretKey,
+      }).toString(), "POST", { "content-type": "application/x-www-form-urlencoded" }),
+      postBad,
+      new URL("http://localhost/oauth/authorize")
+    );
+    assert.equal(postBad.status, 400);
+    assert.match(String(postBad.body), /Unknown client_id or redirect_uri/);
+  }
+
+  // Instance B authorizes Client A (registered only on Instance A!), then fresh restarted Instance C exchanges the code
+  const authPost = resObj();
+  await authB.handleAuthorize(
+    req(new URLSearchParams({
+      client_id: clientA,
+      redirect_uri: "http://localhost:4101/callback",
+      code_challenge: challenge,
+      code_challenge_method: "S256",
+      scope: "local.read local.control",
+      approve: "1",
+      pin: secretKey,
+      state: "st-cross-1",
+    }).toString(), "POST", { "content-type": "application/x-www-form-urlencoded" }),
+    authPost,
+    new URL("http://localhost/oauth/authorize")
+  );
+  assert.equal(authPost.status, 302);
+  const code1 = new URL(authPost.headers.Location).searchParams.get("code");
+  assert.ok(code1);
+
+  const authC = createAuthService({ config: createRuntimeConfig({ cwd: dir }) });
+  const tokMismatch = resObj();
+  await authC.handleToken(
+    req(new URLSearchParams({
+      grant_type: "authorization_code",
+      client_id: clientA,
+      redirect_uri: "http://localhost:4101/callback/",
+      code: code1,
+      code_verifier: verifier,
+    }).toString(), "POST", { "content-type": "application/x-www-form-urlencoded" }),
+    tokMismatch
+  );
+  assert.equal(tokMismatch.status, 400);
+  assert.match(String(tokMismatch.body), /redirect_uri mismatch/);
+
+  // Consumed code cannot be replayed on Instance A even after mismatch failure
+  const tokReplayAfterFail = resObj();
+  await authA.handleToken(
+    req(new URLSearchParams({
+      grant_type: "authorization_code",
+      client_id: clientA,
+      redirect_uri: "http://localhost:4101/callback",
+      code: code1,
+      code_verifier: verifier,
+    }).toString(), "POST", { "content-type": "application/x-www-form-urlencoded" }),
+    tokReplayAfterFail
+  );
+  assert.equal(tokReplayAfterFail.status, 400);
+
+  // Mint second code on Instance A and redeem on fresh Instance C across restart
+  const authPost2 = resObj();
+  await authA.handleAuthorize(
+    req(new URLSearchParams({
+      client_id: clientA,
+      redirect_uri: "http://localhost:4101/callback",
+      code_challenge: challenge,
+      code_challenge_method: "S256",
+      scope: "local.read local.control",
+      approve: "1",
+      pin: secretKey,
+    }).toString(), "POST", { "content-type": "application/x-www-form-urlencoded" }),
+    authPost2,
+    new URL("http://localhost/oauth/authorize")
+  );
+  assert.equal(authPost2.status, 302);
+  const code2 = new URL(authPost2.headers.Location).searchParams.get("code");
+
+  const tokOk = resObj();
+  await authC.handleToken(
+    req(new URLSearchParams({
+      grant_type: "authorization_code",
+      client_id: clientA,
+      redirect_uri: "http://localhost:4101/callback",
+      code: code2,
+      code_verifier: verifier,
+    }).toString(), "POST", { "content-type": "application/x-www-form-urlencoded" }),
+    tokOk
+  );
+  assert.equal(tokOk.status, 200);
+  const accessToken = JSON.parse(tokOk.body).access_token;
+  assert.ok(accessToken);
+
+  // Replaying code2 on Instance B must fail
+  const tokReplay2 = resObj();
+  await authB.handleToken(
+    req(new URLSearchParams({
+      grant_type: "authorization_code",
+      client_id: clientA,
+      redirect_uri: "http://localhost:4101/callback",
+      code: code2,
+      code_verifier: verifier,
+    }).toString(), "POST", { "content-type": "application/x-www-form-urlencoded" }),
+    tokReplay2
+  );
+  assert.equal(tokReplay2.status, 400);
+
+  // 3. Real child server restart verifying ?secret-key= /mcp initialize + Mcp-Session-Id + OAuth persistence end-to-end
+  async function findFreePort() {
+    const srv = createHttpServer();
+    await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+    const port = srv.address().port;
+    await new Promise((resolve) => srv.close(resolve));
+    return port;
+  }
+  async function startRealServer(port) {
+    const child = spawn(process.execPath, [path.join(root, "src", "server.js")], {
+      cwd: dir,
+      env: { ...process.env, PORT: String(port), LOCALMCP_RUNTIME_DIR: dir, ALLOW_AGENTS: "0" },
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    const origin = `http://127.0.0.1:${port}`;
+    for (let i = 0; i < 60; i += 1) {
+      try {
+        const h = await fetch(`${origin}/health`);
+        if (h.status === 200) return { child, origin };
+      } catch {}
+      await delay(80);
+    }
+    try { child.kill("SIGKILL"); } catch {}
+    throw new Error("Server failed to boot in time");
+  }
+
+  const p1 = await findFreePort();
+  const s1 = await startRealServer(p1);
+  let mcpSessionId = "";
+  try {
+    const initRes = await fetch(`${s1.origin}/mcp?secret-key=${encodeURIComponent(secretKey)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: "2025-03-26", clientInfo: { name: "RestartCheck", version: "1.0" }, capabilities: {} },
+      }),
+    });
+    assert.equal(initRes.status, 200);
+    mcpSessionId = initRes.headers.get("mcp-session-id") || "";
+    assert.ok(mcpSessionId);
+  } finally {
+    s1.child.kill("SIGTERM");
+    await delay(150);
+  }
+
+  const p2 = await findFreePort();
+  const s2 = await startRealServer(p2);
+  t.after(() => {
+    try { s2.child.kill("SIGKILL"); } catch {}
+  });
+  try {
+    // ?secret-key= works after restart
+    const toolsRes = await fetch(`${s2.origin}/mcp?secret-key=${encodeURIComponent(secretKey)}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        "Mcp-Session-Id": mcpSessionId,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+    });
+    assert.equal(toolsRes.status, 200);
+    const toolsJson = await toolsRes.json();
+    assert.ok(Array.isArray(toolsJson.result?.tools) && toolsJson.result.tools.length > 0);
+
+    // Persisted Mcp-Session-Id opens SSE stream with ?secret-key= across restart
+    const sseAbort = new AbortController();
+    const sseRes = await fetch(`${s2.origin}/mcp?secret-key=${encodeURIComponent(secretKey)}`, {
+      headers: { Accept: "text/event-stream", "Mcp-Session-Id": mcpSessionId },
+      signal: sseAbort.signal,
+    });
+    assert.equal(sseRes.status, 200);
+    assert.equal(sseRes.headers.get("mcp-session-id"), mcpSessionId);
+    sseAbort.abort();
+
+    // OAuth Bearer token issued before restart also authenticates after restart
+    const oauthToolsRes = await fetch(`${s2.origin}/mcp`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list", params: {} }),
+    });
+    assert.equal(oauthToolsRes.status, 200);
+  } finally {
+    s2.child.kill("SIGTERM");
+  }
+});
+
+test("Interactive shell manager supports Tab completion (paths/commands) and Ctrl+D EOF signal", async t => {
+  const dir = await temporary(t);
+  await mkdir(path.join(dir, "alpha_dir"), { recursive: true });
+  await writeFile(path.join(dir, "alpha_dir", "nested.txt"), "ok\n", "utf8");
+  await writeFile(path.join(dir, "alpha_file.js"), "console.log(1)\n", "utf8");
+  await mkdir(path.join(dir, "space folder"), { recursive: true });
+  await writeFile(path.join(dir, "space folder", "doc.md"), "# hi\n", "utf8");
+
+  const config = createRuntimeConfig({
+    cwd: dir,
+    env: {
+      SECRET_KEY: "shell-complete-secret-999",
+      CONNECTION_MODE: "tunnel",
+      LOCAL_CONTROL_ROOTS: dir,
+      ALLOW_SHELL: "1",
+      ALLOW_AGENTS: "0",
+    },
+  });
+  const auth = createAuthService({ config });
+  const audit = createAuditLogger({ auditDir: config.state.auditDir });
+  const hub = createAgentHub({
+    baseDir: config.state.artifactDir,
+    homeDir: dir,
+    defaultCwd: dir,
+    getAllowedRoots: () => [dir],
+    resolveAllowedCwd: async (p) => p || dir,
+    audit: async () => {},
+    providers: new Map(),
+  });
+  const uiRouter = createUiRouter({ config, auth, hub, audit });
+  t.after(() => {
+    uiRouter.close();
+    void hub.close?.().catch(() => {});
+  });
+
+  const srv = createHttpServer((req, res) => {
+    const url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
+    void uiRouter.handle(req, res, url).then((handled) => {
+      if (!handled) {
+        res.statusCode = 404;
+        res.end("Not found");
+      }
+    });
+  });
+  await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  t.after(() => srv.close());
+  const origin = `http://127.0.0.1:${srv.address().port}`;
+
+  const loginRes = await fetch(`${origin}/api/ui/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ key: "shell-complete-secret-999" }),
+  });
+  assert.equal(loginRes.status, 200);
+  const cookieHeader = (loginRes.headers.get("set-cookie") || "").split(";", 1)[0];
+
+  const openRes = await fetch(`${origin}/api/ui/shell/open`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: cookieHeader },
+    body: JSON.stringify({ cwd: dir }),
+  });
+  assert.equal(openRes.status, 200);
+  const shellId = (await openRes.json()).shell.id;
+
+  // Multi-match path prefix -> returns candidates & commonPrefix
+  const compMultiRes = await fetch(`${origin}/api/ui/shell/complete`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: cookieHeader },
+    body: JSON.stringify({ id: shellId, line: "cat al", cursor: 6 }),
+  });
+  assert.equal(compMultiRes.status, 200);
+  const compMulti = await compMultiRes.json();
+  assert.equal(compMulti.commonPrefix, "alpha_");
+  assert.ok(compMulti.candidates.some((c) => c.label.startsWith("alpha_dir")));
+  assert.ok(compMulti.candidates.some((c) => c.label === "alpha_file.js"));
+
+  // Single directory match preserves directory trailing slash
+  const compDirRes = await fetch(`${origin}/api/ui/shell/complete`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: cookieHeader },
+    body: JSON.stringify({ id: shellId, line: "cat alpha_d", cursor: 11 }),
+  });
+  const compDir = await compDirRes.json();
+  assert.equal(compDir.candidates.length, 1);
+  assert.equal(compDir.candidates[0].isDir, true);
+  assert.match(compDir.candidates[0].text, /^alpha_dir[\\/]$/);
+
+  // Space-containing directory quotes safely
+  const compSpaceRes = await fetch(`${origin}/api/ui/shell/complete`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: cookieHeader },
+    body: JSON.stringify({ id: shellId, line: 'cd "space f', cursor: 11 }),
+  });
+  const compSpace = await compSpaceRes.json();
+  assert.equal(compSpace.candidates.length, 1);
+  assert.match(compSpace.candidates[0].text, /^"space folder[\\/]$/);
+
+  // Command completion on first token
+  const compCmdRes = await fetch(`${origin}/api/ui/shell/complete`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: cookieHeader },
+    body: JSON.stringify({ id: shellId, line: "gi", cursor: 2 }),
+  });
+  const compCmd = await compCmdRes.json();
+  assert.ok(compCmd.candidates.some((c) => c.text === "git"));
+
+  // Outside root returns empty safely
+  const compOutsideRes = await fetch(`${origin}/api/ui/shell/complete`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: cookieHeader },
+    body: JSON.stringify({ id: shellId, line: "cat ../../../not_allowed", cursor: 24 }),
+  });
+  assert.equal(compOutsideRes.status, 200);
+  const compOutside = await compOutsideRes.json();
+  assert.equal(compOutside.candidates.length, 0);
+
+  // Ctrl+D (EOF) closes stdin cleanly and exits shell
+  const eofRes = await fetch(`${origin}/api/ui/shell/input`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: cookieHeader },
+    body: JSON.stringify({ id: shellId, data: "", echo: false, signal: "eof" }),
+  });
+  assert.equal(eofRes.status, 200);
+  let closedCleanly = false;
+  for (let i = 0; i < 40; i += 1) {
+    const outRes = await fetch(`${origin}/api/ui/shell/output?id=${encodeURIComponent(shellId)}&since=0`, {
+      headers: { Cookie: cookieHeader },
+    });
+    const outJson = await outRes.json();
+    const joined = (outJson.chunks || []).map((c) => c.data).join("");
+    if (outJson.shell?.status === "exited" && joined.includes("^D")) {
+      closedCleanly = true;
+      break;
+    }
+    await delay(100);
+  }
+  assert.equal(closedCleanly, true, "EOF signal should append ^D and cleanly exit shell");
 });
 
 

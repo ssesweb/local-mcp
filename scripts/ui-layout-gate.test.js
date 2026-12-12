@@ -467,6 +467,71 @@ with sync_playwright() as p:
     assert kept == "1", f"Left pane node should stay intact under hover freeze, got {kept}"
     page.mouse.move(800, 400)
 
+    # 6. Interactive Terminal Canvas refactor: direct focus, streaming, history, Tab completion, Ctrl+L, & mobile quick-keys
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.evaluate("() => { localStorage.setItem('lmcp_ui_lang', 'zh'); localStorage.setItem('lmcp_ui_right_open', '1'); }")
+    page.goto(session_url, wait_until="networkidle")
+    page.wait_for_selector('[data-action="set-right-tab"][data-tab="shell"]', timeout=10000)
+    page.click('[data-action="set-right-tab"][data-tab="shell"]')
+    page.wait_for_selector('[data-action="shell-new"]', timeout=5000)
+    page.click('[data-action="shell-new"]')
+    page.wait_for_selector('#shell-output-view .shell-cursor', timeout=10000)
+
+    assert page.locator('#shell-input-form').count() == 0, "Legacy bottom shell-input-form must be removed"
+    inspect_common(page, "shell-desktop-1440x900")
+    qk_desktop_hidden = page.evaluate("() => getComputedStyle(document.querySelector('#shell-quick-keys')).display === 'none'")
+    assert qk_desktop_hidden, "Quick-key bar should stay hidden on desktop fine-pointer viewport"
+
+    page.click('#shell-output-view')
+    page.keyboard.type('echo LMCP_CANVAS_E2E_77')
+    page.keyboard.press('Enter')
+    page.wait_for_function("() => (document.querySelector('#shell-output-stream')?.textContent || '').includes('LMCP_CANVAS_E2E_77')", timeout=10000)
+
+    page.keyboard.press('ArrowUp')
+    page.wait_for_timeout(80)
+    recalled = page.evaluate("() => document.querySelector('#shell-live-mirror')?.textContent || ''")
+    assert 'LMCP_CANVAS_E2E_77' in recalled, f"ArrowUp history recall expected command, got {recalled!r}"
+    page.keyboard.press('Escape')
+    page.wait_for_timeout(60)
+    assert (page.evaluate("() => document.querySelector('#shell-cmd-input')?.value || ''") == '')
+
+    # Tab command completion inside canvas
+    page.keyboard.type('gi')
+    page.keyboard.press('Tab')
+    page.wait_for_function("() => (document.querySelector('#shell-cmd-input')?.value || '').startsWith('git')", timeout=5000)
+    page.keyboard.press('Escape')
+
+    # Ctrl+L clears viewport buffer
+    page.keyboard.press('Control+l')
+    page.wait_for_function("() => (document.querySelector('#shell-output-stream')?.textContent || '').trim() === ''", timeout=5000)
+
+    # Mobile & landscape viewports: verify quick-keys visible, >= 32px height, zero overflow
+    for vw, vh in ((375, 812), (812, 375)):
+        page.set_viewport_size({"width": vw, "height": vh})
+        page.wait_for_timeout(120)
+        inspect_common(page, f"shell-mobile-{vw}x{vh}")
+        qk_info = page.evaluate("""() => {
+            const bar = document.querySelector('#shell-quick-keys');
+            if (!bar) return null;
+            const st = getComputedStyle(bar);
+            const btns = Array.from(bar.querySelectorAll('.shell-quick-key')).map(b => {
+                const r = b.getBoundingClientRect();
+                return { text: b.textContent.trim(), h: r.height, fs: parseFloat(getComputedStyle(b).fontSize) };
+            });
+            return { display: st.display, btns };
+        }""")
+        assert qk_info and qk_info["display"] != "none", f"{vw}x{vh}: quick-keys should be visible"
+        assert len(qk_info["btns"]) >= 7, f"{vw}x{vh}: expected quick keys, got {qk_info['btns']}"
+        for b in qk_info["btns"]:
+            assert b["h"] >= 31.5, f"{vw}x{vh} quick-key {b['text']} height={b['h']} < 32"
+            assert b["fs"] >= 12.9, f"{vw}x{vh} quick-key {b['text']} font={b['fs']} < 13"
+        page.click('.shell-quick-key[data-key="up"]')
+        page.wait_for_timeout(60)
+        assert 'LMCP_CANVAS_E2E_77' in (page.evaluate("() => document.querySelector('#shell-live-mirror')?.textContent || ''"))
+
+    page.click('[data-action="shell-close"]')
+    page.wait_for_timeout(150)
+
     assert len(errors) == 0, f"Browser console/page errors: {errors}"
     browser.close()
     print("PLAYWRIGHT_LAYOUT_GATE_OK")

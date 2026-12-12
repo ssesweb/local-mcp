@@ -1927,10 +1927,24 @@ export function createUiRouter({
     if (req.method === "POST" && pathname === "/api/ui/shell/input") {
       try {
         const body = await readJsonBody(req);
-        const shell = shellMgr.sendInput(body.id, body.data, { echo: body.echo !== false });
+        const shell = shellMgr.sendInput(body.id, body.data, {
+          echo: body.echo !== false,
+          signal: body.signal ? String(body.signal) : "",
+        });
         sendJson(res, 200, { ok: true, shell }, SECURITY_HEADERS);
       } catch (err) {
         sendJson(res, 400, { ok: false, error: err.message || "Failed to send input" }, SECURITY_HEADERS);
+      }
+      return true;
+    }
+
+    if (req.method === "POST" && pathname === "/api/ui/shell/complete") {
+      try {
+        const body = await readJsonBody(req);
+        const result = await shellMgr.completeInput(body.id, body.line, body.cursor);
+        sendJson(res, 200, result, SECURITY_HEADERS);
+      } catch (err) {
+        sendJson(res, 400, { ok: false, error: err.message || "Failed to complete shell input" }, SECURITY_HEADERS);
       }
       return true;
     }

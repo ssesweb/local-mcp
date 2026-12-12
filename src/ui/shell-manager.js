@@ -2,11 +2,17 @@ import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { existsSync } from "node:fs";
+import { readdir } from "node:fs/promises";
 import path from "node:path";
 
 const MAX_SHELLS = 6;
 const MAX_BUFFER_BYTES = 256 * 1024;
 const OUTPUT_EMIT_DEBOUNCE_MS = 35;
+const COMMON_COMMANDS = [
+  "bash", "cat", "cd", "clear", "cp", "curl", "dir", "docker", "echo",
+  "exit", "find", "git", "grep", "ls", "mkdir", "mv", "node", "npm",
+  "npx", "powershell", "pwsh", "pwd", "python", "rg", "rm",
+];
 
 function pickPosixShell() {
   for (const cand of ["/bin/bash", "/usr/bin/bash", "/bin/zsh", "/bin/sh"]) {
@@ -251,12 +257,19 @@ export function createShellManager({ config }) {
     };
   }
 
-  function sendInput(shellId, data, { echo = true } = {}) {
+  function sendInput(shellId, data, { echo = true, signal = "" } = {}) {
     assertShellEnabled();
     const entry = shells.get(String(shellId || ""));
     if (!entry) throw new Error("Shell session not found.");
     if (entry.status !== "running" || !entry.proc?.stdin?.writable) {
       throw new Error("Shell process is no longer running.");
+    }
+    const sig = String(signal || "").trim().toLowerCase();
+    if (sig === "eof") {
+      appendChunk(entry, "meta", "^D\n");
+      try { entry.proc.stdin.end(); } catch {}
+      entry.lastActivityAt = new Date().toISOString();
+      return serializeShell(entry);
     }
     const text = String(data ?? "");
     const payload = text.endsWith("\n") ? text : `${text}\n`;
@@ -266,6 +279,140 @@ export function createShellManager({ config }) {
     entry.proc.stdin.write(payload);
     entry.lastActivityAt = new Date().toISOString();
     return serializeShell(entry);
+  }
+
+  function findTokenAtCursor(line, cursorPos) {
+    const before = line.slice(0, cursorPos);
+    let replaceStart = 0;
+    let quote = "";
+    let escaped = false;
+    for (let i = 0; i < before.length; i += 1) {
+      const ch = before[i];
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\" && quote !== "'" && process.platform !== "win32") {
+        escaped = true;
+        continue;
+      }
+      if (quote) {
+        if (ch === quote) quote = "";
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (/\s/.test(ch)) {
+        replaceStart = i + 1;
+      }
+    }
+    const rawToken = before.slice(replaceStart);
+    let quoteChar = "";
+    let unquoted = rawToken;
+    if (rawToken.startsWith('"') || rawToken.startsWith("'")) {
+      quoteChar = rawToken[0];
+      unquoted = rawToken.slice(1);
+    }
+    const isFirstToken = before.slice(0, replaceStart).trim().length === 0;
+    return { replaceStart, replaceEnd: cursorPos, rawToken, quoteChar, unquoted, isFirstToken };
+  }
+
+  function computeCommonPrefix(items) {
+    if (!items.length) return "";
+    let prefix = items[0];
+    for (let i = 1; i < items.length; i += 1) {
+      const item = items[i];
+      let j = 0;
+      const maxLen = Math.min(prefix.length, item.length);
+      while (j < maxLen && prefix[j] === item[j]) j += 1;
+      prefix = prefix.slice(0, j);
+      if (!prefix) break;
+    }
+    return prefix;
+  }
+
+  async function completeInput(shellId, line = "", cursor = undefined) {
+    assertShellEnabled();
+    const entry = shells.get(String(shellId || ""));
+    if (!entry) throw new Error("Shell session not found.");
+    const text = String(line ?? "");
+    const pos = Math.max(0, Math.min(text.length, Number.isFinite(Number(cursor)) ? Math.floor(Number(cursor)) : text.length));
+    const { replaceStart, replaceEnd, rawToken, quoteChar, unquoted, isFirstToken } = findTokenAtCursor(text, pos);
+
+    const lastFwd = unquoted.lastIndexOf("/");
+    const lastBck = process.platform === "win32" ? unquoted.lastIndexOf("\\") : -1;
+    const splitIdx = Math.max(lastFwd, lastBck);
+    const dirPart = splitIdx >= 0 ? unquoted.slice(0, splitIdx + 1) : "";
+    const namePart = splitIdx >= 0 ? unquoted.slice(splitIdx + 1) : unquoted;
+    const sep = splitIdx >= 0 ? unquoted[splitIdx] : process.platform === "win32" && unquoted.includes("\\") ? "\\" : "/";
+
+    const matches = [];
+    const seenTexts = new Set();
+    const addMatch = (candidateText, label, isDir) => {
+      if (seenTexts.has(candidateText)) return;
+      seenTexts.add(candidateText);
+      matches.push({ text: candidateText, label, isDir });
+    };
+
+    try {
+      const dirTarget = dirPart ? path.resolve(entry.cwd, dirPart) : entry.cwd;
+      const resolvedDir = await config.resolveAllowedPath(dirTarget, {
+        mustExist: true,
+        accessMode: "read",
+      });
+      const dirents = await readdir(resolvedDir, { withFileTypes: true });
+      const lowerPrefix = namePart.toLowerCase();
+      const showDot = namePart.startsWith(".");
+      let matchedEntries = dirents.filter((d) => {
+        if (!showDot && d.name.startsWith(".")) return false;
+        return process.platform === "win32"
+          ? d.name.toLowerCase().startsWith(lowerPrefix)
+          : d.name.startsWith(namePart);
+      });
+      if (matchedEntries.length === 0 && process.platform !== "win32" && namePart) {
+        matchedEntries = dirents.filter((d) => (showDot || !d.name.startsWith(".")) && d.name.toLowerCase().startsWith(lowerPrefix));
+      }
+      matchedEntries.sort((a, b) => {
+        const ad = a.isDirectory() ? 0 : 1;
+        const bd = b.isDirectory() ? 0 : 1;
+        if (ad !== bd) return ad - bd;
+        return a.name.localeCompare(b.name);
+      });
+      for (const d of matchedEntries) {
+        const isDir = d.isDirectory();
+        const itemPath = `${dirPart}${d.name}${isDir ? sep : ""}`;
+        let formatted = itemPath;
+        if (quoteChar) {
+          formatted = `${quoteChar}${itemPath}${isDir ? "" : quoteChar}`;
+        } else if (/\s/.test(itemPath)) {
+          formatted = `"${itemPath}${isDir ? "" : '"'}`;
+        }
+        addMatch(formatted, `${d.name}${isDir ? sep : ""}`, isDir);
+      }
+    } catch {}
+
+    if (isFirstToken && !dirPart && !quoteChar) {
+      const lowerCmd = namePart.toLowerCase();
+      for (const cmd of COMMON_COMMANDS) {
+        if (cmd.startsWith(lowerCmd)) {
+          addMatch(cmd, cmd, false);
+        }
+      }
+    }
+
+    const commonPrefix = matches.length === 1
+      ? matches[0].text
+      : matches.length > 1
+      ? computeCommonPrefix(matches.map((m) => m.text)) || rawToken
+      : rawToken;
+
+    return {
+      ok: true,
+      replaceStart,
+      replaceEnd,
+      prefix: rawToken,
+      commonPrefix,
+      candidates: matches.slice(0, 40),
+      totalMatches: matches.length,
+    };
   }
 
   function interruptShell(shellId) {
@@ -326,6 +473,7 @@ export function createShellManager({ config }) {
     listShells,
     readOutput,
     sendInput,
+    completeInput,
     interruptShell,
     clearBuffer,
     closeShell,

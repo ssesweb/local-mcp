@@ -80,6 +80,7 @@ const ICONS = {
   back: `<svg width="15" height="15" ${ICON_ATTR}><polyline points="15 18 9 12 15 6"></polyline></svg>`,
   sidebar: `<svg width="15" height="15" ${ICON_ATTR}><rect x="3" y="4" width="18" height="16" rx="2"></rect><line x1="9" y1="4" x2="9" y2="20"></line></svg>`,
   stop: `<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="14" height="14" rx="1.5"></rect></svg>`,
+  eraser: `<svg width="14" height="14" ${ICON_ATTR}><path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"></path><path d="M22 21H7"></path><path d="m5 11 9 9"></path></svg>`,
   shield: `<svg width="15" height="15" ${ICON_ATTR}><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path></svg>`,
   logout: `<svg width="15" height="15" ${ICON_ATTR}><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path><polyline points="16 17 21 12 16 7"></polyline><line x1="21" y1="12" x2="9" y2="12"></line></svg>`,
   close: `<svg width="15" height="15" ${ICON_ATTR}><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>`,
@@ -613,6 +614,9 @@ const state = {
   shellHistory: [],
   shellHistoryIdx: -1,
   shellCmdDraft: "",
+  shellCursorPos: 0,
+  shellComposingText: "",
+  shellCompletions: null,
   shellLoading: false,
   quoteText: "",
   showCreateModal: false,
@@ -1695,23 +1699,177 @@ function extractUrlSecret() {
   return key;
 }
 
+function stripAnsiControls(rawText) {
+  return String(rawText || "")
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+    .replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "")
+    .replace(/\r(?!\n)/g, "\n");
+}
+
+function buildTerminalVisualLines(chunks) {
+  const lines = [];
+  let activeStdout = null;
+
+  const applyControlEdits = (target, text) => {
+    let buf = target.buf;
+    let col = target.col;
+    let i = 0;
+    while (i < text.length) {
+      const ch = text[i];
+      if (ch === "\n") {
+        lines.push({ stream: target.stream, data: buf });
+        buf = "";
+        col = 0;
+        i += 1;
+        continue;
+      }
+      if (ch === "\r") {
+        col = 0;
+        i += 1;
+        continue;
+      }
+      if (ch === "\x08") {
+        if (col > 0) col -= 1;
+        i += 1;
+        continue;
+      }
+      if (ch === "\x1b") {
+        if (text[i + 1] === "]") {
+          const bel = text.indexOf("\x07", i + 2);
+          const st = text.indexOf("\x1b\\", i + 2);
+          const end = bel >= 0 && (st < 0 || bel < st) ? bel + 1 : st >= 0 ? st + 2 : text.length;
+          i = end;
+          continue;
+        }
+        if (text[i + 1] === "[") {
+          const rest = text.slice(i + 2);
+          const m = rest.match(/^([0-9;?]*)([A-Za-z@`])/);
+          if (m) {
+            const params = m[1];
+            const final = m[2];
+            if (final === "m") {
+              const seq = m[0];
+              buf = `${buf.slice(0, col)}\x1b[${seq}${buf.slice(col)}`;
+              col += 2 + seq.length;
+            } else if (final === "K") {
+              const mode = Number(params || 0);
+              if (mode === 2) {
+                buf = "";
+                col = 0;
+              } else if (mode === 1) {
+                buf = " ".repeat(col) + buf.slice(col);
+              } else {
+                buf = buf.slice(0, col);
+              }
+            } else if (final === "G") {
+              const targetCol = Math.max(1, Number(params || 1)) - 1;
+              col = Math.min(targetCol, buf.length);
+            } else if (final === "J" && (params === "2" || params === "3")) {
+              lines.length = 0;
+              buf = "";
+              col = 0;
+            }
+            i += 2 + m[0].length;
+            continue;
+          }
+        }
+      }
+      if (col < buf.length && buf[col] === "\x1b") {
+        const sgr = buf.slice(col).match(/^\x1b\[[0-9;]*m/);
+        if (sgr) {
+          col += sgr[0].length;
+        }
+      }
+      if (col >= buf.length) {
+        buf += ch;
+      } else {
+        buf = buf.slice(0, col) + ch + buf.slice(col + 1);
+      }
+      col += 1;
+      i += 1;
+    }
+    target.buf = buf;
+    target.col = col;
+  };
+
+  for (const chunk of chunks) {
+    const stream = chunk.stream || "stdout";
+    if (stream === "input" || stream === "meta") {
+      if (activeStdout && activeStdout.buf) {
+        lines.push({ stream: activeStdout.stream, data: activeStdout.buf });
+      }
+      activeStdout = null;
+      lines.push({ stream, data: String(chunk.data || "") });
+      continue;
+    }
+    if (!activeStdout || activeStdout.stream !== stream) {
+      if (activeStdout && activeStdout.buf) {
+        lines.push({ stream: activeStdout.stream, data: activeStdout.buf });
+      }
+      activeStdout = { stream, buf: "", col: 0 };
+    }
+    applyControlEdits(activeStdout, String(chunk.data || ""));
+  }
+  if (activeStdout && activeStdout.buf) {
+    lines.push({ stream: activeStdout.stream, data: activeStdout.buf });
+  }
+  return lines;
+}
+
+function ansi256ToCss(idx) {
+  const n = Number(idx);
+  if (!Number.isInteger(n) || n < 0 || n > 255) return "";
+  const base16 = [
+    "#2e2b27", "#ef6b6b", "#4ec994", "#dfb053", "#6ca6f5", "#c78ff7", "#5bc9d1", "#e9e4db",
+    "#8f8980", "#ff8c8c", "#72e0ae", "#f5cd79", "#8ec0ff", "#dbb0ff", "#80e3eb", "#ffffff",
+  ];
+  if (n < 16) return base16[n];
+  if (n >= 232) {
+    const v = 8 + (n - 232) * 10;
+    return `rgb(${v},${v},${v})`;
+  }
+  const c = n - 16;
+  const levels = [0, 95, 135, 175, 215, 255];
+  const r = levels[Math.floor(c / 36)];
+  const g = levels[Math.floor((c % 36) / 6)];
+  const b = levels[c % 6];
+  return `rgb(${r},${g},${b})`;
+}
+
 function renderAnsiHtml(rawText) {
   const text = String(rawText || "");
   const re = /\x1b\[([0-9;]*)m/g;
   let out = "";
   let lastIdx = 0;
-  let fg = "";
+  let fgClass = "";
+  let fgCustom = "";
+  let bgClass = "";
+  let bgCustom = "";
   let bold = false;
   let dim = false;
+  let italic = false;
+  let underline = false;
 
   const emit = (slice) => {
     if (!slice) return;
     const classes = [];
+    const styles = [];
     if (bold) classes.push("ansi-bold");
     if (dim) classes.push("ansi-dim");
-    if (fg) classes.push(`ansi-fg-${fg}`);
+    if (italic) classes.push("ansi-italic");
+    if (underline) classes.push("ansi-underline");
+    if (fgClass) classes.push(`ansi-fg-${fgClass}`);
+    if (bgClass) classes.push(`ansi-bg-${bgClass}`);
+    if (fgCustom) styles.push(`color:${fgCustom}`);
+    if (bgCustom) styles.push(`background-color:${bgCustom}`);
     const safe = esc(slice);
-    out += classes.length ? `<span class="${classes.join(" ")}">${safe}</span>` : safe;
+    if (!classes.length && !styles.length) {
+      out += safe;
+      return;
+    }
+    const clsAttr = classes.length ? ` class="${classes.join(" ")}"` : "";
+    const styleAttr = styles.length ? ` style="${styles.join(";")}"` : "";
+    out += `<span${clsAttr}${styleAttr}>${safe}</span>`;
   };
 
   let m;
@@ -1719,22 +1877,67 @@ function renderAnsiHtml(rawText) {
     emit(text.slice(lastIdx, m.index));
     lastIdx = re.lastIndex;
     const codes = (m[1] || "0").split(";").map((c) => Number(c || 0));
-    for (const code of codes) {
+    for (let i = 0; i < codes.length; i += 1) {
+      const code = codes[i];
       if (code === 0) {
-        fg = "";
+        fgClass = "";
+        fgCustom = "";
+        bgClass = "";
+        bgCustom = "";
         bold = false;
         dim = false;
+        italic = false;
+        underline = false;
       } else if (code === 1) {
         bold = true;
       } else if (code === 2) {
         dim = true;
+      } else if (code === 3) {
+        italic = true;
+      } else if (code === 4) {
+        underline = true;
       } else if (code === 22) {
         bold = false;
         dim = false;
+      } else if (code === 23) {
+        italic = false;
+      } else if (code === 24) {
+        underline = false;
       } else if ((code >= 30 && code <= 37) || (code >= 90 && code <= 97)) {
-        fg = String(code);
+        fgClass = String(code);
+        fgCustom = "";
       } else if (code === 39) {
-        fg = "";
+        fgClass = "";
+        fgCustom = "";
+      } else if ((code >= 40 && code <= 47) || (code >= 100 && code <= 107)) {
+        bgClass = String(code);
+        bgCustom = "";
+      } else if (code === 49) {
+        bgClass = "";
+        bgCustom = "";
+      } else if (code === 38 || code === 48) {
+        const isFg = code === 38;
+        const mode = codes[i + 1];
+        let colorVal = "";
+        if (mode === 5 && codes[i + 2] !== undefined) {
+          colorVal = ansi256ToCss(codes[i + 2]);
+          i += 2;
+        } else if (mode === 2 && codes[i + 4] !== undefined) {
+          const r = Math.max(0, Math.min(255, Math.floor(codes[i + 2])));
+          const g = Math.max(0, Math.min(255, Math.floor(codes[i + 3])));
+          const b = Math.max(0, Math.min(255, Math.floor(codes[i + 4])));
+          colorVal = `rgb(${r},${g},${b})`;
+          i += 4;
+        }
+        if (colorVal) {
+          if (isFg) {
+            fgCustom = colorVal;
+            fgClass = "";
+          } else {
+            bgCustom = colorVal;
+            bgClass = "";
+          }
+        }
       }
     }
   }
@@ -3597,13 +3800,286 @@ async function openNewShell() {
     state.activeShellId = res.data.shell.id;
     state.shellChunksById.set(res.data.shell.id, []);
     state.shellSeqById.set(res.data.shell.id, 0);
+    state.shellCmdDraft = "";
+    state.shellCursorPos = 0;
+    state.shellComposingText = "";
+    state.shellCompletions = null;
     await fetchShellOutput(res.data.shell.id, { full: true });
     patchRightPane();
-    document.getElementById("shell-cmd-input")?.focus();
+    focusShellTerminalInput();
   } else {
     pushToast(res.data?.error || wbCopy().shellDisabled || "Failed to open shell", true);
     patchRightPane();
   }
+}
+
+function getActiveShell() {
+  return state.shells.find((s) => s.id === state.activeShellId) || null;
+}
+
+function focusShellTerminalInput({ preventScroll = true } = {}) {
+  const inp = document.getElementById("shell-cmd-input");
+  if (!inp || inp.disabled) return;
+  try {
+    inp.focus({ preventScroll });
+  } catch {
+    inp.focus();
+  }
+  const len = inp.value.length;
+  const pos = Math.max(0, Math.min(len, Number(state.shellCursorPos) || 0));
+  if (document.activeElement === inp && typeof inp.setSelectionRange === "function") {
+    try {
+      inp.setSelectionRange(pos, pos);
+    } catch {}
+  }
+}
+
+function syncShellDraftFromElement(el, { keepCompletions = false } = {}) {
+  if (!el) return;
+  const nextVal = String(el.value ?? "");
+  const nextPos = Math.max(0, Math.min(nextVal.length, Number(el.selectionStart ?? nextVal.length)));
+  const textChanged = nextVal !== state.shellCmdDraft;
+  state.shellCmdDraft = nextVal;
+  state.shellCursorPos = nextPos;
+  if (textChanged && !keepCompletions) {
+    state.shellCompletions = null;
+  }
+  patchShellLiveLineOnly();
+}
+
+function setShellDraftAndCaret(nextText, nextPos, { keepCompletions = false } = {}) {
+  const val = String(nextText ?? "");
+  const pos = Math.max(0, Math.min(val.length, Number(nextPos ?? val.length)));
+  state.shellCmdDraft = val;
+  state.shellCursorPos = pos;
+  if (!keepCompletions) {
+    state.shellCompletions = null;
+  }
+  const inp = document.getElementById("shell-cmd-input");
+  if (inp) {
+    inp.value = val;
+    if (typeof inp.setSelectionRange === "function") {
+      try {
+        inp.setSelectionRange(pos, pos);
+      } catch {}
+    }
+  }
+  patchShellLiveLineOnly();
+}
+
+function applyShellCompletionCandidate(idx) {
+  const comp = state.shellCompletions;
+  if (!comp || !Array.isArray(comp.items) || !comp.items[idx]) return;
+  const item = comp.items[idx];
+  const draft = String(state.shellCmdDraft || "");
+  const start = Math.max(0, Math.min(draft.length, comp.replaceStart));
+  const end = Math.max(start, Math.min(draft.length, comp.replaceEnd));
+  const before = draft.slice(0, start);
+  const after = draft.slice(end);
+  const inserted = String(item.text || "");
+  const spacer = !item.isDir && !inserted.endsWith("/") && !inserted.endsWith("\\") && (!after || !after.startsWith(" ")) ? " " : "";
+  const nextDraft = `${before}${inserted}${spacer}${after}`;
+  const nextCaret = before.length + inserted.length + spacer.length;
+  state.shellCompletions = null;
+  setShellDraftAndCaret(nextDraft, nextCaret);
+  focusShellTerminalInput();
+}
+
+async function handleActiveShellTabComplete() {
+  const active = getActiveShell();
+  if (!active || active.status !== "running") return;
+  const comp = state.shellCompletions;
+  if (comp && Array.isArray(comp.items) && comp.items.length > 1) {
+    const nextIdx = (comp.selectedIndex + 1) % comp.items.length;
+    comp.selectedIndex = nextIdx;
+    const item = comp.items[nextIdx];
+    const draft = String(state.shellCmdDraft || "");
+    const before = draft.slice(0, comp.replaceStart);
+    const after = draft.slice(comp.replaceEnd);
+    const inserted = String(item.text || "");
+    const nextDraft = `${before}${inserted}${after}`;
+    const nextCaret = before.length + inserted.length;
+    comp.replaceEnd = nextCaret;
+    setShellDraftAndCaret(nextDraft, nextCaret, { keepCompletions: true });
+    return;
+  }
+
+  const line = String(state.shellCmdDraft || "");
+  const cursor = Math.max(0, Math.min(line.length, Number(state.shellCursorPos) || 0));
+  const res = await apiFetch("/api/ui/shell/complete", {
+    method: "POST",
+    body: JSON.stringify({ id: active.id, line, cursor }),
+  });
+  if (!res.ok || !res.data) return;
+  const candidates = Array.isArray(res.data.candidates) ? res.data.candidates : [];
+  const replaceStart = Math.max(0, Number(res.data.replaceStart) || 0);
+  const replaceEnd = Math.max(replaceStart, Number(res.data.replaceEnd) || replaceStart);
+  if (candidates.length === 0) {
+    state.shellCompletions = null;
+    patchShellLiveLineOnly();
+    pushToast(wbCopy().shellCompleteEmpty || "No completions");
+    return;
+  }
+  if (candidates.length === 1) {
+    const single = candidates[0];
+    const before = line.slice(0, replaceStart);
+    const after = line.slice(replaceEnd);
+    const inserted = String(single.text || "");
+    const spacer = !single.isDir && !inserted.endsWith("/") && !inserted.endsWith("\\") && (!after || !after.startsWith(" ")) ? " " : "";
+    const nextDraft = `${before}${inserted}${spacer}${after}`;
+    const nextCaret = before.length + inserted.length + spacer.length;
+    state.shellCompletions = null;
+    setShellDraftAndCaret(nextDraft, nextCaret);
+    return;
+  }
+  const commonPrefix = String(res.data.commonPrefix || "");
+  const currentSlice = line.slice(replaceStart, replaceEnd);
+  let nextDraft = line;
+  let nextCaret = cursor;
+  let nextEnd = replaceEnd;
+  if (commonPrefix.length > currentSlice.length) {
+    nextDraft = `${line.slice(0, replaceStart)}${commonPrefix}${line.slice(replaceEnd)}`;
+    nextCaret = replaceStart + commonPrefix.length;
+    nextEnd = nextCaret;
+  }
+  state.shellCompletions = {
+    items: candidates,
+    selectedIndex: -1,
+    replaceStart,
+    replaceEnd: nextEnd,
+  };
+  setShellDraftAndCaret(nextDraft, nextCaret, { keepCompletions: true });
+}
+
+function navigateShellHistory(direction) {
+  if (state.shellCompletions?.items?.length) {
+    const items = state.shellCompletions.items;
+    const cur = state.shellCompletions.selectedIndex;
+    const next = direction < 0
+      ? (cur <= 0 ? items.length - 1 : cur - 1)
+      : (cur >= items.length - 1 ? 0 : cur + 1);
+    state.shellCompletions.selectedIndex = next;
+    patchShellLiveLineOnly();
+    return;
+  }
+  if (direction < 0 && state.shellHistory.length > 0) {
+    state.shellHistoryIdx = Math.min(state.shellHistory.length - 1, state.shellHistoryIdx + 1);
+    const val = state.shellHistory[state.shellHistory.length - 1 - state.shellHistoryIdx] || "";
+    setShellDraftAndCaret(val, val.length);
+    return;
+  }
+  if (direction > 0) {
+    if (state.shellHistoryIdx <= 0) {
+      state.shellHistoryIdx = -1;
+      setShellDraftAndCaret("", 0);
+    } else {
+      state.shellHistoryIdx -= 1;
+      const val = state.shellHistory[state.shellHistory.length - 1 - state.shellHistoryIdx] || "";
+      setShellDraftAndCaret(val, val.length);
+    }
+  }
+}
+
+async function submitActiveShellCommand() {
+  const active = getActiveShell();
+  if (!active || active.status !== "running") return;
+  const comp = state.shellCompletions;
+  if (comp && comp.selectedIndex >= 0 && comp.items?.[comp.selectedIndex]) {
+    applyShellCompletionCandidate(comp.selectedIndex);
+    return;
+  }
+  const raw = String(state.shellCmdDraft || "");
+  const trimmed = raw.trim();
+  if (trimmed && state.shellHistory[state.shellHistory.length - 1] !== raw.replace(/\r?\n$/, "")) {
+    state.shellHistory.push(raw.replace(/\r?\n$/, ""));
+    if (state.shellHistory.length > 80) state.shellHistory.shift();
+  }
+  state.shellHistoryIdx = -1;
+  state.shellCompletions = null;
+  state.shellComposingText = "";
+  setShellDraftAndCaret("", 0);
+
+  const payload = trimmed
+    ? { id: active.id, data: raw.replace(/\r?\n$/, ""), echo: true }
+    : { id: active.id, data: "\n", echo: false };
+  const res = await apiFetch("/api/ui/shell/input", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    pushToast(res.data?.error || "Shell error", true);
+  }
+  await fetchShellOutput(active.id);
+}
+
+async function interruptActiveShell() {
+  if (!state.activeShellId) return;
+  state.shellCompletions = null;
+  state.shellComposingText = "";
+  setShellDraftAndCaret("", 0);
+  await apiFetch("/api/ui/shell/interrupt", {
+    method: "POST",
+    body: JSON.stringify({ id: state.activeShellId }),
+  });
+  await fetchShellOutput(state.activeShellId);
+}
+
+async function sendActiveShellEof() {
+  const active = getActiveShell();
+  if (!active || active.status !== "running") return;
+  state.shellCompletions = null;
+  state.shellComposingText = "";
+  await apiFetch("/api/ui/shell/input", {
+    method: "POST",
+    body: JSON.stringify({ id: active.id, data: "", echo: false, signal: "eof" }),
+  });
+  await fetchShellOutput(active.id);
+}
+
+async function clearActiveShell() {
+  if (!state.activeShellId) return;
+  await apiFetch("/api/ui/shell/clear", {
+    method: "POST",
+    body: JSON.stringify({ id: state.activeShellId }),
+  });
+  state.shellChunksById.set(state.activeShellId, []);
+  patchShellViewportOnly();
+}
+
+async function pasteIntoActiveShell() {
+  const active = getActiveShell();
+  if (!active || active.status !== "running") return;
+  try {
+    if (!navigator.clipboard?.readText) throw new Error("Clipboard unavailable");
+    const clip = await navigator.clipboard.readText();
+    if (!clip) return;
+    insertTextAtShellCursor(String(clip));
+    focusShellTerminalInput();
+  } catch {
+    pushToast(wbCopy().shellPasteDenied || "Clipboard unavailable");
+    focusShellTerminalInput();
+  }
+}
+
+function insertTextAtShellCursor(rawInsert) {
+  const text = String(rawInsert || "").replace(/\r\n/g, "\n").replace(/\n+$/, "");
+  if (!text) return;
+  const draft = String(state.shellCmdDraft || "");
+  const pos = Math.max(0, Math.min(draft.length, Number(state.shellCursorPos) || 0));
+  if (text.includes("\n")) {
+    const firstPart = draft.slice(0, pos) + text;
+    const lines = firstPart.split("\n");
+    const head = lines.slice(0, -1).join("\n");
+    const tail = lines[lines.length - 1] + draft.slice(pos);
+    void apiFetch("/api/ui/shell/input", {
+      method: "POST",
+      body: JSON.stringify({ id: state.activeShellId, data: head, echo: true }),
+    }).then(() => fetchShellOutput(state.activeShellId));
+    setShellDraftAndCaret(tail, lines[lines.length - 1].length);
+    return;
+  }
+  const nextDraft = draft.slice(0, pos) + text + draft.slice(pos);
+  setShellDraftAndCaret(nextDraft, pos + text.length);
 }
 
 async function syncRightPanelForSession({ force = false, reloadFiles = false } = {}) {
@@ -6760,20 +7236,62 @@ function renderRightDiffMarkup() {
 
 function renderShellOutputMarkup(shellId) {
   const chunks = state.shellChunksById.get(shellId) || [];
-  return chunks
-    .map((c) => {
+  const lines = buildTerminalVisualLines(chunks);
+  return lines
+    .map((line, idx) => {
       const cls =
-        c.stream === "input"
+        line.stream === "input"
           ? "shell-line-input"
-          : c.stream === "stderr"
+          : line.stream === "stderr"
           ? "shell-line-stderr"
-          : c.stream === "meta"
+          : line.stream === "meta"
           ? "shell-line-meta"
           : "";
-      const html = c.stream === "stdout" ? renderAnsiHtml(c.data) : esc(c.data);
-      return cls ? `<span class="${cls}">${html}</span>` : html;
+      const html = line.stream === "stdout" || line.stream === "stderr" ? renderAnsiHtml(line.data) : esc(line.data);
+      const needsBreak = !line.data.endsWith("\n") && idx < lines.length - 1 ? "\n" : "";
+      const body = `${html}${needsBreak}`;
+      return cls ? `<span class="${cls}">${body}</span>` : body;
     })
     .join("");
+}
+
+function renderShellLiveMirrorHtml(active) {
+  if (!active || active.status !== "running") return "";
+  const wb = wbCopy();
+  const glyph = active.shellName === "PowerShell" ? ">" : "$";
+  const promptLabel = `${shortPath(active.cwd)} ${glyph}`;
+  const draft = String(state.shellCmdDraft || "");
+  const composing = String(state.shellComposingText || "");
+  const pos = Math.max(0, Math.min(draft.length, Number(state.shellCursorPos) || 0));
+  const before = draft.slice(0, pos);
+  const caretRaw = composing ? "" : pos < draft.length ? draft[pos] : " ";
+  const caretText = caretRaw === " " ? "\u00a0" : caretRaw;
+  const after = composing ? draft.slice(pos) : draft.slice(pos + (pos < draft.length ? 1 : 0));
+  const placeholderHtml =
+    !draft && !composing
+      ? `<span class="shell-live-placeholder">${esc(wb.shellPlaceholder || "")}</span>`
+      : "";
+  return `<span class="shell-prompt-badge">${esc(promptLabel)}</span><span class="shell-live-command">${esc(before)}${
+    composing ? `<span class="shell-composing">${esc(composing)}</span>` : ""
+  }<span class="shell-cursor" aria-hidden="true">${esc(caretText)}</span>${esc(after)}${placeholderHtml}</span>`;
+}
+
+function renderShellCompletionsMarkup() {
+  const comp = state.shellCompletions;
+  if (!comp || !Array.isArray(comp.items) || comp.items.length === 0) return "";
+  const buttons = comp.items
+    .map(
+      (item, idx) => `
+        <button
+          type="button"
+          class="shell-complete-item${idx === comp.selectedIndex ? " is-selected" : ""}"
+          data-action="shell-apply-completion"
+          data-idx="${idx}"
+        >${item.isDir ? ICONS.folder : ICONS.terminal}<span>${esc(item.label || item.text)}</span></button>
+      `
+    )
+    .join("");
+  return `<div class="shell-complete-menu" id="shell-complete-menu" role="listbox">${buttons}</div>`;
 }
 
 function renderRightShellMarkup() {
@@ -6785,7 +7303,7 @@ function renderRightShellMarkup() {
   const tabsHtml = state.shells
     .map(
       (s) => `
-        <button type="button" class="shell-tab${s.id === state.activeShellId ? " is-active" : ""}" data-action="shell-select" data-shell-id="${esc(s.id)}">
+        <button type="button" class="shell-tab${s.id === state.activeShellId ? " is-active" : ""}" data-action="shell-select" data-shell-id="${esc(s.id)}" title="${esc(`${s.shellName} · ${s.cwd}`)}">
           <span class="status-dot" style="background:${s.status === "running" ? "var(--ok)" : "var(--muted)"}"></span>
           <span>${esc(s.title || s.shellName)}</span>
         </button>
@@ -6811,35 +7329,75 @@ function renderRightShellMarkup() {
     `;
   }
 
+  const endedBar =
+    active.status !== "running"
+      ? `
+        <div class="shell-status-bar" role="status">
+          <span class="shell-status-text">${esc(wb.shellExited || "Exited")} (${esc(String(active.exitCode ?? 0))})</span>
+          <button type="button" class="btn btn-gold btn-compact" data-action="shell-new" ${state.shellLoading ? "disabled" : ""}>
+            ${ICONS.plus}
+            <span>${esc(wb.shellNew || "New Shell")}</span>
+          </button>
+        </div>
+      `
+      : "";
+
+  const liveLineHtml =
+    active.status === "running"
+      ? `
+        <div class="shell-live-line" id="shell-live-line">
+          <div class="shell-live-mirror" id="shell-live-mirror">${renderShellLiveMirrorHtml(active)}</div>
+          <textarea
+            id="shell-cmd-input"
+            class="shell-tty-input"
+            rows="1"
+            autocomplete="off"
+            autocorrect="off"
+            autocapitalize="off"
+            spellcheck="false"
+            aria-label="${esc(wb.shellAriaLabel || "Interactive terminal")}"
+          >${esc(state.shellCmdDraft)}</textarea>
+        </div>
+      `
+      : "";
+
+  const quickKeysHtml =
+    active.status === "running"
+      ? `
+        <div class="shell-quick-keys" id="shell-quick-keys">
+          <button type="button" class="shell-quick-key" data-action="shell-quick-key" data-key="tab">Tab</button>
+          <button type="button" class="shell-quick-key" data-action="shell-quick-key" data-key="esc">Esc</button>
+          <button type="button" class="shell-quick-key" data-action="shell-quick-key" data-key="up" aria-label="Up">↑</button>
+          <button type="button" class="shell-quick-key" data-action="shell-quick-key" data-key="down" aria-label="Down">↓</button>
+          <button type="button" class="shell-quick-key" data-action="shell-quick-key" data-key="ctrl-c">^C</button>
+          <button type="button" class="shell-quick-key" data-action="shell-quick-key" data-key="ctrl-d">^D</button>
+          <button type="button" class="shell-quick-key" data-action="shell-quick-key" data-key="ctrl-l">^L</button>
+          <button type="button" class="shell-quick-key" data-action="shell-quick-key" data-key="paste">${esc(wb.shellPaste || "Paste")}</button>
+        </div>
+      `
+      : "";
+
   return `
-    <div class="shell-tabs-bar">
-      <div class="shell-tabs-list">${tabsHtml}</div>
-      <div class="wb-toolbar-actions">
-        <button type="button" class="btn btn-icon btn-compact" data-action="shell-new" title="${esc(wb.shellNew || "New Shell")}" aria-label="${esc(wb.shellNew || "New Shell")}">${ICONS.plus}</button>
-        <button type="button" class="btn btn-compact" data-action="shell-interrupt" title="${esc(wb.shellInterrupt || "Ctrl+C")}">^C</button>
-        <button type="button" class="btn btn-compact" data-action="shell-clear" title="${esc(wb.shellClear || "Clear")}">${esc(wb.shellClear || "Clear")}</button>
-        <button type="button" class="btn btn-icon btn-compact" data-action="shell-copy" title="${esc(wb.shellCopy || "Copy")}" aria-label="${esc(wb.shellCopy || "Copy")}">${ICONS.copy}</button>
-        <button type="button" class="btn btn-icon btn-compact" data-action="shell-close" title="${esc(wb.shellClose || "Close")}" aria-label="${esc(wb.shellClose || "Close")}">${ICONS.trash}</button>
+    <div class="shell-screen-wrap">
+      <div class="shell-tabs-bar">
+        <div class="shell-tabs-list">${tabsHtml}</div>
+        <span class="shell-cwd-chip" title="${esc(active.cwd)}">${esc(active.shellName)} · ${esc(shortPath(active.cwd))}</span>
+        <div class="wb-toolbar-actions">
+          <button type="button" class="btn btn-icon btn-compact" data-action="shell-new" title="${esc(wb.shellNew || "New Shell")}" aria-label="${esc(wb.shellNew || "New Shell")}">${ICONS.plus}</button>
+          <button type="button" class="btn btn-compact" data-action="shell-interrupt" title="${esc(wb.shellInterrupt || "Ctrl+C")}">^C</button>
+          <button type="button" class="btn btn-icon btn-compact" data-action="shell-clear" title="${esc(wb.shellClear || "Clear")}" aria-label="${esc(wb.shellClear || "Clear")}">${ICONS.eraser}</button>
+          <button type="button" class="btn btn-icon btn-compact" data-action="shell-copy" title="${esc(wb.shellCopy || "Copy")}" aria-label="${esc(wb.shellCopy || "Copy")}">${ICONS.copy}</button>
+          <button type="button" class="btn btn-icon btn-compact" data-action="shell-close" title="${esc(wb.shellClose || "Close")}" aria-label="${esc(wb.shellClose || "Close")}">${ICONS.trash}</button>
+        </div>
       </div>
+      ${endedBar}
+      <div class="shell-viewport" id="shell-output-view" tabindex="0" role="region" aria-label="${esc(wb.shellAriaLabel || "Interactive terminal")}">
+        <div class="shell-output-stream" id="shell-output-stream">${renderShellOutputMarkup(active.id)}</div>
+        ${liveLineHtml}
+      </div>
+      <div id="shell-complete-slot">${renderShellCompletionsMarkup()}</div>
+      ${quickKeysHtml}
     </div>
-    <div class="wb-toolbar" style="padding:4px 10px;">
-      <span class="wb-path-crumb" title="${esc(active.cwd)}">${esc(active.shellName)} · ${esc(shortPath(active.cwd))}</span>
-      <span class="wb-file-meta" style="color:${active.status === "running" ? "var(--ok)" : "var(--muted)"}">${esc(active.status === "running" ? wb.shellRunning || "Alive" : wb.shellExited || "Exited")}</span>
-    </div>
-    <div class="shell-viewport" id="shell-output-view">${renderShellOutputMarkup(active.id)}</div>
-    <form id="shell-input-form" class="shell-input-form">
-      <span class="shell-prompt-glyph">$</span>
-      <input
-        type="text"
-        id="shell-cmd-input"
-        class="shell-cmd-input"
-        value="${esc(state.shellCmdDraft)}"
-        placeholder="${esc(wb.shellPlaceholder || "Type command...")}"
-        autocomplete="off"
-        ${active.status !== "running" ? "disabled" : ""}
-      />
-      <button type="submit" class="btn btn-gold btn-compact" ${active.status !== "running" ? "disabled" : ""}>${esc(wb.shellSend || "Run")}</button>
-    </form>
   `;
 }
 
@@ -6875,7 +7433,68 @@ function renderRightPaneMarkup() {
 
 function bindRightPanePostRender() {
   const vp = document.getElementById("shell-output-view");
-  if (vp) vp.scrollTop = vp.scrollHeight;
+  if (vp) {
+    vp.scrollTop = vp.scrollHeight;
+    if (vp.dataset.shellViewportBound !== "1") {
+      vp.dataset.shellViewportBound = "1";
+      let downX = 0;
+      let downY = 0;
+      vp.addEventListener("pointerdown", (ev) => {
+        downX = ev.clientX || 0;
+        downY = ev.clientY || 0;
+      });
+      vp.addEventListener("click", (ev) => {
+        if (ev.target.closest?.("[data-action]")) return;
+        const moved = Math.hypot((ev.clientX || 0) - downX, (ev.clientY || 0) - downY);
+        const sel = String(window.getSelection?.()?.toString() || "");
+        if (moved <= 5 && !sel) {
+          focusShellTerminalInput();
+        }
+      });
+      vp.addEventListener("keydown", (ev) => {
+        if (ev.target === vp && ev.key.length === 1 && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+          focusShellTerminalInput();
+        }
+      });
+    }
+  }
+  const ttyInput = document.getElementById("shell-cmd-input");
+  if (ttyInput && ttyInput.dataset.ttyBound !== "1") {
+    ttyInput.dataset.ttyBound = "1";
+    ttyInput.addEventListener("compositionstart", () => {
+      ttyInput.dataset.composing = "1";
+    });
+    ttyInput.addEventListener("compositionupdate", (ev) => {
+      state.shellComposingText = String(ev.data || "");
+      patchShellLiveLineOnly();
+    });
+    ttyInput.addEventListener("compositionend", () => {
+      delete ttyInput.dataset.composing;
+      state.shellComposingText = "";
+      syncShellDraftFromElement(ttyInput);
+    });
+    ttyInput.addEventListener("paste", (ev) => {
+      const clip = ev.clipboardData?.getData("text/plain");
+      if (clip && clip.includes("\n")) {
+        ev.preventDefault();
+        insertTextAtShellCursor(clip);
+      } else {
+        setTimeout(() => syncShellDraftFromElement(ttyInput), 0);
+      }
+    });
+    ttyInput.addEventListener("keyup", (ev) => {
+      if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(ev.key)) {
+        syncShellDraftFromElement(ttyInput, { keepCompletions: true });
+      }
+    });
+  }
+  const quickBar = document.getElementById("shell-quick-keys");
+  if (quickBar && quickBar.dataset.qkBound !== "1") {
+    quickBar.dataset.qkBound = "1";
+    quickBar.addEventListener("mousedown", (ev) => {
+      ev.preventDefault();
+    });
+  }
   const svgImg = document.querySelector(".wb-svg-img");
   if (svgImg && svgImg.dataset.errBound !== "1") {
     svgImg.dataset.errBound = "1";
@@ -6952,13 +7571,31 @@ function patchRightPane() {
 
 function patchShellViewportOnly() {
   const vp = document.getElementById("shell-output-view");
-  if (!vp || !state.activeShellId) {
+  const streamEl = document.getElementById("shell-output-stream");
+  if (!vp || !streamEl || !state.activeShellId) {
     patchRightPane();
     return;
   }
   const nearBottom = vp.scrollHeight - vp.scrollTop - vp.clientHeight < 60;
-  vp.innerHTML = renderShellOutputMarkup(state.activeShellId);
+  streamEl.innerHTML = renderShellOutputMarkup(state.activeShellId);
+  patchShellLiveLineOnly({ skipScroll: true });
   if (nearBottom) vp.scrollTop = vp.scrollHeight;
+}
+
+function patchShellLiveLineOnly({ skipScroll = false } = {}) {
+  const active = getActiveShell();
+  const mirrorEl = document.getElementById("shell-live-mirror");
+  if (mirrorEl && active) {
+    mirrorEl.innerHTML = renderShellLiveMirrorHtml(active);
+  }
+  const compSlot = document.getElementById("shell-complete-slot");
+  if (compSlot) {
+    compSlot.innerHTML = renderShellCompletionsMarkup();
+  }
+  if (!skipScroll) {
+    const vp = document.getElementById("shell-output-view");
+    if (vp) vp.scrollTop = vp.scrollHeight;
+  }
 }
 
 function autoResizeComposer(el) {
@@ -8947,6 +9584,9 @@ document.addEventListener("click", async (e) => {
     localStorage.setItem("lmcp_ui_right_tab", tab);
     patchRightPane();
     await syncRightPanelForSession();
+    if (tab === "shell") {
+      focusShellTerminalInput();
+    }
     return;
   }
 
@@ -9781,35 +10421,56 @@ document.addEventListener("click", async (e) => {
     const sid = actionEl.dataset.shellId || "";
     if (!sid) return;
     state.activeShellId = sid;
+    state.shellCompletions = null;
     await fetchShellOutput(sid, { full: !state.shellChunksById.has(sid) });
     patchRightPane();
+    focusShellTerminalInput();
     return;
   }
 
   if (action === "shell-interrupt" && state.activeShellId) {
-    await apiFetch("/api/ui/shell/interrupt", {
-      method: "POST",
-      body: JSON.stringify({ id: state.activeShellId }),
-    });
-    await fetchShellOutput(state.activeShellId);
+    await interruptActiveShell();
+    focusShellTerminalInput();
     return;
   }
 
   if (action === "shell-clear" && state.activeShellId) {
-    await apiFetch("/api/ui/shell/clear", {
-      method: "POST",
-      body: JSON.stringify({ id: state.activeShellId }),
-    });
-    state.shellChunksById.set(state.activeShellId, []);
-    patchShellViewportOnly();
+    await clearActiveShell();
+    focusShellTerminalInput();
     return;
   }
 
   if (action === "shell-copy" && state.activeShellId) {
     const chunks = state.shellChunksById.get(state.activeShellId) || [];
-    const plain = chunks.map((c) => c.data).join("");
+    const plain = stripAnsiControls(chunks.map((c) => c.data).join(""));
     const ok = await copyPlainText(plain);
     if (ok) pushToast(wbCopy().shellCopied || "Copied");
+    return;
+  }
+
+  if (action === "shell-apply-completion") {
+    const idx = Number(actionEl.dataset.idx);
+    if (Number.isInteger(idx)) applyShellCompletionCandidate(idx);
+    return;
+  }
+
+  if (action === "shell-quick-key") {
+    const key = actionEl.dataset.key || "";
+    if (key === "tab") await handleActiveShellTabComplete();
+    else if (key === "esc") {
+      if (state.shellCompletions) {
+        state.shellCompletions = null;
+        patchShellLiveLineOnly();
+      } else {
+        setShellDraftAndCaret("", 0);
+      }
+    } else if (key === "up") navigateShellHistory(-1);
+    else if (key === "down") navigateShellHistory(1);
+    else if (key === "ctrl-c") await interruptActiveShell();
+    else if (key === "ctrl-d") await sendActiveShellEof();
+    else if (key === "ctrl-l") await clearActiveShell();
+    else if (key === "paste") await pasteIntoActiveShell();
+    focusShellTerminalInput();
     return;
   }
 
@@ -9821,6 +10482,7 @@ document.addEventListener("click", async (e) => {
     });
     state.shellChunksById.delete(closingId);
     state.shellSeqById.delete(closingId);
+    state.shellCompletions = null;
     state.shells = state.shells.filter((s) => s.id !== closingId);
     state.activeShellId = state.shells[0]?.id || "";
     patchRightPane();
@@ -10291,7 +10953,7 @@ document.addEventListener("input", async (e) => {
     syncCodeEditorPresentation(e.target);
     syncCodeEditorDirtyCrumb();
   } else if (e.target.id === "shell-cmd-input") {
-    state.shellCmdDraft = e.target.value;
+    syncShellDraftFromElement(e.target);
   } else if (e.target.id === "wb-create-input") {
     state.filesCreateDraft = e.target.value;
     if (state.filesCreateError) {
@@ -10377,27 +11039,85 @@ document.addEventListener("keydown", (e) => {
     }
   }
   if (e.target.id === "shell-cmd-input") {
-    if (e.key === "ArrowUp" && state.shellHistory.length > 0) {
+    if (e.key === "Tab" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
       e.preventDefault();
-      state.shellHistoryIdx = Math.min(state.shellHistory.length - 1, state.shellHistoryIdx + 1);
-      const val = state.shellHistory[state.shellHistory.length - 1 - state.shellHistoryIdx] || "";
-      state.shellCmdDraft = val;
-      e.target.value = val;
+      void handleActiveShellTabComplete();
+      return;
+    }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      if (state.shellCompletions) {
+        state.shellCompletions = null;
+        patchShellLiveLineOnly();
+      } else {
+        setShellDraftAndCaret("", 0);
+      }
+      return;
+    }
+    if (e.key === "Enter" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      void submitActiveShellCommand();
+      return;
+    }
+    if (e.key === "ArrowUp") {
+      e.preventDefault();
+      navigateShellHistory(-1);
       return;
     }
     if (e.key === "ArrowDown") {
       e.preventDefault();
-      if (state.shellHistoryIdx <= 0) {
-        state.shellHistoryIdx = -1;
-        state.shellCmdDraft = "";
-        e.target.value = "";
-      } else {
-        state.shellHistoryIdx -= 1;
-        const val = state.shellHistory[state.shellHistory.length - 1 - state.shellHistoryIdx] || "";
-        state.shellCmdDraft = val;
-        e.target.value = val;
-      }
+      navigateShellHistory(1);
       return;
+    }
+    if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+      const low = e.key.toLowerCase();
+      if (low === "c") {
+        const sel = String(window.getSelection?.()?.toString() || "");
+        if (!sel) {
+          e.preventDefault();
+          void interruptActiveShell();
+        }
+        return;
+      }
+      if (low === "l") {
+        e.preventDefault();
+        void clearActiveShell();
+        return;
+      }
+      if (low === "d") {
+        const draft = String(state.shellCmdDraft || "");
+        const pos = Number(state.shellCursorPos) || 0;
+        if (draft.length === 0) {
+          e.preventDefault();
+          void sendActiveShellEof();
+        } else if (pos < draft.length) {
+          e.preventDefault();
+          setShellDraftAndCaret(draft.slice(0, pos) + draft.slice(pos + 1), pos);
+        }
+        return;
+      }
+      if (low === "u") {
+        e.preventDefault();
+        const draft = String(state.shellCmdDraft || "");
+        const pos = Number(state.shellCursorPos) || 0;
+        setShellDraftAndCaret(draft.slice(pos), 0);
+        return;
+      }
+      if (low === "k") {
+        e.preventDefault();
+        const draft = String(state.shellCmdDraft || "");
+        const pos = Number(state.shellCursorPos) || 0;
+        setShellDraftAndCaret(draft.slice(0, pos), pos);
+        return;
+      }
+      if (low === "w") {
+        e.preventDefault();
+        const draft = String(state.shellCmdDraft || "");
+        const pos = Number(state.shellCursorPos) || 0;
+        const left = draft.slice(0, pos).replace(/\S+\s*$/, "");
+        setShellDraftAndCaret(left + draft.slice(pos), left.length);
+        return;
+      }
     }
   }
   if (
@@ -10619,27 +11339,6 @@ document.addEventListener("submit", async (e) => {
   if (e.target.id === "wb-create-form") {
     e.preventDefault();
     await submitWorkspaceCreate();
-    return;
-  }
-
-  if (e.target.id === "shell-input-form" && state.activeShellId) {
-    e.preventDefault();
-    const cmd = String(state.shellCmdDraft || "").trim();
-    if (!cmd) return;
-    state.shellHistory.push(cmd);
-    if (state.shellHistory.length > 80) state.shellHistory.shift();
-    state.shellHistoryIdx = -1;
-    state.shellCmdDraft = "";
-    const inp = document.getElementById("shell-cmd-input");
-    if (inp) inp.value = "";
-    const res = await apiFetch("/api/ui/shell/input", {
-      method: "POST",
-      body: JSON.stringify({ id: state.activeShellId, data: cmd }),
-    });
-    if (!res.ok) {
-      pushToast(res.data?.error || "Shell error", true);
-    }
-    await fetchShellOutput(state.activeShellId);
     return;
   }
 
