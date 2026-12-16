@@ -1587,3 +1587,125 @@ test("Group Picker 2-column modal keeps online peers with engines: [] and preser
   assert.ok(html.includes('value="dev-mac::claude"') && html.includes("checked"), "Active Mac device checkbox must reflect preserved selection");
   assert.ok(!html.includes('value="dev-win::codex"'), "Right column must show ONLY the active device's AI engines");
 });
+
+test("Cross-device room members never inherit host room.cwd or allowedRoots during join or remote dispatch", async (t) => {
+  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "lmcp-gm-remcwd-"));
+  const dbFile = path.join(tmpRoot, "ui-cache.sqlite");
+  const repoDir = path.join(tmpRoot, "host-win-root");
+  mkdirSync(repoDir, { recursive: true });
+
+  const localDispatches = [];
+  const remoteCalls = [];
+  let uiDb = null;
+  let service = null;
+  let hub = null;
+
+  t.after(async () => {
+    try { service?.close?.(); } catch {}
+    try { uiDb?.close?.(); } catch {}
+    try { await hub?.close?.(); } catch {}
+    rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  const config = createRuntimeConfig({
+    cwd: repoDir,
+    env: { SECRET_KEY: "gm-remote-cwd-secret", LOCAL_CONTROL_ROOTS: repoDir, ALLOW_AGENTS: "1" },
+  });
+  const peerStore = createPeerStore({ config, artifactDir: tmpRoot, allowMemoryFallback: true });
+  peerStore.upsertPeer({
+    deviceId: "mac_remote_01",
+    alias: "MacStudio",
+    platform: "darwin",
+    permission: "full",
+    outboundToken: "lmcp_pt_remote_cwd",
+  });
+  const peerGateway = {
+    async callTool(name, args) {
+      remoteCalls.push({ name, args });
+      return {
+        isError: false,
+        structuredContent: {
+          task: {
+            taskId: `rem_tsk_${remoteCalls.length}`,
+            engine: args.engine || "claude",
+            sessionId: `rem-sess-${remoteCalls.length}`,
+            status: "working",
+          },
+        },
+      };
+    },
+  };
+
+  hub = createAgentHub({
+    baseDir: path.join(tmpRoot, "hub"),
+    defaultCwd: repoDir,
+    getAllowedRoots: () => [repoDir],
+    resolveAllowedCwd: async (p) => p || repoDir,
+    providers: new Map([
+      ["codex", createMockAgentProvider("codex", (p) => { localDispatches.push(p); })],
+    ]),
+  });
+  uiDb = openUiDb(dbFile);
+  service = createRoomService({
+    uiDb,
+    config,
+    agentHub: hub,
+    peerStore,
+    peerGateway,
+    enableScheduleTimer: false,
+  });
+
+  const created = service.createRoom({ title: "Cross-OS Mesh", cwd: repoDir });
+  const mLocal = service.bindExistingSessionMember(created.room.id, {
+    alias: "win-lead",
+    engine: "codex",
+    sessionId: "11111111-2222-4333-8444-555555555555",
+    role: "master",
+  });
+  const mRemote = service.bindExistingSessionMember(created.room.id, {
+    alias: "mac-worker",
+    deviceId: "mac_remote_01",
+    engine: "claude",
+    role: "worker",
+  });
+  assert.equal(mLocal.cwd, repoDir, "local member must still inherit room.cwd");
+  assert.equal(mRemote.cwd, "", "remote member without explicit cwd must NOT inherit host room.cwd");
+
+  // 1. Remote dispatch with blank member.cwd must omit cwd (undefined) so peer uses its own default root
+  await service.postHumanMessage(created.room.id, { content: "@mac-worker check status" });
+  assert.equal(remoteCalls.length, 1);
+  assert.equal(remoteCalls[0].name, "agent_dispatch");
+  assert.equal(remoteCalls[0].args.device, "mac_remote_01");
+  assert.equal(remoteCalls[0].args.cwd, undefined);
+
+  // 2. Explicit remote cwd must still be forwarded intact
+  service.updateMember(created.room.id, mRemote.id, { cwd: "/Users/remote/project" });
+  await service.postHumanMessage(created.room.id, { content: "@mac-worker check project" });
+  assert.equal(remoteCalls.length, 2);
+  assert.equal(remoteCalls[1].args.cwd, "/Users/remote/project");
+
+  // 3. Bot template without sandboxRoot must also isolate remote vs local cwd
+  const tpl = service.upsertTemplate({
+    name: "Cross-OS Worker",
+    engine: "codex",
+    sandboxRoot: "",
+  });
+  const mRemoteTpl = await service.addMemberFromTemplate(created.room.id, {
+    templateId: tpl.id,
+    alias: "mac-tpl",
+    deviceId: "mac_remote_01",
+    instantiateNow: true,
+  });
+  assert.equal(mRemoteTpl.cwd, "", "remote template member must NOT inherit host room.cwd or allowedRoots");
+  assert.equal(remoteCalls.length, 3);
+  assert.equal(remoteCalls[2].args.cwd, undefined);
+
+  const mLocalTpl = await service.addMemberFromTemplate(created.room.id, {
+    templateId: tpl.id,
+    alias: "win-tpl",
+    instantiateNow: true,
+  });
+  assert.equal(mLocalTpl.cwd, repoDir, "local template member must still fall back to host room.cwd");
+  assert.equal(localDispatches.length, 1);
+  assert.equal(localDispatches[0].cwd, repoDir);
+});

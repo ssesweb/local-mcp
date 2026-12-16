@@ -289,6 +289,7 @@ export function createRoomService({
       sessionKey = `${engine}:${sessionId}`;
     }
     const deviceId = String(input.deviceId || self.deviceId).trim() || self.deviceId;
+    const isRemoteMember = Boolean(deviceId && deviceId !== self.deviceId);
     const deviceLabel = resolveDeviceLabel(deviceId, input.deviceLabel || "");
     const existingMembers = repo.listMembers(room.id);
     const shouldBeMaster = Boolean(input.setAsMaster || input.role === "master" || (!room.masterMemberId && existingMembers.length === 0));
@@ -307,7 +308,7 @@ export function createRoomService({
       sessionId,
       sessionKey,
       model: String(input.model || "").trim(),
-      cwd: String(input.cwd || room.cwd || "").trim(),
+      cwd: String(input.cwd || (isRemoteMember ? "" : room.cwd) || "").trim(),
       status: String(input.status || "ready"),
       policyAcked: true,
       restrictedSandbox: Boolean(input.restrictedSandbox),
@@ -331,11 +332,14 @@ export function createRoomService({
 
     const self = getSelfDeviceInfo();
     const deviceId = String(input.deviceId || self.deviceId).trim() || self.deviceId;
+    const isRemoteMember = Boolean(deviceId && deviceId !== self.deviceId);
     const deviceLabel = resolveDeviceLabel(deviceId, input.deviceLabel || "");
     const existingMembers = repo.listMembers(room.id);
     const shouldBeMaster = Boolean(input.setAsMaster || input.role === "master" || (!room.masterMemberId && existingMembers.length === 0));
     const role = shouldBeMaster ? "master" : input.role === "arbiter" ? "arbiter" : "worker";
-    const effectiveCwd = String(input.cwd || tpl.sandboxRoot || room.cwd || config?.state?.allowedRoots?.[0] || "").trim();
+    const effectiveCwd = isRemoteMember
+      ? String(input.cwd || tpl.sandboxRoot || "").trim()
+      : String(input.cwd || tpl.sandboxRoot || room.cwd || config?.state?.allowedRoots?.[0] || "").trim();
     const sandboxRoots = [
       ...(tpl.sandboxRoot ? [tpl.sandboxRoot] : []),
       ...(Array.isArray(tpl.mountBoundaries) ? tpl.mountBoundaries : []),
@@ -487,7 +491,9 @@ export function createRoomService({
   }) {
     const self = getSelfDeviceInfo();
     const isRemote = Boolean(member.deviceId && member.deviceId !== self.deviceId && peerGateway);
-    const effectiveCwd = member.cwd || room.cwd || config?.state?.allowedRoots?.[0] || process.cwd();
+    const effectiveCwd = isRemote
+      ? String(member.cwd || "").trim()
+      : member.cwd || room.cwd || config?.state?.allowedRoots?.[0] || process.cwd();
     const hasSession = Boolean(member.sessionId && !forceNewSession);
     const targetArg = hasSession
       ? member.sessionKey || `${member.engine}:${member.sessionId}`
