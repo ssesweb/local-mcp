@@ -3307,3 +3307,182 @@ test("Windows fast-swap updater detaches CWD to tempDir so installDir is never s
   assert.ok(stopFnSrc.includes("'localmcp-tsfunnel'"), "Fallback list must include localmcp-tsfunnel");
   assert.ok(stopFnSrc.includes("'ssh'"), "Fallback list must include ssh");
 });
+
+test("reused downloaded archive resets verifying state cleanly when pre-staging fails and allows subsequent retry", async (t) => {
+  const dir = await temporary(t);
+  const zipPayload = buildRawTestZipBuffer([
+    { name: "LocalMCP-portable/LocalMCP.exe", data: "MZ-fake-exe" },
+    { name: "LocalMCP-portable/resources/app/desktop/main.cjs", data: "// main" },
+  ]);
+  const zipSha = createHash("sha256").update(zipPayload).digest("hex");
+  const assetName = "LocalMCP-9.9.8-win-x64-portable.zip";
+
+  let zipGetCount = 0;
+  let srvOrigin = "";
+  const srv = createHttpServer((req, res) => {
+    if (req.url === "/SHA256SUMS.txt") {
+      res.writeHead(200, { "content-type": "text/plain" });
+      return res.end(`${zipSha}  ${assetName}\n`);
+    }
+    if (req.url === `/${assetName}`) {
+      if (req.method === "HEAD") {
+        return res.writeHead(200, { "content-length": String(zipPayload.length) }).end();
+      }
+      zipGetCount += 1;
+      return res.writeHead(200, {
+        "content-type": "application/zip",
+        "content-length": String(zipPayload.length),
+      }).end(zipPayload);
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    srv.closeAllConnections?.();
+    srv.close();
+  });
+  srvOrigin = `http://127.0.0.1:${srv.address().port}`;
+
+  let prestageCalls = 0;
+  const rtDir = path.join(dir, "rt-data");
+  const mgr = new RuntimeManager(root, {
+    dataDir: rtDir,
+    isBundled: true,
+    mode: "installed",
+    allowLoopbackPatchForTests: true,
+    enableWinPrestage: true,
+    enableMacPrestage: false,
+    winInstallDir: path.join(dir, "install"),
+    prestageWinZipFn: async ({ stageDir }) => {
+      prestageCalls += 1;
+      assert.equal(mgr.updateInfo.verifying, true, "verifying must be true while pre-staging");
+      if (prestageCalls <= 2) {
+        throw new Error("win_pre_swap_smoke_failed: staged --smoke-test timed out");
+      }
+      await mkdir(path.join(stageDir, "resources", "app", "desktop"), { recursive: true });
+      await writeFile(path.join(stageDir, "LocalMCP.exe"), "MZ-staged");
+      await writeFile(path.join(stageDir, "resources", "app", "desktop", "main.cjs"), "// staged");
+      return {
+        ok: true,
+        stageDir,
+        stagedRoot: stageDir,
+        stagedExePath: path.join(stageDir, "LocalMCP.exe"),
+      };
+    },
+  });
+  mgr.getTrustedReleaseHostRegex = () => /^http:\/\/127\.0\.0\.1:\d+\//;
+  mgr.updateInfo = {
+    ...mgr.updateInfo,
+    hasUpdate: true,
+    latestVersion: "9.9.8",
+    updateMode: "full",
+    expectedBytes: zipPayload.length,
+    downloadUrl: `${srvOrigin}/${assetName}`,
+    checksumsUrl: `${srvOrigin}/SHA256SUMS.txt`,
+    sha256Map: { [assetName]: zipSha },
+  };
+
+  const cachedZipPath = path.join(mgr.downloadsDir, assetName);
+  const verifiedPath = `${cachedZipPath}.verified.json`;
+  try {
+    // 1. Fresh download fails during pre-staging
+    await assert.rejects(() => mgr.downloadAndPrepareUpdate({ force: true }), /win_pre_swap_smoke_failed/);
+    assert.equal(zipGetCount, 1);
+    assert.equal(mgr.updateInfo.verifying, false);
+    assert.equal(mgr.updateInfo.downloading, false);
+    assert.equal(mgr.updateInfo.readyToApply, false);
+    assert.equal(existsSync(cachedZipPath), true);
+    assert.equal(existsSync(verifiedPath), false);
+
+    // 2. Reusing cached zip fails during pre-staging; must still enter catch block and reset verifying
+    await assert.rejects(() => mgr.downloadAndPrepareUpdate({ force: true }), /win_pre_swap_smoke_failed/);
+    assert.equal(zipGetCount, 1, "second attempt must reuse cached zip without re-downloading");
+    assert.equal(mgr.updateInfo.verifying, false, "verifying must reset to false after reused-archive failure");
+    assert.equal(mgr.updateInfo.downloading, false);
+    assert.equal(mgr.updateInfo.readyToApply, false);
+    assert.ok(mgr.updateInfo.error.includes("win_pre_swap_smoke_failed"));
+    assert.equal(existsSync(verifiedPath), false);
+
+    const logContent = await readFile(mgr.mainLogPath, "utf8");
+    const matches = logContent.match(/Update prepare\/verify failed: win_pre_swap_smoke_failed/g) || [];
+    assert.ok(matches.length >= 2, `expected at least 2 logged failures, got ${matches.length}`);
+
+    // 3. Subsequent retry is not deadlocked by stale verifying=true and succeeds reusing the cached zip
+    const okRes = await mgr.downloadAndPrepareUpdate({ force: true });
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.reused, true);
+    assert.equal(zipGetCount, 1);
+    assert.equal(mgr.updateInfo.verifying, false);
+    assert.equal(mgr.updateInfo.readyToApply, true);
+    assert.equal(mgr.updateInfo.error, "");
+  } finally {
+    await mgr.dispose();
+  }
+});
+
+test("ensureAppDeltaPrestaged prefers bundled Electron process.execPath over host system Node binary", async (t) => {
+  const dir = await temporary(t);
+  const fakeNodePath = path.join(dir, "fake-node-22.exe");
+  const dummyZip = path.join(dir, "LocalMCP-9.9.9-app.zip");
+  await writeFile(fakeNodePath, "fake-node-22");
+  await writeFile(dummyZip, "dummy-delta-zip");
+
+  let receivedNodeBinary = "";
+  const mgr = new RuntimeManager(root, {
+    dataDir: path.join(dir, "rt-bundled"),
+    isBundled: true,
+    mode: "installed",
+    enableAppDeltaPrestage: true,
+    prestageAppDeltaFn: async ({ stageDir, nodeBinary }) => {
+      receivedNodeBinary = nodeBinary;
+      await mkdir(path.join(stageDir, "desktop"), { recursive: true });
+      await mkdir(path.join(stageDir, "src"), { recursive: true });
+      await writeFile(path.join(stageDir, "package.json"), JSON.stringify({ version: "9.9.9" }));
+      await writeFile(path.join(stageDir, "desktop", "main.cjs"), "// delta");
+      await writeFile(path.join(stageDir, "src", "server.js"), "// srv");
+      return { ok: true, stageDir, stagedAppDir: stageDir };
+    },
+  });
+  const devMgr = new RuntimeManager(root, {
+    dataDir: path.join(dir, "rt-dev"),
+    isBundled: false,
+    mode: "dev",
+  });
+
+  const prevElectronDesc = Object.getOwnPropertyDescriptor(process.versions, "electron");
+  try {
+    mgr.nodeBinary = fakeNodePath;
+    assert.equal(
+      mgr.resolveSmokeNodeBinary({ electronVersion: "45.6.0", execPath: "/mock/LocalMCP.exe" }),
+      "/mock/LocalMCP.exe"
+    );
+
+    devMgr.nodeBinary = fakeNodePath;
+    assert.equal(
+      devMgr.resolveSmokeNodeBinary({ electronVersion: "45.6.0", execPath: "/mock/Electron.exe" }),
+      fakeNodePath
+    );
+    devMgr.nodeBinary = path.join(dir, "missing-node.exe");
+    assert.equal(
+      devMgr.resolveSmokeNodeBinary({ electronVersion: "45.6.0", execPath: "/mock/Electron.exe" }),
+      "/mock/Electron.exe"
+    );
+
+    Object.defineProperty(process.versions, "electron", { value: "45.6.0", configurable: true });
+    const stagedDir = await mgr.ensureAppDeltaPrestaged({
+      zipPath: dummyZip,
+      version: "9.9.9",
+    });
+    assert.ok(stagedDir);
+    assert.equal(receivedNodeBinary, process.execPath);
+    assert.notEqual(receivedNodeBinary, fakeNodePath);
+  } finally {
+    if (prevElectronDesc) {
+      Object.defineProperty(process.versions, "electron", prevElectronDesc);
+    } else {
+      delete process.versions.electron;
+    }
+    await mgr.dispose();
+    await devMgr.dispose();
+  }
+});

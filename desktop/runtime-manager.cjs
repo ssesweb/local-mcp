@@ -1455,6 +1455,18 @@ class RuntimeManager extends EventEmitter {
     return { stagedRoot, stagedExePath };
   }
 
+  resolveSmokeNodeBinary({
+    electronVersion = process.versions.electron,
+    execPath = process.execPath,
+  } = {}) {
+    const useElectronAsNode =
+      Boolean(electronVersion) && (this.isBundled || !fs.existsSync(this.nodeBinary));
+    if (useElectronAsNode && execPath) {
+      return execPath;
+    }
+    return this.nodeBinary || execPath || process.execPath;
+  }
+
   async ensureAppDeltaPrestaged({
     zipPath,
     verifiedPath = `${zipPath}.verified.json`,
@@ -1481,7 +1493,7 @@ class RuntimeManager extends EventEmitter {
       zipPath,
       stageDir,
       platform: process.platform,
-      nodeBinary: this.nodeBinary || process.execPath,
+      nodeBinary: this.resolveSmokeNodeBinary(),
       runSmokeCheck: true,
       signal,
     });
@@ -2813,136 +2825,136 @@ class RuntimeManager extends EventEmitter {
       return Number.isFinite(n) && n > 0 ? n : 0;
     };
 
-    if (fs.existsSync(destPath)) {
-      let destSize = 0;
-      try {
-        destSize = fs.statSync(destPath).size;
-      } catch {
-        destSize = 0;
-      }
-      let knownTotal =
-        this.updateInfo.updateMode === "full" && Number(this.updateInfo.expectedBytes) > 0
-          ? Number(this.updateInfo.expectedBytes)
-          : 0;
-      if (!knownTotal) {
-        const meta = readPartMeta();
-        if (meta && meta.url === rawUrl && Number(meta.totalBytes) > 0) {
-          knownTotal = Number(meta.totalBytes);
-        }
-      }
-      if (!knownTotal && destSize > 0) {
-        knownTotal = await this.fetchContentLengthHead(rawUrl, 3500, sessionAbortCtrl.signal);
-        if (!isSessionActive()) {
-          return { ok: false, cancelled: true };
-        }
-      }
-      if (destSize > 0 && knownTotal > 0 && destSize === knownTotal) {
-        if (
-          !updateSessionInfo({
-            downloading: false,
-            verifying: true,
-            retrying: false,
-            error: "",
-          })
-        ) {
-          return { ok: false, cancelled: true };
-        }
-        this.emitState();
-        const expectedSha = await this.resolveExpectedSha256(
-          baseName,
-          this.updateInfo,
-          sessionAbortCtrl.signal
-        );
-        if (!isSessionActive()) {
-          return { ok: false, cancelled: true };
-        }
-        const actualSha = await this.computeFileSha256(destPath);
-        if (!isSessionActive()) {
-          return { ok: false, cancelled: true };
-        }
-        if (!expectedSha || !/^[0-9a-f]{64}$/i.test(expectedSha)) {
-          fs.rmSync(destPath, { force: true });
-          fs.rmSync(verifiedPath, { force: true });
-          fs.rmSync(partPath, { force: true });
-          fs.rmSync(metaPath, { force: true });
-          if (updateSessionInfo({ verifying: false })) {
-            this.emitState();
-          }
-          throw new Error("未能获取官方 SHA-256 校验摘要，已拒绝复用未校验安装包");
-        }
-        if (actualSha !== expectedSha) {
-          fs.rmSync(destPath, { force: true });
-          fs.rmSync(verifiedPath, { force: true });
-          fs.rmSync(partPath, { force: true });
-          fs.rmSync(metaPath, { force: true });
-          if (updateSessionInfo({ verifying: false })) {
-            this.emitState();
-          }
-        } else {
-          fs.rmSync(partPath, { force: true });
-          fs.rmSync(metaPath, { force: true });
-          return await this._finalizePreparedArchive({
-            useHotDelta,
-            activeUpdateMode,
-            ext,
-            destPath,
-            verifiedPath,
-            rawUrl,
-            bytes: destSize,
-            actualSha,
-            knownTotal,
-            reused: true,
-            sessionAbortCtrl,
-            isSessionActive,
-            updateSessionInfo,
-          });
-        }
-      }
-    }
-
-    if (!isSessionActive()) {
-      return { ok: false, cancelled: true };
-    }
-
-    const initialMeta = readPartMeta();
-    const initialMetaMatches = !initialMeta?.url || initialMeta.url === rawUrl;
-    const initialPartSize = initialMetaMatches && fs.existsSync(partPath) ? fs.statSync(partPath).size : 0;
-    const initialTotal =
-      (initialMetaMatches ? Number(initialMeta?.totalBytes) : 0) ||
-      (this.updateInfo.updateMode === "full" ? Number(this.updateInfo.expectedBytes) || 0 : 0);
-    const initialPct =
-      initialTotal > 0 && initialPartSize > 0
-        ? Math.min(99, Math.floor((initialPartSize / initialTotal) * 100))
-        : 0;
-
-    if (
-      !updateSessionInfo({
-        updateMode: activeUpdateMode,
-        expectedBytes: initialTotal,
-        downloading: true,
-        retrying: false,
-        verifying: false,
-        downloadProgress: initialPct,
-        downloadedBytes: initialPartSize,
-        totalBytes: initialTotal,
-        error: "",
-      })
-    ) {
-      return { ok: false, cancelled: true };
-    }
-    this.emitState();
-
-    const retryDelays = Array.isArray(this.downloadRetryDelaysMs)
-      ? this.downloadRetryDelaysMs
-      : [1000, 2000, 4000, 6000, 8000];
-    const stallTimeoutMs = this.downloadStallTimeoutMs || 25000;
-
-    let knownTotal = initialTotal;
-    let lastError = null;
-    let completed = false;
-    let attemptsUsed = 0;
-
     try {
+      if (fs.existsSync(destPath)) {
+        let destSize = 0;
+        try {
+          destSize = fs.statSync(destPath).size;
+        } catch {
+          destSize = 0;
+        }
+        let knownTotal =
+          this.updateInfo.updateMode === "full" && Number(this.updateInfo.expectedBytes) > 0
+            ? Number(this.updateInfo.expectedBytes)
+            : 0;
+        if (!knownTotal) {
+          const meta = readPartMeta();
+          if (meta && meta.url === rawUrl && Number(meta.totalBytes) > 0) {
+            knownTotal = Number(meta.totalBytes);
+          }
+        }
+        if (!knownTotal && destSize > 0) {
+          knownTotal = await this.fetchContentLengthHead(rawUrl, 3500, sessionAbortCtrl.signal);
+          if (!isSessionActive()) {
+            return { ok: false, cancelled: true };
+          }
+        }
+        if (destSize > 0 && knownTotal > 0 && destSize === knownTotal) {
+          if (
+            !updateSessionInfo({
+              downloading: false,
+              verifying: true,
+              retrying: false,
+              error: "",
+            })
+          ) {
+            return { ok: false, cancelled: true };
+          }
+          this.emitState();
+          const expectedSha = await this.resolveExpectedSha256(
+            baseName,
+            this.updateInfo,
+            sessionAbortCtrl.signal
+          );
+          if (!isSessionActive()) {
+            return { ok: false, cancelled: true };
+          }
+          const actualSha = await this.computeFileSha256(destPath);
+          if (!isSessionActive()) {
+            return { ok: false, cancelled: true };
+          }
+          if (!expectedSha || !/^[0-9a-f]{64}$/i.test(expectedSha)) {
+            fs.rmSync(destPath, { force: true });
+            fs.rmSync(verifiedPath, { force: true });
+            fs.rmSync(partPath, { force: true });
+            fs.rmSync(metaPath, { force: true });
+            if (updateSessionInfo({ verifying: false })) {
+              this.emitState();
+            }
+            throw new Error("未能获取官方 SHA-256 校验摘要，已拒绝复用未校验安装包");
+          }
+          if (actualSha !== expectedSha) {
+            fs.rmSync(destPath, { force: true });
+            fs.rmSync(verifiedPath, { force: true });
+            fs.rmSync(partPath, { force: true });
+            fs.rmSync(metaPath, { force: true });
+            if (updateSessionInfo({ verifying: false })) {
+              this.emitState();
+            }
+          } else {
+            fs.rmSync(partPath, { force: true });
+            fs.rmSync(metaPath, { force: true });
+            return await this._finalizePreparedArchive({
+              useHotDelta,
+              activeUpdateMode,
+              ext,
+              destPath,
+              verifiedPath,
+              rawUrl,
+              bytes: destSize,
+              actualSha,
+              knownTotal,
+              reused: true,
+              sessionAbortCtrl,
+              isSessionActive,
+              updateSessionInfo,
+            });
+          }
+        }
+      }
+
+      if (!isSessionActive()) {
+        return { ok: false, cancelled: true };
+      }
+
+      const initialMeta = readPartMeta();
+      const initialMetaMatches = !initialMeta?.url || initialMeta.url === rawUrl;
+      const initialPartSize = initialMetaMatches && fs.existsSync(partPath) ? fs.statSync(partPath).size : 0;
+      const initialTotal =
+        (initialMetaMatches ? Number(initialMeta?.totalBytes) : 0) ||
+        (this.updateInfo.updateMode === "full" ? Number(this.updateInfo.expectedBytes) || 0 : 0);
+      const initialPct =
+        initialTotal > 0 && initialPartSize > 0
+          ? Math.min(99, Math.floor((initialPartSize / initialTotal) * 100))
+          : 0;
+
+      if (
+        !updateSessionInfo({
+          updateMode: activeUpdateMode,
+          expectedBytes: initialTotal,
+          downloading: true,
+          retrying: false,
+          verifying: false,
+          downloadProgress: initialPct,
+          downloadedBytes: initialPartSize,
+          totalBytes: initialTotal,
+          error: "",
+        })
+      ) {
+        return { ok: false, cancelled: true };
+      }
+      this.emitState();
+
+      const retryDelays = Array.isArray(this.downloadRetryDelaysMs)
+        ? this.downloadRetryDelaysMs
+        : [1000, 2000, 4000, 6000, 8000];
+      const stallTimeoutMs = this.downloadStallTimeoutMs || 25000;
+
+      let knownTotal = initialTotal;
+      let lastError = null;
+      let completed = false;
+      let attemptsUsed = 0;
+
       for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
         if (!isSessionActive()) {
           return { ok: false, cancelled: true };
