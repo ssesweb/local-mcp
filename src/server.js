@@ -20,6 +20,7 @@ import { createPeerMcpGateway } from "./peers/mcp-gateway.js";
 import { createToolRegistry } from "./tools/registry.js";
 import { createLanDiscovery } from "./peers/lan-discovery.js";
 import { createPeerStore } from "./peers/store.js";
+import { handleWebPlannerRequest, handleWebPlannerUpgrade } from "./bridge/web-planner/http.js";
 
 const config = createRuntimeConfig();
 const audit = createAuditLogger({ auditDir: config.state.auditDir });
@@ -585,12 +586,13 @@ async function route(req, res) {
     config.reload();
   }
   const { mcpPath, port, quickTunnel } = config.state;
+  const isWebPlannerRoute = url.pathname.startsWith("/api/web-planner/");
   if (config.state.connectionMode === "local") {
     const allowAuthedDesktopEmbed = isEmbeddableUiOrAssetPath(url.pathname) && hasVerifiedOwnerUiBearer(req);
     if (
       !auth.isDirectLoopback(req) ||
       !auth.isLoopbackHostHeader(req) ||
-      (!allowAuthedDesktopEmbed && auth.hasCrossSiteWebOrigin(req))
+      (!allowAuthedDesktopEmbed && !isWebPlannerRoute && auth.hasCrossSiteWebOrigin(req))
     ) {
       return res.writeHead(403).end();
     }
@@ -607,11 +609,14 @@ async function route(req, res) {
         isTrustedMobileOrigin(req.headers.origin) ||
         Boolean(auth.extractBearerToken?.(req)));
     const isAuthedDesktopEmbedUi = isEmbeddableUiOrAssetPath(url.pathname) && hasVerifiedOwnerUiBearer(req);
+    const isWebPlannerLoopbackRequest =
+      isWebPlannerRoute && auth.isDirectLoopback(req) && auth.isLoopbackHostHeader(req);
     if (
       auth.isDirectLoopback(req) &&
       String(req.headers["sec-fetch-site"] || "").trim().toLowerCase() === "cross-site" &&
       !isMobileUiCrossOriginRequest &&
-      !isAuthedDesktopEmbedUi
+      !isAuthedDesktopEmbedUi &&
+      !isWebPlannerLoopbackRequest
     ) {
       return sendJson(res, 403, { error: "Invalid origin" });
     }
@@ -644,6 +649,10 @@ async function route(req, res) {
         return sendJson(res, 403, { error: "Invalid origin" });
       }
     }
+  }
+
+  if (url.pathname.startsWith("/api/web-planner/")) {
+    if (await handleWebPlannerRequest(req, res, url, { auth })) return;
   }
 
   if (url.pathname.startsWith("/__local_admin/")) {
@@ -941,6 +950,10 @@ httpServer.on("upgrade", (req, socket, head) => {
       }
     }
     peerGateway.handleInboundUpgrade(req, socket, head, url);
+    return;
+  }
+  if (url.pathname === "/api/web-planner/ws") {
+    handleWebPlannerUpgrade(req, socket, head, url, { auth });
     return;
   }
   if (url.pathname === "/api/ui/ws" || /^\/api\/peers\/[^/]+\/ui\/ws$/.test(url.pathname)) {

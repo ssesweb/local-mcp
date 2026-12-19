@@ -86,6 +86,19 @@ extension/
   src/popup.html + src/popup.js     # 配对输入与连接状态
 ```
 
+### 已挂载的 LocalMCP 路由（`src/server.js` → `src/bridge/web-planner/http.js`）
+
+| 路由 | 说明 |
+| --- | --- |
+| `POST /api/web-planner/pair/issue` | 本机 UI 申请 6 位一次性配对码（5 分钟有效） |
+| `POST /api/web-planner/pair/redeem` | 扩展 popup 用 `{ code }` 换 256-bit token |
+| `GET /api/web-planner/pair/verify?token=…` | 校验 token 是否有效 |
+| `GET /api/web-planner/status` | `{ protocol, connections }` 状态 |
+| `WS /api/web-planner/ws?token=…` | 扩展回环 WebSocket（hello / ping-pong） |
+
+以上全部仅接受直连回环（`isDirectLoopback` + `isLoopbackHostHeader`），
+并额外允许 `chrome-extension://` 的 Origin；其他跨站网页请求 403。
+
 ## 4. 状态机
 
 ```
@@ -109,7 +122,7 @@ executing --delegate_result--> awaiting_plan
 
 ## 6. 待办（下一步）
 
-- `src/server.js` 挂 `/api/web-planner/*` 路由与 `/api/web-planner/ws` upgrade。
-- 扩展与 LocalMCP 的配对 UI（6 位码）与连接握手。
+- LocalMCP 设置页的配对 UI（显示 6 位码与剩余时间）。
+- 扩展 background 的 pair/redeem 请求与连接状态联动。
 - `agent_dispatch` 真实调用、轮次预算与急停。
 - Tabbit CLI 全链路 E2E（本轮已覆盖协议文案，不跑在 CI 中）。

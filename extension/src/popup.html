@@ -15,8 +15,9 @@
   <body>
     <strong>LocalMCP Web Planner</strong>
     <label>LocalMCP 地址 <input id="endpoint" type="url" value="http://127.0.0.1:20549" /></label>
-    <label>配对令牌 <input id="token" type="password" autocomplete="off" /></label>
-    <button id="connect" type="button">连接</button>
+    <label>配对码（6 位） <input id="code" inputmode="numeric" maxlength="6" autocomplete="off" /></label>
+    <button id="pair" type="button">兑换配对码并连接</button>
+    <button id="connect" type="button">重新连接</button>
     <button id="disconnect" type="button">断开</button>
     <div id="status">未连接</div>
     <script src="popup.js"></script>
