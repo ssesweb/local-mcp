@@ -1,0 +1,245 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+const BACKGROUND_SOURCE = readFileSync(
+  path.join(REPO_ROOT, "extension", "src", "background.js"),
+  "utf8"
+);
+
+class FakeWebSocket {
+  constructor(url) {
+    this.url = url;
+    this.readyState = 0;
+    this.listeners = new Map();
+    FakeWebSocket.instances.push(this);
+  }
+
+  addEventListener(type, fn) {
+    if (!this.listeners.has(type)) this.listeners.set(type, []);
+    this.listeners.get(type).push(fn);
+  }
+
+  emit(type, event = {}) {
+    if (type === "open") this.readyState = 1;
+    if (type === "close") this.readyState = 3;
+    for (const fn of this.listeners.get(type) || []) fn(event);
+  }
+
+  close() {
+    if (this.readyState === 3) return;
+    this.readyState = 3;
+    for (const fn of this.listeners.get("close") || []) fn({});
+  }
+}
+FakeWebSocket.instances = [];
+
+async function flush() {
+  for (let i = 0; i < 5; i += 1) await Promise.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+}
+
+function createHarness({
+  storage = {},
+  fetchImpl = async () => {
+    throw new Error("unexpected fetch");
+  },
+} = {}) {
+  FakeWebSocket.instances = [];
+  const store = { ...storage };
+  const runtimeMessages = [];
+  const timers = [];
+  let timerId = 0;
+  const listeners = { message: [], connect: [], alarm: [], installed: [], startup: [] };
+
+  const chrome = {
+    storage: {
+      local: {
+        async get(defaults) {
+          return { ...defaults, ...store };
+        },
+        async set(patch) {
+          Object.assign(store, patch);
+        },
+      },
+    },
+    runtime: {
+      onMessage: { addListener: fn => listeners.message.push(fn) },
+      onConnect: { addListener: fn => listeners.connect.push(fn) },
+      onInstalled: { addListener: fn => listeners.installed.push(fn) },
+      onStartup: { addListener: fn => listeners.startup.push(fn) },
+      sendMessage: message => {
+        runtimeMessages.push(message);
+        return Promise.resolve();
+      },
+    },
+    alarms: {
+      create: () => {},
+      onAlarm: { addListener: fn => listeners.alarm.push(fn) },
+    },
+  };
+
+  const fakeSetTimeout = (fn, ms) => {
+    timerId += 1;
+    timers.push({ id: timerId, fn, ms });
+    return timerId;
+  };
+  const fakeClearTimeout = id => {
+    const index = timers.findIndex(item => item.id === id);
+    if (index >= 0) timers.splice(index, 1);
+  };
+
+  const factory = new Function(
+    "chrome",
+    "WebSocket",
+    "fetch",
+    "setTimeout",
+    "clearTimeout",
+    `${BACKGROUND_SOURCE}\nreturn { connect, disconnect, pairWithCode, normalizeEndpoint, getStateSnapshot };`
+  );
+
+  return {
+    api: factory(chrome, FakeWebSocket, fetchImpl, fakeSetTimeout, fakeClearTimeout),
+    store,
+    runtimeMessages,
+    timers,
+    listeners,
+  };
+}
+
+test("web planner background accepts only loopback endpoints and 6-digit codes", async () => {
+  let fetchCount = 0;
+  const h = createHarness({
+    fetchImpl: async () => {
+      fetchCount += 1;
+      return { ok: false, status: 400, json: async () => ({ ok: false, error: "invalid_or_expired_code" }) };
+    },
+  });
+
+  assert.equal(h.api.normalizeEndpoint("http://127.0.0.1:20549/"), "http://127.0.0.1:20549");
+  assert.equal(h.api.normalizeEndpoint("http://localhost:20549"), "http://localhost:20549");
+  assert.equal(h.api.normalizeEndpoint("https://example.com"), "");
+  assert.equal(h.api.normalizeEndpoint("http://10.0.0.2:20549"), "");
+  assert.equal(h.api.normalizeEndpoint("not a url"), "");
+
+  assert.equal((await h.api.pairWithCode("http://127.0.0.1:20549", "12345")).error, "code_invalid");
+  assert.equal((await h.api.pairWithCode("http://10.0.0.2:20549", "123456")).error, "endpoint_invalid");
+  assert.equal(fetchCount, 0);
+
+  const failed = await h.api.pairWithCode("http://localhost:20549", "123456");
+  assert.equal(failed.ok, false);
+  assert.equal(failed.error, "invalid_or_expired_code");
+  assert.equal(fetchCount, 1);
+  assert.equal(h.store.webPlannerToken, undefined);
+});
+
+test("web planner background redeems the pairing code, stores the token and connects", async () => {
+  const calls = [];
+  const token = "a".repeat(64);
+  const h = createHarness({
+    fetchImpl: async (url, init) => {
+      calls.push({ url, init });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, token, expiresInMs: 300000 }),
+      };
+    },
+  });
+
+  const result = await h.api.pairWithCode("http://127.0.0.1:20549/", "123456");
+  assert.equal(result.ok, true);
+  assert.equal(result.phase, "connecting");
+  assert.equal(result.expiresInMs, 300000);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "http://127.0.0.1:20549/api/web-planner/pair/redeem");
+  assert.equal(calls[0].init.method, "POST");
+  assert.equal(calls[0].init.headers["content-type"], "application/json");
+  assert.deepEqual(JSON.parse(calls[0].init.body), { code: "123456" });
+  assert.equal(h.store.webPlannerEndpoint, "http://127.0.0.1:20549");
+  assert.equal(h.store.webPlannerToken, token);
+
+  const ws = FakeWebSocket.instances[0];
+  assert.ok(ws);
+  assert.equal(ws.url, `ws://127.0.0.1:20549/api/web-planner/ws?token=${token}`);
+  ws.emit("open");
+  assert.equal(h.api.getStateSnapshot().connected, true);
+  assert.ok(
+    h.runtimeMessages.some(message => message.type === "web-planner:state" && message.connected === true)
+  );
+
+  ws.emit("message", { data: JSON.stringify({ type: "hello" }) });
+  assert.ok(h.runtimeMessages.some(message => message.type === "web-planner:server-message"));
+});
+
+test("web planner background broadcasts state to ports and schedules reconnects", async () => {
+  const h = createHarness({
+    storage: { webPlannerEndpoint: "http://127.0.0.1:20549", webPlannerToken: "tok-123" },
+  });
+  await flush();
+  assert.equal(FakeWebSocket.instances.length, 1);
+  const ws = FakeWebSocket.instances[0];
+  assert.match(ws.url, /token=tok-123/);
+
+  const posted = [];
+  const port = {
+    name: "localmcp-web-planner",
+    onDisconnect: { addListener: () => {} },
+    onMessage: { addListener: () => {} },
+    postMessage: message => posted.push(message),
+  };
+  h.listeners.connect[0](port);
+  assert.ok(posted.some(message => message.type === "web-planner:state"));
+
+  ws.emit("open");
+  assert.equal(h.api.getStateSnapshot().phase, "connected");
+  ws.emit("close");
+  assert.equal(h.api.getStateSnapshot().connected, false);
+  assert.equal(h.timers.length, 1);
+  assert.equal(h.timers[0].ms, 1000);
+
+  h.timers[0].fn();
+  await flush();
+  assert.equal(FakeWebSocket.instances.length, 2);
+});
+
+test("web planner background exposes sync get-state and async pair/connect messages", async () => {
+  const h = createHarness({
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, token: "b".repeat(64), expiresInMs: 300000 }),
+    }),
+  });
+  const onMessage = h.listeners.message[0];
+
+  let state = null;
+  onMessage({ type: "web-planner:get-state" }, {}, response => {
+    state = response;
+  });
+  assert.equal(state.ok, true);
+  assert.equal(state.connected, false);
+
+  let pairReply = null;
+  const keepAlive = onMessage(
+    { type: "web-planner:pair", endpoint: "http://127.0.0.1:20549", code: "123456" },
+    {},
+    response => {
+      pairReply = response;
+    }
+  );
+  assert.equal(keepAlive, true);
+  await flush();
+  assert.equal(pairReply.ok, true);
+  assert.equal(pairReply.phase, "connecting");
+
+  let disconnectReply = null;
+  onMessage({ type: "web-planner:disconnect" }, {}, response => {
+    disconnectReply = response;
+  });
+  assert.equal(disconnectReply.ok, true);
+  assert.equal(disconnectReply.connected, false);
+});

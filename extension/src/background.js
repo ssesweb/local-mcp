@@ -1,17 +1,71 @@
 /**
- * LocalMCP Web Planner - MV3 service worker skeleton.
+ * LocalMCP Web Planner - MV3 service worker.
  *
- * Owns the loopback WebSocket to LocalMCP. Content scripts own DOM work only.
- * Storage keys are deliberately small and local to this extension.
+ * Owns pairing-code redemption, token storage and the loopback WebSocket.
+ * The popup and content scripts only talk to this worker over extension
+ * messaging; they never touch the token themselves.
  */
 
 const DEFAULT_ENDPOINT = "http://127.0.0.1:20549";
 const PORT_NAME = "localmcp-web-planner";
+const ALARM_NAME = "web-planner-reconnect";
 const STORAGE_KEYS = { endpoint: "webPlannerEndpoint", token: "webPlannerToken" };
+const MAX_RECONNECT_ATTEMPTS = 5;
 
 let socket = null;
+let phase = "disconnected"; // disconnected | connecting | connected | error
 let lastError = "";
+let reconnectAttempt = 0;
+let reconnectTimer = null;
+let manualDisconnect = false;
 const ports = new Set();
+
+function getStateSnapshot() {
+  return { connected: phase === "connected", phase, lastError, reconnectAttempt };
+}
+
+function stateMessage() {
+  return { type: "web-planner:state", ...getStateSnapshot() };
+}
+
+function sendRuntimeMessage(message) {
+  try {
+    const pending = chrome.runtime.sendMessage(message);
+    if (pending && typeof pending.catch === "function") pending.catch(() => {});
+  } catch {}
+}
+
+function broadcast(message) {
+  for (const port of ports) {
+    try {
+      port.postMessage(message);
+    } catch {}
+  }
+  sendRuntimeMessage(message);
+}
+
+function broadcastState() {
+  broadcast(stateMessage());
+}
+
+function normalizeEndpoint(raw) {
+  try {
+    const url = new URL(String(raw || "").trim());
+    if (url.protocol !== "http:") return "";
+    if (url.hostname !== "127.0.0.1" && url.hostname !== "localhost") return "";
+    return url.origin;
+  } catch {
+    return "";
+  }
+}
+
+function buildWebSocketUrl(endpoint, token) {
+  const url = new URL(endpoint);
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  url.pathname = "/api/web-planner/ws";
+  url.search = `?token=${encodeURIComponent(token)}`;
+  return url.toString();
+}
 
 async function loadSettings() {
   const stored = await chrome.storage.local.get({
@@ -24,45 +78,76 @@ async function loadSettings() {
   };
 }
 
-function buildWebSocketUrl(endpoint, token) {
-  const url = new URL(endpoint);
-  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-  url.pathname = "/api/web-planner/ws";
-  url.search = `?token=${encodeURIComponent(token)}`;
-  return url.toString();
+function clearReconnectTimer() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
 }
 
-function broadcast(message) {
-  for (const port of ports) {
-    try {
-      port.postMessage(message);
-    } catch {}
+function scheduleReconnect() {
+  if (manualDisconnect || reconnectTimer) return;
+  if (reconnectAttempt >= MAX_RECONNECT_ATTEMPTS) {
+    phase = "error";
+    lastError = "reconnect_failed";
+    broadcastState();
+    return;
   }
+  const delayMs = Math.min(30000, 1000 * 2 ** reconnectAttempt);
+  reconnectAttempt += 1;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    void connect();
+  }, delayMs);
 }
 
 async function connect() {
   const { endpoint, token } = await loadSettings();
-  if (!token) return { ok: false, error: "not_paired" };
-
-  if (socket) {
-    try {
-      socket.close();
-    } catch {}
-    socket = null;
+  if (!token) {
+    phase = "disconnected";
+    lastError = "not_paired";
+    broadcastState();
+    return { ok: false, error: "not_paired", ...getStateSnapshot() };
   }
 
+  const cleanEndpoint = normalizeEndpoint(endpoint);
+  if (!cleanEndpoint) {
+    phase = "error";
+    lastError = "endpoint_invalid";
+    broadcastState();
+    return { ok: false, error: "endpoint_invalid", ...getStateSnapshot() };
+  }
+
+  if (socket && socket.readyState <= 1) {
+    return { ok: true, ...getStateSnapshot() };
+  }
+
+  clearReconnectTimer();
+  manualDisconnect = false;
+  phase = "connecting";
+  lastError = "";
+  broadcastState();
+
+  let ws = null;
   try {
-    socket = new WebSocket(buildWebSocketUrl(endpoint, token));
+    ws = new WebSocket(buildWebSocketUrl(cleanEndpoint, token));
   } catch (error) {
+    phase = "error";
     lastError = String(error?.message || error);
-    return { ok: false, error: lastError };
+    broadcastState();
+    return { ok: false, error: lastError, ...getStateSnapshot() };
   }
+  socket = ws;
 
-  socket.addEventListener("open", () => {
+  ws.addEventListener("open", () => {
+    if (socket !== ws) return;
+    phase = "connected";
     lastError = "";
-    broadcast({ type: "web-planner:state", connected: true });
+    reconnectAttempt = 0;
+    broadcastState();
   });
-  socket.addEventListener("message", event => {
+  ws.addEventListener("message", event => {
+    if (socket !== ws) return;
     let message = null;
     try {
       message = JSON.parse(String(event.data || ""));
@@ -71,24 +156,83 @@ async function connect() {
     }
     broadcast({ type: "web-planner:server-message", message });
   });
-  socket.addEventListener("close", () => {
-    broadcast({ type: "web-planner:state", connected: false });
+  ws.addEventListener("close", () => {
+    if (socket !== ws) return;
+    socket = null;
+    phase = "disconnected";
+    broadcastState();
+    scheduleReconnect();
   });
-  socket.addEventListener("error", () => {
+  ws.addEventListener("error", () => {
+    if (socket !== ws) return;
     lastError = "socket_error";
   });
 
-  return { ok: true };
+  return { ok: true, ...getStateSnapshot() };
 }
 
 function disconnect() {
+  manualDisconnect = true;
+  clearReconnectTimer();
+  const ws = socket;
+  socket = null;
+  if (ws) {
+    try {
+      ws.close();
+    } catch {}
+  }
+  phase = "disconnected";
+  lastError = "";
+  reconnectAttempt = 0;
+  broadcastState();
+  return { ok: true, ...getStateSnapshot() };
+}
+
+async function pairWithCode(endpoint, code) {
+  const cleanEndpoint = normalizeEndpoint(endpoint);
+  if (!cleanEndpoint) return { ok: false, error: "endpoint_invalid" };
+  const cleanCode = String(code || "").trim();
+  if (!/^\d{6}$/.test(cleanCode)) return { ok: false, error: "code_invalid" };
+
+  let response = null;
+  try {
+    response = await fetch(`${cleanEndpoint}/api/web-planner/pair/redeem`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code: cleanCode }),
+      cache: "no-store",
+    });
+  } catch {
+    return { ok: false, error: "fetch_failed" };
+  }
+
+  let result = null;
+  try {
+    result = await response.json();
+  } catch {}
+  if (!response.ok || !result?.ok || !result?.token) {
+    return { ok: false, error: String(result?.error || "redeem_failed") };
+  }
+
+  await chrome.storage.local.set({
+    [STORAGE_KEYS.endpoint]: cleanEndpoint,
+    [STORAGE_KEYS.token]: String(result.token),
+  });
+
   if (socket) {
     try {
       socket.close();
     } catch {}
     socket = null;
   }
-  broadcast({ type: "web-planner:state", connected: false });
+  clearReconnectTimer();
+  reconnectAttempt = 0;
+  await connect();
+  return {
+    ok: true,
+    ...getStateSnapshot(),
+    expiresInMs: Number(result.expiresInMs) || 0,
+  };
 }
 
 chrome.runtime.onConnect.addListener(port => {
@@ -97,27 +241,51 @@ chrome.runtime.onConnect.addListener(port => {
   port.onDisconnect.addListener(() => ports.delete(port));
   port.onMessage.addListener(message => {
     if (message?.type === "web-planner:content-ready") {
-      port.postMessage({ type: "web-planner:state", connected: Boolean(socket && socket.readyState === 1) });
+      try {
+        port.postMessage(stateMessage());
+      } catch {}
     }
   });
+  try {
+    port.postMessage(stateMessage());
+  } catch {}
 });
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (message?.type === "web-planner:pair") {
+    pairWithCode(message.endpoint, message.code).then(sendResponse);
+    return true;
+  }
   if (message?.type === "web-planner:connect") {
     connect().then(sendResponse);
     return true;
   }
   if (message?.type === "web-planner:disconnect") {
-    disconnect();
-    sendResponse({ ok: true });
+    sendResponse(disconnect());
     return false;
   }
   if (message?.type === "web-planner:get-state") {
-    sendResponse({
-      connected: Boolean(socket && socket.readyState === 1),
-      lastError,
-    });
+    sendResponse({ ok: true, ...getStateSnapshot() });
     return false;
   }
   return false;
 });
+
+chrome.alarms.onAlarm.addListener(alarm => {
+  if (alarm?.name !== ALARM_NAME) return;
+  if (manualDisconnect) return;
+  if (phase === "connected" || phase === "connecting") return;
+  void connect();
+});
+
+async function bootstrap() {
+  try {
+    chrome.alarms.create(ALARM_NAME, { periodInMinutes: 1 });
+  } catch {}
+  const { token } = await loadSettings();
+  if (token) void connect();
+}
+
+if (chrome.runtime.onInstalled) chrome.runtime.onInstalled.addListener(() => void bootstrap());
+if (chrome.runtime.onStartup) chrome.runtime.onStartup.addListener(() => void bootstrap());
+void bootstrap();

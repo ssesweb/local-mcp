@@ -12,8 +12,14 @@ MV3 浏览器扩展骨架：把 Google AI 模式（含临时对话 `veil.goog` i
 ## 当前骨架范围
 
 - `manifest.json`：仅授权 `www.google.com/search*`、`veil.goog/*` 与回环地址
-- `src/background.js`：到 LocalMCP 的回环 WebSocket 骨架与 popup 消息
+- `src/background.js`：配对码兑换（`web-planner:pair`）、token 存储、回环 WebSocket 与状态广播
 - `src/content/google-ai-mode.js`：DOM 助手（找输入框 / 发送按钮 / 页面描述）
-- `src/popup.html` + `src/popup.js`：配对输入与连接状态
+- `src/popup.html` + `src/popup.js`：配对输入与连接状态（只通过 background 消息，不直接持有 token）
+
+## 配对
+
+1. LocalMCP 设置页 `[ 05 // WEB PLANNER ]` 点「生成配对码」
+2. 扩展 popup 输入 6 位配对码并点「兑换配对码并连接」
+3. background 调 `POST /api/web-planner/pair/redeem`，成功后自动建 WebSocket
 
 协议与状态机见 `../docs/WEB_PLANNER_BRIDGE.md`。

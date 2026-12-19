@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "LocalMCP Web Planner",
-  "version": "0.1.0",
-  "description": "Skeleton bridge between Google AI Mode pages and the LocalMCP Web Planner endpoint.",
+  "version": "0.1.1",
+  "description": "Bridge between Google AI Mode pages and the LocalMCP Web Planner endpoint.",
   "minimum_chrome_version": "116",
   "permissions": ["storage", "alarms"],
   "host_permissions": [

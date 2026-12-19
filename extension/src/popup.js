@@ -7,8 +7,39 @@ const disconnectButton = document.getElementById("disconnect");
 
 const STORAGE_KEYS = { endpoint: "webPlannerEndpoint", token: "webPlannerToken" };
 
+const ERROR_TEXT = {
+  code_invalid: "请输入 6 位配对码",
+  code_required: "请输入 6 位配对码",
+  endpoint_invalid: "请填写本机 LocalMCP 地址（127.0.0.1 或 localhost）",
+  fetch_failed: "无法连接 LocalMCP，请确认服务已启动",
+  invalid_or_expired_code: "配对码无效或已过期，请在 LocalMCP 设置页重新生成",
+  loopback_only: "只能连接本机 LocalMCP",
+  redeem_failed: "配对失败，请重试",
+  not_paired: "未配对：请先输入 6 位配对码",
+  socket_error: "WebSocket 连接失败",
+  reconnect_failed: "连接失败，请检查 LocalMCP 是否在运行",
+};
+
 function setStatus(text) {
   statusNode.textContent = text;
+}
+
+function errorText(code) {
+  return ERROR_TEXT[code] || `配对失败：${code || "unknown"}`;
+}
+
+function describeState(state) {
+  if (!state) return "未连接";
+  if (state.connected || state.phase === "connected") return "已连接";
+  if (state.phase === "connecting") return "正在连接…";
+  if (state.phase === "error") return errorText(state.lastError || "unknown");
+  if (state.lastError === "not_paired") return "未配对：请先输入 6 位配对码";
+  if (Number(state.reconnectAttempt) > 0) return "连接已断开，正在重连…";
+  return "未连接";
+}
+
+function applyState(state) {
+  setStatus(describeState(state));
 }
 
 async function loadSettings() {
@@ -26,23 +57,14 @@ pairButton.addEventListener("click", async () => {
     setStatus("请输入 6 位配对码");
     return;
   }
+  setStatus("正在配对…");
   try {
-    const response = await fetch(`${endpoint}/api/web-planner/pair/redeem`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ code }),
-    });
-    const result = await response.json();
-    if (!response.ok || !result?.ok) {
-      setStatus(`配对失败：${result?.error || response.status}`);
+    const result = await chrome.runtime.sendMessage({ type: "web-planner:pair", endpoint, code });
+    if (!result?.ok) {
+      setStatus(errorText(result?.error));
       return;
     }
-    await chrome.storage.local.set({
-      [STORAGE_KEYS.endpoint]: endpoint,
-      [STORAGE_KEYS.token]: result.token,
-    });
     codeInput.value = "";
-    await chrome.runtime.sendMessage({ type: "web-planner:connect" });
     setStatus("配对成功，正在连接…");
   } catch (error) {
     setStatus(`配对失败：${error?.message || error}`);
@@ -50,22 +72,34 @@ pairButton.addEventListener("click", async () => {
 });
 
 connectButton.addEventListener("click", async () => {
-  await chrome.storage.local.set({
-    [STORAGE_KEYS.endpoint]: endpointInput.value.trim(),
-  });
-  const response = await chrome.runtime.sendMessage({ type: "web-planner:connect" });
-  setStatus(response?.ok ? "正在连接…" : `连接失败：${response?.error || "unknown"}`);
-});
-
-disconnectButton.addEventListener("click", async () => {
-  await chrome.runtime.sendMessage({ type: "web-planner:disconnect" });
-  setStatus("已断开");
-});
-
-chrome.runtime.onMessage.addListener(message => {
-  if (message?.type === "web-planner:state") {
-    setStatus(message.connected ? "已连接" : "未连接");
+  try {
+    await chrome.storage.local.set({
+      [STORAGE_KEYS.endpoint]: endpointInput.value.trim().replace(/\/+$/, ""),
+    });
+    const result = await chrome.runtime.sendMessage({ type: "web-planner:connect" });
+    if (result?.ok) applyState(result);
+    else setStatus(errorText(result?.error));
+  } catch (error) {
+    setStatus(`连接失败：${error?.message || error}`);
   }
 });
 
-loadSettings();
+disconnectButton.addEventListener("click", async () => {
+  try {
+    const result = await chrome.runtime.sendMessage({ type: "web-planner:disconnect" });
+    applyState(result || { connected: false, phase: "disconnected" });
+  } catch (error) {
+    setStatus(`断开失败：${error?.message || error}`);
+  }
+});
+
+chrome.runtime.onMessage.addListener(message => {
+  if (message?.type === "web-planner:state") applyState(message);
+});
+
+loadSettings().then(async () => {
+  try {
+    const state = await chrome.runtime.sendMessage({ type: "web-planner:get-state" });
+    if (state) applyState(state);
+  } catch {}
+});

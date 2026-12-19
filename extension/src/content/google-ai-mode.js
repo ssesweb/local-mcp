@@ -42,15 +42,38 @@
     };
   }
 
-  const api = { version: "0.1.0", describePage, findComposer, findSendButton };
+  let bridgeState = { connected: false, phase: "disconnected", lastError: "" };
+
+  function applyBridgeState(state) {
+    if (!state || typeof state !== "object") return;
+    bridgeState = {
+      connected: Boolean(state.connected),
+      phase: String(state.phase || "disconnected"),
+      lastError: String(state.lastError || ""),
+    };
+  }
+
+  const api = {
+    version: "0.1.0",
+    describePage,
+    findComposer,
+    findSendButton,
+    getState: () => bridgeState,
+  };
   globalThis.__localMcpWebPlanner = api;
 
   try {
     const port = chrome.runtime.connect({ name: PORT_NAME });
+    port.onMessage.addListener(message => {
+      if (message?.type === "web-planner:state") applyBridgeState(message);
+    });
     port.postMessage({ type: "web-planner:content-ready", page: describePage() });
     chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       if (message?.type === "web-planner:ping") {
         sendResponse({ ok: true, page: describePage() });
+      }
+      if (message?.type === "web-planner:state") {
+        applyBridgeState(message);
       }
       return false;
     });

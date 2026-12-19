@@ -81,7 +81,7 @@ src/bridge/web-planner/
   pairing.js    # 6 位一次性配对码 → 256-bit token
 extension/
   manifest.json                     # MV3，仅 google search / veil.goog / loopback
-  src/background.js                 # 回环 WebSocket 骨架
+  src/background.js                 # pair/redeem 兑换、token 存储、回环 WebSocket 与状态广播
   src/content/google-ai-mode.js     # DOM 助手（找输入框 / 发送按钮）
   src/popup.html + src/popup.js     # 配对输入与连接状态
 desktop/renderer-src/App.jsx        # 设置页 [ 05 // WEB PLANNER ]：申请并显示 6 位配对码
@@ -100,6 +100,16 @@ desktop/runtime-manager.cjs         # workbenchApi 放行 /api/web-planner/pair/
 
 以上全部仅接受直连回环（`isDirectLoopback` + `isLoopbackHostHeader`），
 并额外允许 `chrome-extension://` 的 Origin；其他跨站网页请求 403。
+
+### 扩展 background 消息（`extension/src/background.js`）
+
+- `web-planner:pair` `{ endpoint, code }` → background 内 `POST /api/web-planner/pair/redeem`，
+  成功写入 `chrome.storage.local`（`webPlannerEndpoint` / `webPlannerToken`）并立即 `connect()`。
+- `web-planner:connect` / `web-planner:disconnect` / `web-planner:get-state` → 连接状态只由 background 维护。
+- 状态广播 `{ type: "web-planner:state", connected, phase, lastError, reconnectAttempt }` 经
+  port（content script）与 `chrome.runtime.sendMessage`（popup）双路发出；断线按
+  1s → 2s → 4s → 8s → 16s 退避重连，`chrome.alarms` 每分钟兜底唤醒。
+- 安全：background 只接受 `http://127.0.0.1[:port]` 或 `http://localhost[:port]`，不对其他地址发请求。
 
 ## 4. 状态机
 
@@ -125,6 +135,6 @@ executing --delegate_result--> awaiting_plan
 ## 6. 待办（下一步）
 
 - ~~LocalMCP 设置页的配对 UI（显示 6 位码与剩余时间）~~（已完成：设置页 `data-settings-sec="web-planner"`）。
-- 扩展 background 的 pair/redeem 请求与连接状态联动。
+- ~~扩展 background 的 pair/redeem 请求与连接状态联动~~（已完成：background 兑换 + 状态广播）。
 - `agent_dispatch` 真实调用、轮次预算与急停。
 - Tabbit CLI 全链路 E2E（本轮已覆盖协议文案，不跑在 CI 中）。
