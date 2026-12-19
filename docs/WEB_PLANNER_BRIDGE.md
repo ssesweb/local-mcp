@@ -84,6 +84,8 @@ extension/
   src/background.js                 # 回环 WebSocket 骨架
   src/content/google-ai-mode.js     # DOM 助手（找输入框 / 发送按钮）
   src/popup.html + src/popup.js     # 配对输入与连接状态
+desktop/renderer-src/App.jsx        # 设置页 [ 05 // WEB PLANNER ]：申请并显示 6 位配对码
+desktop/runtime-manager.cjs         # workbenchApi 放行 /api/web-planner/pair/issue 与 /status
 ```
 
 ### 已挂载的 LocalMCP 路由（`src/server.js` → `src/bridge/web-planner/http.js`）
@@ -122,7 +124,7 @@ executing --delegate_result--> awaiting_plan
 
 ## 6. 待办（下一步）
 
-- LocalMCP 设置页的配对 UI（显示 6 位码与剩余时间）。
+- ~~LocalMCP 设置页的配对 UI（显示 6 位码与剩余时间）~~（已完成：设置页 `data-settings-sec="web-planner"`）。
 - 扩展 background 的 pair/redeem 请求与连接状态联动。
 - `agent_dispatch` 真实调用、轮次预算与急停。
 - Tabbit CLI 全链路 E2E（本轮已覆盖协议文案，不跑在 CI 中）。

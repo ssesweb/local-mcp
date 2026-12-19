@@ -11132,7 +11132,14 @@ class RuntimeManager extends EventEmitter {
   }
 
   async workbenchApiRequest({ method = "GET", pathname = "", body = null } = {}) {
-    const allowedPaths = new Set(["/api/ui/policy", "/api/ui/preferences", "/api/ui/questions", "/api/ui/rooms"]);
+    const allowedPaths = new Set([
+      "/api/ui/policy",
+      "/api/ui/preferences",
+      "/api/ui/questions",
+      "/api/ui/rooms",
+      "/api/web-planner/pair/issue",
+      "/api/web-planner/status",
+    ]);
     const cleanPath = String(pathname || "").trim();
     if (!allowedPaths.has(cleanPath)) {
       return { ok: false, error: "Unsupported workbench API path" };

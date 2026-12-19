@@ -159,6 +159,13 @@ function getModShortBtnClass(label) {
     : "h-8 w-[64px] shrink-0 px-0 justify-center";
 }
 
+function formatWebPlannerCountdown(ms) {
+  const totalSeconds = Math.max(0, Math.ceil((Number(ms) || 0) / 1000));
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+}
+
 function resolveFooterUpdateBadge(updateInfo, settings, navCopy) {
   const policy = settings?.updatePolicy || "auto_hot_notify_restart";
   if (policy === "disabled" || !updateInfo) return null;
@@ -2210,6 +2217,9 @@ export default function App() {
   const [tsAdvancedOpen, setTsAdvancedOpen] = useState(false);
   const [tsDownloadModalOpen, setTsDownloadModalOpen] = useState(false);
   const [tsDownloadError, setTsDownloadError] = useState("");
+  const [webPlannerPairing, setWebPlannerPairing] = useState(null);
+  const [webPlannerPairingBusy, setWebPlannerPairingBusy] = useState(false);
+  const [webPlannerPairingNow, setWebPlannerPairingNow] = useState(0);
   const tsAutoConnectRef = useRef(false);
   const lastSyncedTsRef = useRef({ tailscaleHostname: "", tailscaleAuthKey: "" });
   const syncTsDraftsFromSettings = (settingsObj) => {
@@ -2274,6 +2284,14 @@ export default function App() {
       document.removeEventListener("pointerdown", onPointerDown, true);
     };
   }, [showUrlSecret, showKeyInput, showFrpToken, showTsAuthKey]);
+
+  useEffect(() => {
+    if (!webPlannerPairing) return undefined;
+    setWebPlannerPairingNow(Date.now());
+    const timer = window.setInterval(() => setWebPlannerPairingNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [webPlannerPairing]);
+
   const [providerOpen, setProviderOpen] = useState(false);
   const [tempShelfPage, setTempShelfPage] = useState(0);
   const [fixedShelfPage, setFixedShelfPage] = useState(0);
@@ -4739,6 +4757,34 @@ export default function App() {
       },
     };
   })();
+
+  const webPlannerPairingRemainingMs = webPlannerPairing
+    ? Math.max(0, webPlannerPairing.expiresAt - webPlannerPairingNow)
+    : 0;
+
+  const issueWebPlannerPairingCode = async () => {
+    if (!api || webPlannerPairingBusy) return;
+    setWebPlannerPairingBusy(true);
+    try {
+      const res = await api.invoke("workbenchApi", {
+        method: "POST",
+        pathname: "/api/web-planner/pair/issue",
+      });
+      if (res?.ok && typeof res.code === "string" && res.code) {
+        setWebPlannerPairing({
+          code: res.code,
+          expiresAt: Date.now() + Math.max(0, Number(res.expiresInMs) || 0),
+        });
+        setWebPlannerPairingNow(Date.now());
+      } else {
+        pushToast(res?.error || dCopy.settings.wpIssueFailedToast, true);
+      }
+    } catch (err) {
+      pushToast(err?.message || String(err), true);
+    } finally {
+      setWebPlannerPairingBusy(false);
+    }
+  };
 
   return (
     <div
@@ -8121,6 +8167,81 @@ export default function App() {
                           </div>
                         )}
                       </div>
+                    </div>
+                  </div>
+
+                  {/* Block 05: Web Planner */}
+                  <div
+                    data-settings-sec="web-planner"
+                    className="hg-panel flex shrink-0 flex-col overflow-hidden rounded-[3px]"
+                  >
+                    <div className="hg-hatch flex items-center justify-between gap-3 border-b border-border px-4 py-2">
+                      <div className="flex min-w-0 items-baseline gap-2.5">
+                        <span className="shrink-0 whitespace-nowrap font-mono text-[13px] text-muted-foreground">
+                          [ 05 // WEB PLANNER ]
+                        </span>
+                        <span className="truncate whitespace-nowrap text-[14px] font-semibold text-foreground">
+                          {dCopy.settings.secWebPlanner}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="flex flex-col divide-y divide-border px-4">
+                      <div className="flex min-h-12 items-center justify-between gap-3 py-2">
+                        <div className="flex min-w-0 items-baseline gap-2.5">
+                          <span className="shrink-0 text-[14px] font-medium text-foreground">
+                            {dCopy.settings.wpPairLabel}
+                          </span>
+                          <span
+                            className="truncate text-[13px] text-muted-foreground"
+                            title={dCopy.settings.wpPairHint}
+                          >
+                            {dCopy.settings.wpPairHint}
+                          </span>
+                        </div>
+                        <Button
+                          type="button"
+                          size="xs"
+                          className="w-[128px] shrink-0 justify-center"
+                          disabled={webPlannerPairingBusy}
+                          onClick={() => void issueWebPlannerPairingCode()}
+                        >
+                          {webPlannerPairingBusy
+                            ? dCopy.settings.wpIssuingBtn
+                            : webPlannerPairing
+                            ? dCopy.settings.wpReissueBtn
+                            : dCopy.settings.wpIssueBtn}
+                        </Button>
+                      </div>
+                      {webPlannerPairing && (
+                        <div
+                          data-web-planner-pairing="true"
+                          className="flex min-h-12 items-center justify-between gap-3 py-2"
+                        >
+                          <div className="flex min-w-0 items-center gap-3">
+                            <span className="shrink-0 text-[14px] text-foreground">
+                              {dCopy.settings.wpCodeLabel}
+                            </span>
+                            <span
+                              data-web-planner-code="true"
+                              className={`shrink-0 font-mono text-[20px] font-semibold leading-none tracking-[0.28em] tabular-nums ${
+                                webPlannerPairingRemainingMs > 0
+                                  ? "text-foreground"
+                                  : "text-muted-foreground"
+                              }`}
+                            >
+                              {webPlannerPairing.code}
+                            </span>
+                          </div>
+                          <span className="shrink-0 font-mono text-[13px] text-muted-foreground tabular-nums">
+                            {webPlannerPairingRemainingMs > 0
+                              ? dCopy.settings.wpRemaining.replace(
+                                  "{time}",
+                                  formatWebPlannerCountdown(webPlannerPairingRemainingMs)
+                                )
+                              : dCopy.settings.wpCodeExpired}
+                          </span>
+                        </div>
+                      )}
                     </div>
                   </div>
 
