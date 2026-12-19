@@ -6,6 +6,7 @@ import {
   buildAgentDispatchArgs,
   createWebPlannerToolBridge,
   normalizeAgentDispatchResult,
+  normalizeAgentTaskResult,
 } from "../../src/bridge/web-planner/tool-bridge.js";
 
 test("web planner tool bridge: agent_dispatch args stay inside the tool schema", () => {
@@ -78,4 +79,35 @@ test("web planner tool bridge: calls agent_dispatch and agent_result through cal
     action: "cancel",
     message: "user_stop",
   });
+});
+
+test("web planner tool bridge: normalizes agent_result views for the delegate watcher", async () => {
+  const completed = normalizeAgentTaskResult({
+    structuredContent: {
+      ok: true,
+      task: { taskId: "task-1", status: "completed", result: { summary: "读取完成" } },
+    },
+  });
+  assert.equal(completed.ok, true);
+  assert.equal(completed.status, "completed");
+  assert.equal(completed.summary, "读取完成");
+
+  const missing = normalizeAgentTaskResult({
+    isError: true,
+    content: [{ type: "text", text: "Task not found or expired: task-9" }],
+  });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.errorCode, "TASK_NOT_FOUND");
+
+  let call = null;
+  const bridge = createWebPlannerToolBridge({
+    callTool: async (name, args) => {
+      call = { name, args };
+      return { structuredContent: { ok: true, task: { taskId: "task-1", status: "working" } } };
+    },
+  });
+  const view = await bridge.getAgentTask("task-1");
+  assert.equal(call.name, "agent_result");
+  assert.deepEqual(call.args, { task_id: "task-1", action: "get", max_chars: 2000 });
+  assert.equal(view.status, "working");
 });

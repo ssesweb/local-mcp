@@ -197,3 +197,16 @@ test("web planner server wires the orchestrator to the real agent_dispatch tool 
   assert.match(server, /registry\.callTool\(\{ params: \{ name, arguments: args \} \}, WEB_PLANNER_TOOL_AUTH\)/);
   assert.match(server, /orchestrator: webPlannerOrchestrator/);
 });
+
+test("web planner orchestrator: onDelegateTask fires only after a successful dispatch", async () => {
+  const seen = [];
+  const orchestrator = createWebPlannerOrchestrator({
+    idFactory: () => "run-1",
+    dispatchAgent: async () => ({ ok: true, taskId: "task-1", sessionId: "s-1" }),
+    onDelegateTask: task => seen.push(task),
+  });
+  const { runId } = orchestrator.createRun({ goal: "监听委派" });
+  const reply = await orchestrator.handleReply(runId, '{"op":"delegate","agent":"A","task":"读文件"}');
+  assert.equal(reply.kind, "delegate");
+  assert.deepEqual(seen, [{ runId: "run-1", taskId: "task-1", round: 1, goal: "监听委派" }]);
+});

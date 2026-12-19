@@ -15,7 +15,12 @@ class FakeWebSocket {
     this.url = url;
     this.readyState = 0;
     this.listeners = new Map();
+    this.sent = [];
     FakeWebSocket.instances.push(this);
+  }
+
+  send(data) {
+    this.sent.push(String(data));
   }
 
   addEventListener(type, fn) {
@@ -242,4 +247,41 @@ test("web planner background exposes sync get-state and async pair/connect messa
   });
   assert.equal(disconnectReply.ok, true);
   assert.equal(disconnectReply.connected, false);
+});
+
+test("web planner background caches prompts for new ports and relays planner replies over WS", async () => {
+  const h = createHarness({
+    storage: { webPlannerEndpoint: "http://127.0.0.1:20549", webPlannerToken: "tok-123" },
+  });
+  await flush();
+  const ws = FakeWebSocket.instances[0];
+  ws.emit("open");
+  ws.emit("message", {
+    data: JSON.stringify({ type: "web-planner:prompt", runId: "wp-1", prompt: "请规划", round: 1 }),
+  });
+
+  const posted = [];
+  const port = {
+    name: "localmcp-web-planner",
+    onDisconnect: { addListener: () => {} },
+    onMessage: { addListener: () => {} },
+    postMessage: message => posted.push(message),
+  };
+  h.listeners.connect[0](port);
+  assert.ok(posted.some(message => message.type === "web-planner:prompt" && message.runId === "wp-1"));
+
+  let reply = null;
+  h.listeners.message[0](
+    { type: "web-planner:planner-reply", runId: "wp-1", text: '{"op":"done","summary":"ok"}' },
+    {},
+    value => {
+      reply = value;
+    }
+  );
+  assert.equal(reply.ok, true);
+  assert.deepEqual(JSON.parse(ws.sent[0]), {
+    type: "web-planner:reply",
+    runId: "wp-1",
+    text: '{"op":"done","summary":"ok"}',
+  });
 });

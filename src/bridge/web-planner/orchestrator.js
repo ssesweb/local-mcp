@@ -34,6 +34,7 @@ function budgetOf(run) {
 export function createWebPlannerOrchestrator({
   dispatchAgent = null,
   cancelAgent = null,
+  onDelegateTask = null,
   maxRounds = MAX_PLAN_ROUNDS,
   now = () => Date.now(),
   idFactory = null,
@@ -212,6 +213,16 @@ export function createWebPlannerOrchestrator({
 
     run.activeTaskId = String(dispatched.taskId || "");
     run.updatedAt = now();
+    if (typeof onDelegateTask === "function") {
+      try {
+        onDelegateTask({
+          runId: run.id,
+          taskId: run.activeTaskId,
+          round: run.state.round,
+          goal: run.state.goal,
+        });
+      } catch {}
+    }
     return {
       ok: true,
       kind: "delegate",

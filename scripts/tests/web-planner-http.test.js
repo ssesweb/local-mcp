@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { Readable } from "node:stream";
 
 import {
+  broadcastWebPlannerRunResult,
+  getWebPlannerBridgeState,
   handleWebPlannerRequest,
   resetWebPlannerBridgeForTests,
 } from "../../src/bridge/web-planner/http.js";
@@ -112,6 +114,7 @@ test("web planner http: rejects non-loopback requests and unknown paths", async 
 });
 
 test("web planner http: run routes bind to the orchestrator (create/reply/result/stop)", async () => {
+  resetWebPlannerBridgeForTests();
   const calls = [];
   const orchestrator = {
     listRuns: () => [{ runId: "wp-1", status: "awaiting_plan" }],
@@ -225,4 +228,41 @@ test("web planner http: run routes bind to the orchestrator (create/reply/result
   );
   assert.equal(unavailable.out.statusCode, 503);
   assert.equal(JSON.parse(unavailable.out.body).error, "orchestrator_unavailable");
+});
+
+test("web planner http: prompt broadcasts persist for reconnects and clear after a reply", () => {
+  resetWebPlannerBridgeForTests();
+  const bridge = getWebPlannerBridgeState();
+  const sent = [];
+  bridge.sockets.add({ sendText: text => sent.push(JSON.parse(text)) });
+
+  broadcastWebPlannerRunResult({
+    ok: true,
+    runId: "wp-1",
+    prompt: "第一轮 prompt",
+    state: { runId: "wp-1", status: "awaiting_plan", round: 1 },
+  });
+  assert.equal(bridge.pendingPrompts.get("wp-1").prompt, "第一轮 prompt");
+  assert.equal(sent.at(-1).type, "web-planner:prompt");
+  assert.equal(sent.at(-1).round, 1);
+
+  broadcastWebPlannerRunResult({
+    ok: true,
+    kind: "delegate",
+    taskId: "task-1",
+    state: { runId: "wp-1", status: "executing", round: 1 },
+  });
+  assert.equal(bridge.pendingPrompts.has("wp-1"), false);
+  assert.equal(sent.at(-1).type, "web-planner:run-state");
+  assert.equal(sent.at(-1).status, "executing");
+
+  broadcastWebPlannerRunResult({
+    ok: false,
+    errorCode: "INVALID_JSON",
+    feedback: "请重新只输出一个合法的 JSON 对象",
+    state: { runId: "wp-1", status: "awaiting_plan", round: 1 },
+  });
+  assert.equal(sent.at(-1).type, "web-planner:prompt");
+  assert.equal(sent.at(-1).retry, true);
+  assert.equal(bridge.pendingPrompts.get("wp-1").prompt, "请重新只输出一个合法的 JSON 对象");
 });

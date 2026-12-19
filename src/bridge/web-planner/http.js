@@ -27,7 +27,7 @@ const MAX_JSON_BODY_BYTES = 8 * 1024;
 let bridgeState = createBridgeState();
 
 function createBridgeState() {
-  return { pairing: createPairingStore(), sockets: new Set() };
+  return { pairing: createPairingStore(), sockets: new Set(), pendingPrompts: new Map() };
 }
 
 export function getWebPlannerBridgeState() {
@@ -36,6 +36,51 @@ export function getWebPlannerBridgeState() {
 
 export function resetWebPlannerBridgeForTests() {
   bridgeState = createBridgeState();
+}
+
+function plannerPromptMessage(runId, prompt, round = 0, retry = false) {
+  return {
+    type: "web-planner:prompt",
+    runId: String(runId || ""),
+    prompt: String(prompt || ""),
+    round: Number(round) || 0,
+    ...(retry ? { retry: true } : {}),
+  };
+}
+
+/**
+ * Push every planner prompt the orchestrator hands back to the extension.
+ * The content script is the only actor that can type into the page, so the
+ * server never waits for the HTTP caller to forward the next prompt itself.
+ */
+export function broadcastWebPlannerRunResult(result) {
+  if (!result || typeof result !== "object") return;
+  const runId = String(result.runId || result.state?.runId || "");
+  if (!runId) return;
+  const state = result.state && typeof result.state === "object" ? result.state : null;
+  const round = Number(state?.round || 0);
+
+  if (typeof result.prompt === "string" && result.prompt) {
+    bridgeState.pendingPrompts.set(runId, { prompt: result.prompt, round });
+    broadcastWebPlannerMessage(plannerPromptMessage(runId, result.prompt, round, result.ok === false));
+    return;
+  }
+  if (typeof result.feedback === "string" && result.feedback) {
+    bridgeState.pendingPrompts.set(runId, { prompt: result.feedback, round });
+    broadcastWebPlannerMessage(plannerPromptMessage(runId, result.feedback, round, true));
+    return;
+  }
+
+  bridgeState.pendingPrompts.delete(runId);
+  if (state) {
+    broadcastWebPlannerMessage({
+      type: "web-planner:run-state",
+      runId,
+      status: String(state.status || ""),
+      round,
+      summary: String(state.summary || "").slice(0, 500),
+    });
+  }
 }
 
 function isLoopbackOnly(req, auth) {
@@ -168,7 +213,14 @@ export async function handleWebPlannerRequest(req, res, url, { auth, orchestrato
       return true;
     }
     const body = await readJsonBody(req);
-    sendJson(res, 200, await orchestrator.stopAll(body?.reason || "user_stop"));
+    const result = await orchestrator.stopAll(body?.reason || "user_stop");
+    sendJson(res, 200, result);
+    for (const stoppedId of Array.isArray(result?.stopped) ? result.stopped : []) {
+      const runId = String(stoppedId || "");
+      if (!runId) continue;
+      bridgeState.pendingPrompts.delete(runId);
+      broadcastWebPlannerMessage({ type: "web-planner:run-state", runId, status: "stopped", round: 0 });
+    }
     return true;
   }
 
@@ -191,15 +243,13 @@ export async function handleWebPlannerRequest(req, res, url, { auth, orchestrato
         sendJson(res, 400, { ok: false, error: "goal_required" });
         return true;
       }
-      sendJson(
-        res,
-        200,
-        orchestrator.createRun({
-          goal,
-          aliases: body?.aliases,
-          maxRounds: body?.maxRounds,
-        })
-      );
+      const created = orchestrator.createRun({
+        goal,
+        aliases: body?.aliases,
+        maxRounds: body?.maxRounds,
+      });
+      sendJson(res, 200, created);
+      broadcastWebPlannerRunResult(created);
       return true;
     }
 
@@ -249,6 +299,7 @@ export async function handleWebPlannerRequest(req, res, url, { auth, orchestrato
         return true;
       }
       sendJson(res, result.errorCode === "RUN_NOT_FOUND" ? 404 : 200, result);
+      broadcastWebPlannerRunResult(result);
       return true;
     }
 
@@ -294,6 +345,53 @@ export function handleWebPlannerUpgrade(req, socket, head, url, { auth, orchestr
         api.sendJson({ type: "hello-ack", protocol: PLANNER_PROTOCOL_VERSION });
         return;
       }
+      if (message?.type === "web-planner:reply") {
+        if (!orchestrator) {
+          api.sendJson({ type: "error", error: "orchestrator_unavailable" });
+          return;
+        }
+        const runId = String(message.runId || "");
+        const text = typeof message.text === "string" ? message.text : "";
+        if (!runId || !text.trim()) {
+          api.sendJson({ type: "error", error: "invalid_reply" });
+          return;
+        }
+        void orchestrator
+          .handleReply(runId, text)
+          .then(result => {
+            api.sendJson({
+              type: "web-planner:reply-ack",
+              runId,
+              ok: result?.ok === true,
+              kind: String(result?.kind || ""),
+              errorCode: String(result?.errorCode || ""),
+            });
+            broadcastWebPlannerRunResult(result);
+          })
+          .catch(error => {
+            api.sendJson({ type: "error", error: String(error?.message || error) });
+          });
+        return;
+      }
+      if (message?.type === "web-planner:create-run") {
+        if (!orchestrator) {
+          api.sendJson({ type: "error", error: "orchestrator_unavailable" });
+          return;
+        }
+        const goal = typeof message.goal === "string" ? message.goal.trim() : "";
+        if (!goal) {
+          api.sendJson({ type: "error", error: "goal_required" });
+          return;
+        }
+        const created = orchestrator.createRun({ goal, maxRounds: message.maxRounds });
+        api.sendJson({
+          type: "web-planner:create-run-ack",
+          ok: created?.ok === true,
+          runId: String(created?.runId || ""),
+        });
+        broadcastWebPlannerRunResult(created);
+        return;
+      }
       if (message?.type === "web-planner:stop") {
         if (!orchestrator) {
           api.sendJson({ type: "error", error: "orchestrator_unavailable" });
@@ -301,6 +399,12 @@ export function handleWebPlannerUpgrade(req, socket, head, url, { auth, orchestr
         }
         void orchestrator.stopAll(String(message.reason || "user_stop")).then(result => {
           api.sendJson({ type: "web-planner:stopped", ...result });
+          for (const stoppedId of Array.isArray(result?.stopped) ? result.stopped : []) {
+            const runId = String(stoppedId || "");
+            if (!runId) continue;
+            bridgeState.pendingPrompts.delete(runId);
+            broadcastWebPlannerMessage({ type: "web-planner:run-state", runId, status: "stopped", round: 0 });
+          }
         });
         return;
       }
@@ -314,6 +418,9 @@ export function handleWebPlannerUpgrade(req, socket, head, url, { auth, orchestr
   if (!connection) return true;
   bridgeState.sockets.add(connection);
   connection.sendJson({ type: "hello", protocol: PLANNER_PROTOCOL_VERSION });
+  for (const [runId, pending] of bridgeState.pendingPrompts) {
+    connection.sendJson(plannerPromptMessage(runId, pending.prompt, pending.round, false));
+  }
   return true;
 }
 

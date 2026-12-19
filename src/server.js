@@ -20,10 +20,15 @@ import { createPeerMcpGateway } from "./peers/mcp-gateway.js";
 import { createToolRegistry } from "./tools/registry.js";
 import { createLanDiscovery } from "./peers/lan-discovery.js";
 import { createPeerStore } from "./peers/store.js";
-import { handleWebPlannerRequest, handleWebPlannerUpgrade } from "./bridge/web-planner/http.js";
+import {
+  broadcastWebPlannerRunResult,
+  handleWebPlannerRequest,
+  handleWebPlannerUpgrade,
+} from "./bridge/web-planner/http.js";
 import { createWebPlannerOrchestrator } from "./bridge/web-planner/orchestrator.js";
 import { createWebPlannerToolBridge, WEB_PLANNER_TOOL_AUTH } from "./bridge/web-planner/tool-bridge.js";
 import { createWebPlannerE2EStub } from "./bridge/web-planner/e2e-stub.js";
+import { createWebPlannerDelegateWatcher } from "./bridge/web-planner/delegate-watcher.js";
 
 const config = createRuntimeConfig();
 const audit = createAuditLogger({ auditDir: config.state.auditDir });
@@ -348,9 +353,17 @@ const webPlannerE2EStub =
   String(process.env.LOCALMCP_WEB_PLANNER_E2E_STUB || "").trim() === "1" && config.state.connectionMode === "local"
     ? createWebPlannerE2EStub()
     : null;
-const webPlannerOrchestrator = createWebPlannerOrchestrator({
+let webPlannerOrchestrator = null;
+const webPlannerDelegateWatcher = createWebPlannerDelegateWatcher({
+  getAgentTask: taskId => webPlannerToolBridge.getAgentTask(taskId),
+  completeDelegate: (runId, result) => webPlannerOrchestrator.completeDelegate(runId, result),
+  getRunStatus: runId => webPlannerOrchestrator?.getRun(runId)?.status || "",
+  onSettled: result => broadcastWebPlannerRunResult(result),
+});
+webPlannerOrchestrator = createWebPlannerOrchestrator({
   dispatchAgent: webPlannerE2EStub ? webPlannerE2EStub.dispatchAgent : webPlannerToolBridge.dispatchAgent,
   cancelAgent: webPlannerE2EStub ? webPlannerE2EStub.cancelAgent : webPlannerToolBridge.cancelAgent,
+  onDelegateTask: webPlannerE2EStub ? null : task => webPlannerDelegateWatcher.watch(task),
 });
 
 const SERVER_SECURITY_HEADERS = {

@@ -55,6 +55,33 @@ export function normalizeAgentDispatchResult(toolResult) {
   };
 }
 
+/**
+ * Normalize an `agent_result(action="get")` payload for the delegate watcher.
+ * Returns the task status plus the compact summary that may be re-injected
+ * into the next planner prompt.
+ */
+export function normalizeAgentTaskResult(toolResult) {
+  if (toolResult?.isError) {
+    const message = toolResultText(toolResult) || "agent_result failed";
+    return {
+      ok: false,
+      error: message,
+      errorCode: /not found|expired/i.test(message) ? "TASK_NOT_FOUND" : "AGENT_RESULT_ERROR",
+    };
+  }
+
+  const data = toolResult?.structuredContent || {};
+  const task = data?.task && typeof data.task === "object" ? data.task : {};
+  return {
+    ok: true,
+    taskId: String(task.taskId || data.taskId || ""),
+    status: String(task.status || ""),
+    summary: String(task.result?.summary || "").trim(),
+    statusMessage: String(task.statusMessage || "").trim(),
+    error: String(task.error?.message || task.error || "").trim(),
+  };
+}
+
 export function createWebPlannerToolBridge({ callTool } = {}) {
   if (typeof callTool !== "function") {
     throw new TypeError("createWebPlannerToolBridge requires callTool(name, args)");
@@ -75,6 +102,14 @@ export function createWebPlannerToolBridge({ callTool } = {}) {
         return { ok: false, error: toolResultText(result) || "agent_result cancel failed" };
       }
       return { ok: true };
+    },
+    async getAgentTask(taskId) {
+      const result = await callTool("agent_result", {
+        task_id: String(taskId || ""),
+        action: "get",
+        max_chars: 2000,
+      });
+      return normalizeAgentTaskResult(result);
     },
   };
 }

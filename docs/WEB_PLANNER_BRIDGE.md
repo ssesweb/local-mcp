@@ -81,6 +81,7 @@ src/bridge/web-planner/
   pairing.js    # 6 位一次性配对码 → 256-bit token
   orchestrator.js # 轮次预算、状态推进、agent_dispatch 调度与急停
   tool-bridge.js  # delegate 动作 → 真实 agent_dispatch / agent_result 工具调用
+  delegate-watcher.js # 轮询 agent_result → completeDelegate → 下一轮 prompt
   e2e-stub.js     # 仅 LOCALMCP_WEB_PLANNER_E2E_STUB=1 的确定性 agent_dispatch 桩
 extension/
   manifest.json                     # MV3，仅 google search / veil.goog / loopback
@@ -189,3 +190,25 @@ node scripts/web-planner-tabbit-e2e.mjs --goal "确认 package.json 的 name 字
   `--keep-task`、`--keep-artifacts`、`--tabbit-cli`、`--instance`（默认取 `tabbit-cli diagnose`
   的 `selector`，或 `TABBIT_PLAYWRIGHT_INSTANCE`）。
 - 收尾：`stop-all` → `tabbit-cli finish --task <name> --discard` → 终止 server → 清理临时目录。
+
+## 8. content script 自动规划循环
+
+扩展 content script 已从 DOM 助手升级为完整自动循环，不再依赖 Tabbit 脚本：
+
+1. LocalMCP 在创建 run、状态回注或校验反馈产出 prompt 时，经
+   `broadcastWebPlannerRunResult` 向回环 WebSocket 广播 `web-planner:prompt`
+   （新连接会收到 `pendingPrompts` 里的当前 prompt，重连不丢）。
+2. `extension/src/content/google-ai-mode.js` 收到 prompt：没有 composer 时点击
+   「发起临时对话」→ 等 `veil.goog` iframe 的 content script 就绪 → 用原生 value
+   setter 写入 `textarea` → 轮询 `button[aria-label="发送"]` 可用后点击 → 用
+   「的回复」到「AI 可能会出错」的切片 + `JSON.parse` 识别回答 →
+   `chrome.runtime.sendMessage({type:"web-planner:planner-reply", runId, text})`。
+3. background 把 `web-planner:planner-reply` 经 WS 发成 `web-planner:reply`；
+   服务端复用 `handleReply` 的 parse → dispatch → feedback 编排，再广播下一轮 prompt。
+4. `delegate-watcher.js` 轮询 `agent_result(action="get")`，任务终态后自动
+   `completeDelegate` 并广播状态回注 prompt，循环继续到 `done` / `stopped`。
+
+WebSocket 新增消息：服务器 → 扩展 `web-planner:prompt`（`{runId,prompt,round,retry?}`）与
+`web-planner:run-state`；扩展 → 服务器 `web-planner:reply`（`{runId,text}`）与
+`web-planner:create-run`（`{goal,maxRounds?}`）。background 会在内存里缓存最近 prompt，
+新 content script port 连接时立即补发。

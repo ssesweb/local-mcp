@@ -19,6 +19,7 @@ let reconnectAttempt = 0;
 let reconnectTimer = null;
 let manualDisconnect = false;
 const ports = new Set();
+const promptCache = new Map();
 
 function getStateSnapshot() {
   return { connected: phase === "connected", phase, lastError, reconnectAttempt };
@@ -46,6 +47,27 @@ function broadcast(message) {
 
 function broadcastState() {
   broadcast(stateMessage());
+}
+
+function rememberPromptMessage(message) {
+  if (!message || message.type !== "web-planner:prompt") return;
+  const runId = String(message.runId || "");
+  if (!runId || typeof message.prompt !== "string" || !message.prompt) return;
+  promptCache.set(runId, message);
+  while (promptCache.size > 20) promptCache.delete(promptCache.keys().next().value);
+}
+
+function relayPlannerReply(message) {
+  if (!socket || socket.readyState !== 1) return { ok: false, error: "not_connected" };
+  const runId = String(message?.runId || "");
+  const text = typeof message?.text === "string" ? message.text : "";
+  if (!runId || !text.trim()) return { ok: false, error: "invalid_reply" };
+  try {
+    socket.send(JSON.stringify({ type: "web-planner:reply", runId, text }));
+    return { ok: true };
+  } catch {
+    return { ok: false, error: "send_failed" };
+  }
 }
 
 function normalizeEndpoint(raw) {
@@ -154,7 +176,10 @@ async function connect() {
     } catch {
       return;
     }
+    rememberPromptMessage(message);
+    if (message?.type === "web-planner:run-state") promptCache.delete(String(message.runId || ""));
     broadcast({ type: "web-planner:server-message", message });
+    if (message?.type === "web-planner:prompt") broadcast(message);
   });
   ws.addEventListener("close", () => {
     if (socket !== ws) return;
@@ -248,6 +273,7 @@ chrome.runtime.onConnect.addListener(port => {
   });
   try {
     port.postMessage(stateMessage());
+    for (const promptMessage of promptCache.values()) port.postMessage(promptMessage);
   } catch {}
 });
 
@@ -266,6 +292,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
   if (message?.type === "web-planner:get-state") {
     sendResponse({ ok: true, ...getStateSnapshot() });
+    return false;
+  }
+  if (message?.type === "web-planner:planner-reply") {
+    sendResponse(relayPlannerReply(message));
     return false;
   }
   return false;
