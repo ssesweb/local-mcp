@@ -438,6 +438,22 @@ export function createSessionController({
     return Boolean(findAntigravityTranscriptLocation(sid, { brainDir: resolveAntigravityBrainDir(homeDir) }));
   }
 
+  function isAntigravityDesktopForkChain(chain, snap = null) {
+    const firstLink = Array.isArray(chain?.links) ? chain.links[0] : null;
+    if (!firstLink) return false;
+    if (String(firstLink.prevEngine || "").toLowerCase() !== "antigravity") return false;
+    if (String(firstLink.nextEngine || "").toLowerCase() !== "antigravity") return false;
+    const prevKey = normalizeSessionLookupId(firstLink.prevSessionKey || "");
+    if (!prevKey) return false;
+    const prevSess =
+      snap?.byKey?.get(prevKey) ||
+      uiDb?.getSession?.(prevKey) || {
+        engine: "antigravity",
+        sessionId: firstLink.prevSessionId || prevKey.slice("antigravity:".length),
+      };
+    return isDesktopOnlyAntigravityForAcp(prevSess);
+  }
+
   function buildAntigravityLiveEntry(res, fetchedAt = Date.now()) {
     const waiting = Boolean(res?.waiting);
     const running = !waiting && Boolean(res?.running);
@@ -882,8 +898,12 @@ export function createSessionController({
 
     let pinsMigrated = false;
     for (const [key, entry] of pinnedSessions) {
-      const tail = sessionChains.getChainForSession(key)?.tailSessionKey;
-      if (tail && tail !== key && snap.byKey.has(tail) && !["running", "waiting"].includes(snap.byKey.get(key)?.status)) {
+      const chain = sessionChains.getChainForSession(key);
+      const isForkHead =
+        isAntigravityDesktopForkChain(chain, snap) &&
+        normalizeSessionLookupId(key) === normalizeSessionLookupId(chain.headSessionKey);
+      const tail = chain?.tailSessionKey;
+      if (tail && tail !== key && !isForkHead && snap.byKey.has(tail) && !["running", "waiting"].includes(snap.byKey.get(key)?.status)) {
         if (!pinnedSessions.has(tail)) pinnedSessions.set(tail, entry);
         pinnedSessions.delete(key);
         pinsMigrated = true;
@@ -894,7 +914,10 @@ export function createSessionController({
     const useDbIndex = Boolean(uiDb && uiDb.countSessions() > 0);
     const visibleIndex = useDbIndex || q ? snap.sortedList : snap.sortedList.filter((session) => {
       const chain = sessionChains.getChainForSession(session.id);
-      return !chain || chain.tailSessionKey === session.id || !snap.byKey.has(chain.tailSessionKey) || session.status === "running" || session.status === "waiting";
+      const isForkHead =
+        isAntigravityDesktopForkChain(chain, snap) &&
+        normalizeSessionLookupId(session.id) === normalizeSessionLookupId(chain.headSessionKey);
+      return !chain || isForkHead || chain.tailSessionKey === session.id || !snap.byKey.has(chain.tailSessionKey) || session.status === "running" || session.status === "waiting";
     });
     const paged =
       useDbIndex
@@ -1409,7 +1432,10 @@ export function createSessionController({
     let lockKey = normalizeSessionLookupId(rawId);
     if (!params?.rawSegment && lockKey && sessionChains) {
       const chain = sessionChains.getChainForSession(lockKey);
-      if (chain?.tailSessionKey) lockKey = normalizeSessionLookupId(chain.tailSessionKey);
+      const isForkHead =
+        isAntigravityDesktopForkChain(chain) &&
+        lockKey === normalizeSessionLookupId(chain.headSessionKey);
+      if (chain?.tailSessionKey && !isForkHead) lockKey = normalizeSessionLookupId(chain.tailSessionKey);
     }
     return withSessionSendLock(lockKey, () => sendToSessionUnlocked(params));
   }
@@ -1435,7 +1461,10 @@ export function createSessionController({
     let chainRoutedFrom = "";
     if (!rawSegment && effectiveId && sessionChains) {
       const chain = sessionChains.getChainForSession(effectiveId);
-      if (chain?.tailSessionKey && chain.tailSessionKey !== effectiveId) {
+      const isForkHead =
+        isAntigravityDesktopForkChain(chain) &&
+        normalizeSessionLookupId(effectiveId) === normalizeSessionLookupId(chain.headSessionKey);
+      if (chain?.tailSessionKey && chain.tailSessionKey !== effectiveId && !isForkHead) {
         chainRoutedFrom = effectiveId;
         effectiveId = chain.tailSessionKey;
       }
@@ -1505,6 +1534,7 @@ export function createSessionController({
         (effectiveSession.engine === "antigravity" && !engineMeta?.running && !engineMeta?.foregroundPush && engineMeta?.acpSupported)
     );
     if (!rawSegment && isAcpSession && isDesktopOnlyAntigravityForAcp(effectiveSession)) {
+      // 官方 ACP 隔离模式接力新建 CLI 会话：写入 session_chains 以支持新 CLI 单向继承前文，但老桌面端会话在读写路径均保持独立不劫持
       const handoffRes = await handoffSessionUnlocked({
         fromSessionId: effectiveId,
         targetEngine: "antigravity",
@@ -2494,14 +2524,22 @@ export function createSessionController({
     if (!chain || !Array.isArray(chain.allSessionKeys) || chain.allSessionKeys.length <= 1) {
       return loadSingleSessionDetailWithOverlay(id, snap, engines, opts);
     }
+    const isDesktopFork = isAntigravityDesktopForkChain(chain, snap);
+    if (isDesktopFork && normalizeSessionLookupId(id) === normalizeSessionLookupId(chain.headSessionKey)) {
+      // 桌面端→CLI 单向分叉：打开老的桌面端原会话时保持 100% 独立，持续实时显示桌面端最新回复
+      return loadSingleSessionDetailWithOverlay(id, snap, engines, opts);
+    }
 
     const segmentDetails = [];
-    for (const segKey of chain.allSessionKeys) {
+    const reqLimit = Math.max(Number(opts.limit) || 15, 15);
+    for (let sIdx = 0; sIdx < chain.allSessionKeys.length; sIdx += 1) {
+      const segKey = chain.allSessionKeys[sIdx];
       try {
-        const segRes = loadSingleSessionDetailWithOverlay(segKey, snap, engines, {
-          ...opts,
-          version: "",
-        });
+        const segOpts =
+          isDesktopFork && sIdx === 0
+            ? { ...opts, limit: Math.max(reqLimit, 120), version: "" }
+            : { ...opts, version: "" };
+        const segRes = loadSingleSessionDetailWithOverlay(segKey, snap, engines, segOpts);
         if (segRes?.session) {
           segmentDetails.push({ key: segKey, session: segRes.session });
         }
@@ -2535,8 +2573,38 @@ export function createSessionController({
           time: link.createdAt,
         });
       }
+      let segItems = Array.isArray(seg.session.timeline) ? seg.session.timeline : [];
+      if (isDesktopFork && i === 0 && chain.links[0]) {
+        const forkLink = chain.links[0];
+        const cutoffMs = Date.parse(forkLink.createdAt || "") || 0;
+        if (cutoffMs > 0) {
+          segItems = segItems.filter((item) => {
+            const itemMs = item?.time ? Date.parse(item.time) : 0;
+            return !itemMs || itemMs <= cutoffMs + 2000;
+          });
+        }
+        if (segItems.length === 0) {
+          const fallbackSnap = readHandoffSnapshot(forkLink.handoffId, { handoffDir });
+          if (Array.isArray(fallbackSnap?.messages) && fallbackSnap.messages.length > 0) {
+            segItems = fallbackSnap.messages.map((m, mIdx) => {
+              const txt = Array.isArray(m?.content)
+                ? m.content.filter((b) => b?.type === "text" && b?.text).map((b) => b.text).join("\n")
+                : String(m?.content || "");
+              return {
+                kind: m?.role === "assistant" ? "assistant" : "user",
+                text: txt,
+                time: m?.time || "",
+                seq: `hof_pre:${mIdx + 1}`,
+              };
+            });
+          }
+        }
+        if (!opts.before && segItems.length > reqLimit) {
+          segItems = segItems.slice(segItems.length - reqLimit);
+        }
+      }
       let strippedFirst = false;
-      for (const item of Array.isArray(seg.session.timeline) ? seg.session.timeline : []) {
+      for (const item of segItems) {
         if (i > 0 && !strippedFirst && item && item.kind === "user" && typeof item.text === "string") {
           const st = stripLeadingHandoffShortcut(item.text);
           if (st.matched) {
@@ -2566,7 +2634,7 @@ export function createSessionController({
     const mergedSession = applyCustomTitle({
       ...tailSeg,
       id: tailSeg.id || chain.tailSessionKey,
-      title: headSeg.title || tailSeg.title,
+      title: isDesktopFork ? tailSeg.title || headSeg.title : headSeg.title || tailSeg.title,
       timeline: mergedTimeline,
       turns: mergedTurns,
       version: compositeVersion,
@@ -2610,6 +2678,7 @@ export function createSessionController({
     prompt,
     mode = "",
     requestId = "",
+    linkChain = true,
   } = {}) {
     if (!config.state.allowAgents) {
       throw new Error("电脑端已关闭「智能体调度」权限");
@@ -2744,35 +2813,41 @@ export function createSessionController({
     const nextEngine = String(task.engine || cleanTargetEngine);
     const nextSessionKey = task.sessionId ? `${nextEngine}:${nextSid}` : `task:${task.taskId}`;
 
-    const { chain, link } = sessionChains.appendLink({
-      chainId: existingChain?.chainId || "",
-      prevEngine,
-      prevSessionId: prevSid,
-      prevSessionKey: prevKey,
-      nextEngine,
-      nextSessionId: nextSid,
-      nextSessionKey,
-      nextModel: cleanModel,
-      handoffId,
-      shortId,
-      deliveryMode,
-      cwd: resolvedCwd,
-    });
-
-    emitChange({
-      type: "session_chain_updated",
-      chainId: chain?.chainId || "",
-      prevSessionKey: prevKey,
-      nextSessionKey,
-      handoffId,
-      shortId,
-    });
-
+    let chain = null;
+    let link = null;
     let mergedSession = null;
-    try {
-      mergedSession = loadMergedSessionDetail(nextSessionKey, { limit: 120 })?.session || null;
-    } catch {
-      mergedSession = null;
+    if (linkChain) {
+      const appended = sessionChains.appendLink({
+        chainId: existingChain?.chainId || "",
+        prevEngine,
+        prevSessionId: prevSid,
+        prevSessionKey: prevKey,
+        nextEngine,
+        nextSessionId: nextSid,
+        nextSessionKey,
+        nextModel: cleanModel,
+        handoffId,
+        shortId,
+        deliveryMode,
+        cwd: resolvedCwd,
+      });
+      chain = appended.chain;
+      link = appended.link;
+
+      emitChange({
+        type: "session_chain_updated",
+        chainId: chain?.chainId || "",
+        prevSessionKey: prevKey,
+        nextSessionKey,
+        handoffId,
+        shortId,
+      });
+
+      try {
+        mergedSession = loadMergedSessionDetail(nextSessionKey, { limit: 120 })?.session || null;
+      } catch {
+        mergedSession = null;
+      }
     }
 
     const result = {

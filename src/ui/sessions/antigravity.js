@@ -13,6 +13,7 @@ import {
 } from "../../agents/providers/antigravity-transcript.js";
 import { isUuid } from "../../agents/providers/bin-resolve.js";
 import { sanitizeSensitiveText } from "../../agents/store.js";
+import { stripAntigravityHandoffResourceBlock } from "../handoff.js";
 import {
   enrichToolStepWithOutput,
   extractAskQuestionsPayload,
@@ -39,6 +40,10 @@ import {
   summarizeTitle,
   withSummaryCache,
 } from "./io-cache.js";
+
+function cleanAntigravityUserText(raw) {
+  return stripAntigravityHandoffResourceBlock(stripInjectedXml(raw));
+}
 
 function isAskQuestionToolCall(tc) {
   if (!tc || typeof tc !== "object") return false;
@@ -340,15 +345,24 @@ function processAntigravityLine(line, state) {
   const userQuotes = isDirectUser ? extractQuotesFromTextMetadata(e.content) : [];
   if (!state.title && (userContent || subagentParentContent || userAttachments.length > 0 || userQuotes.length > 0 || (e.type === "GENERIC" && e.source === "USER"))) {
     const titleSource = userContent || subagentParentContent || e.content || "";
-    if (!state.inboundCollabHint) state.inboundCollabHint = parseInboundCollabHeader(titleSource);
-    const cleanedTitleSource = userQuotes.length > 0 ? stripResolvedQuoteTokens(stripInjectedXml(titleSource), userQuotes) : titleSource;
+    const handoffInfo = cleanAntigravityUserText(titleSource);
+    const cleanedBody = handoffInfo.matched ? handoffInfo.text : stripInjectedXml(titleSource);
+    if (!state.inboundCollabHint) state.inboundCollabHint = parseInboundCollabHeader(handoffInfo.matched ? cleanedBody : titleSource);
+    const cleanedTitleSource =
+      userQuotes.length > 0
+        ? stripResolvedQuoteTokens(cleanedBody, userQuotes)
+        : handoffInfo.matched
+        ? cleanedBody
+        : titleSource;
     const titleFallback =
-      userAttachments.length > 0
+      (handoffInfo.matched && handoffInfo.sourceTitle ? handoffInfo.sourceTitle : "") ||
+      (userAttachments.length > 0
         ? userAttachments.map((a) => a.name).join(", ")
         : userQuotes.length > 0
         ? userQuotes[0].text
-        : "";
-    state.title = summarizeTitle(cleanedTitleSource, titleFallback);
+        : "");
+    const nextTitle = summarizeTitle(cleanedTitleSource, titleFallback);
+    if (nextTitle) state.title = nextTitle;
   }
   if (e.model) state.model = String(e.model);
   const inTok = Number(e.input_tokens || 0) + Number(e.cache_read_tokens || 0);
@@ -360,7 +374,11 @@ function processAntigravityLine(line, state) {
   }
   if (userContent || subagentParentContent || userAttachments.length > 0 || userQuotes.length > 0 || e.type === "PLANNER_RESPONSE" || e.type === "CORTEX_STEP_TYPE_ASK_QUESTION") {
     const rawPreviewSrc = userContent || subagentParentContent || e.content || "";
-    const strippedPreview = stripInjectedXml(rawPreviewSrc).replace(/^(?:\[(?:Task|from|reply_to)\b[^\]]*\]\s*)+/i, "");
+    const strippedPreviewBase = cleanAntigravityUserText(rawPreviewSrc);
+    const strippedPreview = (strippedPreviewBase.matched ? strippedPreviewBase.text : stripInjectedXml(rawPreviewSrc)).replace(
+      /^(?:\[(?:Task|from|reply_to)\b[^\]]*\]\s*)+/i,
+      ""
+    );
     const c = (userQuotes.length > 0 ? stripResolvedQuoteTokens(strippedPreview, userQuotes) : strippedPreview)
       .replace(/\*\*|__|`/g, "")
       .replace(/^#+\s*/gm, "");
@@ -483,7 +501,8 @@ function processAntigravityLine(line, state) {
 
   if (!state.needFull) return;
   if (isDirectUser || systemUserContent || subagentInbound) {
-    const itemText = subagentInbound ? subagentParentContent : userContent;
+    const rawItemText = subagentInbound ? subagentParentContent : userContent;
+    const itemText = isDirectUser && !subagentInbound ? cleanAntigravityUserText(rawItemText).text : rawItemText;
     if (itemText || userAttachments.length > 0 || userQuotes.length > 0) {
       state.rawItems.push({
         kind: "user",
@@ -836,8 +855,11 @@ export function parseAntigravityEntries(linesOrStream, { wsInfo, id, logFile, mt
         }
         if (!state.title && (isDirectUser || sysUser || (obj.type === "GENERIC" && obj.source === "USER"))) {
           const srcTxt = sysUser || obj.content || "";
-          if (!state.inboundCollabHint) state.inboundCollabHint = parseInboundCollabHeader(srcTxt);
-          state.title = summarizeTitle(srcTxt);
+          const cleaned = cleanAntigravityUserText(srcTxt);
+          if (!state.inboundCollabHint) state.inboundCollabHint = parseInboundCollabHeader(cleaned.matched ? cleaned.text : srcTxt);
+          const titleSrc = cleaned.matched ? cleaned.text || cleaned.sourceTitle : srcTxt;
+          const nextTitle = summarizeTitle(titleSrc);
+          if (nextTitle) state.title = nextTitle;
         }
         const entryTools = extractAntigravityEntryTools(obj);
         for (const tc of entryTools) {
@@ -966,9 +988,14 @@ export function loadAntigravitySessionDetail(
           }
           if (!headMeta.title && (isDirectUser || sysUser || (obj.type === "GENERIC" && obj.source === "USER"))) {
             const srcTxt = sysUser || obj.content || "";
-            if (!headMeta.inboundCollabHint) headMeta.inboundCollabHint = parseInboundCollabHeader(srcTxt);
-            headMeta.title = summarizeTitle(srcTxt);
-            if (headMeta.title) headMeta.done = true;
+            const cleaned = cleanAntigravityUserText(srcTxt);
+            if (!headMeta.inboundCollabHint) headMeta.inboundCollabHint = parseInboundCollabHeader(cleaned.matched ? cleaned.text : srcTxt);
+            const titleSrc = cleaned.matched ? cleaned.text || cleaned.sourceTitle : srcTxt;
+            const nextTitle = summarizeTitle(titleSrc);
+            if (nextTitle) {
+              headMeta.title = nextTitle;
+              headMeta.done = true;
+            }
           }
         } catch {}
       },

@@ -1825,7 +1825,9 @@ export function openUiDb(dbPath) {
 
     const hasQuery = Boolean(String(q || "").trim());
     const subagentFilter = hasQuery ? "" : " AND COALESCE(is_subagent, 0) = 0";
-    const handoffFilter = hasQuery ? "" : " AND (status IN ('running', 'waiting') OR NOT EXISTS (SELECT 1 FROM session_chains AS hc JOIN sessions AS hn ON hn.id = hc.next_session_key WHERE hc.prev_session_key = sessions.id))";
+    const handoffFilter = hasQuery
+      ? ""
+      : " AND (status IN ('running', 'waiting') OR NOT EXISTS (SELECT 1 FROM session_chains AS hc JOIN sessions AS hn ON hn.id = hc.next_session_key WHERE hc.prev_session_key = sessions.id AND NOT (hc.prev_engine = 'antigravity' AND hc.next_engine = 'antigravity' AND COALESCE(sessions.source_path, '') NOT LIKE '%antigravity-cli%')))";
     const scopeBaseWhere = "1=1" + subagentFilter + handoffFilter;
     const baseWhere = statusWhereClause + subagentFilter + handoffFilter;
     const totalCountRow = db.prepare(`SELECT COUNT(*) AS cnt FROM sessions WHERE ${baseWhere}`).get();

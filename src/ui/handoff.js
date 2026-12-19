@@ -51,6 +51,60 @@ export function stripLeadingHandoffShortcut(text) {
   };
 }
 
+const ANTIGRAVITY_HANDOFF_RESOURCE_RE = /^\s*Content of localmcp:\/\/handoff\/([a-zA-Z0-9_-]{6,40}):\s*(?:\r?\n|$)/i;
+const TRUNCATED_MARKER_RE = /^<truncated\s+\d+\s+bytes>\s*(?:\r?\n|$)/i;
+
+/**
+ * 剥离 agy acp 落盘 transcript.jsonl 时拼接在首条 USER_INPUT 开头的
+ * `Content of localmcp://handoff/<shortId>:\n{...JSON...}` 资源块前缀。
+ * - 完整 JSON 行：校验为 handoff 载荷后提取 source.title，并返回剥离后的纯净用户提问；
+ * - 跨行截断 JSON（`agy acp` 写紧凑日志产生的 `<truncated N bytes>`）：跳过截断标记与 JSON 尾部行，保留其后的真实提问；
+ * - 头部快扫截断在首行内部：仍识别前缀并正则提取 source.title，丢弃半截 JSON 防止外泄。
+ */
+export function stripAntigravityHandoffResourceBlock(rawText) {
+  const raw = String(rawText ?? "");
+  const m = raw.match(ANTIGRAVITY_HANDOFF_RESOURCE_RE);
+  if (!m) {
+    return { matched: false, shortId: "", sourceTitle: "", text: raw };
+  }
+  const shortId = m[1];
+  const rest = raw.slice(m[0].length);
+  const nlIdx = rest.indexOf("\n");
+  const firstLine = (nlIdx >= 0 ? rest.slice(0, nlIdx) : rest).trim();
+  const after = nlIdx >= 0 ? rest.slice(nlIdx + 1).trim() : "";
+
+  let sourceTitle = "";
+  if (firstLine.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(firstLine);
+      if (parsed && typeof parsed === "object" && (parsed.schemaVersion || parsed.handoffId || parsed.shortId)) {
+        sourceTitle = String(parsed?.source?.title || "").trim();
+        return { matched: true, shortId, sourceTitle, text: after };
+      }
+    } catch {
+      const titleMatch = firstLine.match(/"source"\s*:\s*\{[^{}]*?"title"\s*:\s*"((?:\\.|[^"\\])*)"/);
+      if (titleMatch) {
+        try {
+          sourceTitle = String(JSON.parse(`"${titleMatch[1]}"`) || "").trim();
+        } catch {
+          sourceTitle = titleMatch[1].trim();
+        }
+      }
+      // 兼容 agy acp 紧凑日志将超长 JSON 截断成：<首半截>\n<truncated N bytes>\n<尾半截>\n<用户正文>
+      const truncMatch = after.match(TRUNCATED_MARKER_RE);
+      if (truncMatch) {
+        const afterMarker = after.slice(truncMatch[0].length);
+        const tailNlIdx = afterMarker.indexOf("\n");
+        const cleanAfter = tailNlIdx >= 0 ? afterMarker.slice(tailNlIdx + 1).trim() : "";
+        return { matched: true, shortId, sourceTitle, text: cleanAfter };
+      }
+      return { matched: true, shortId, sourceTitle, text: "" };
+    }
+  }
+
+  return { matched: true, shortId, sourceTitle, text: rest.trim() };
+}
+
 export function supportsProtocolContextHook(engine = "", probe = null) {
   const eng = String(engine || "").trim().toLowerCase();
   if (!eng) return false;

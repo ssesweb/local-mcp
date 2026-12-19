@@ -316,13 +316,14 @@ test("AcpTaskManager marks sessionRebound when loadSession returns RESOURCE_NOT_
   assert.ok(calls.some((c) => c.op === "newSession" && c.sessionId === newSid));
 });
 
-test("Official ACP Only sendToSession on desktop Antigravity session auto-handoffs with contextBlocks and follows chain on next turn", async (t) => {
+test("Official ACP Only sendToSession on desktop Antigravity session auto-handoffs with one-way context fork while keeping desktop session independent", async (t) => {
   const workDir = await makeTempDir(t, "local-mcp-ctl-");
   const home = await makeTempDir(t, "local-mcp-ctl-home-");
   const desktopSid = "01c10668-bafc-4ff4-80ca-e17d4621ac34";
   const acpSid = "f7244ab2-e4a5-4582-92d9-a3966b390e17";
 
   const desktopBrain = resolveAntigravityBrainDir(home);
+  const runAt = new Date().toISOString();
   // Desktop transcript ends mid-work (simulating desktop session actively running at the same time)
   await writeTranscript(desktopBrain, desktopSid, [
     {
@@ -346,7 +347,7 @@ test("Official ACP Only sendToSession on desktop Antigravity session auto-handof
       source: "MODEL",
       type: "GENERIC",
       status: "RUNNING",
-      created_at: new Date().toISOString(),
+      created_at: runAt,
       content: "Checking...",
     },
   ]);
@@ -438,15 +439,90 @@ test("Official ACP Only sendToSession on desktop Antigravity session auto-handof
   // Wait for mock ACP turn to settle
   await new Promise((r) => setTimeout(r, 80));
 
-  // Merged detail when querying either desktopKey or acpKey shows divider + uses tail ACP state (not desktop running)
-  const merged = ctl.getSessionDetail(`antigravity:${desktopSid}`, { limit: 50 });
-  assert.equal(merged.session.id, `antigravity:${acpSid}`);
-  assert.notEqual(merged.session.status, "running");
-  assert.ok(merged.session.timeline.some((it) => it.kind === "handoff_divider"));
+  // Desktop session stays independent and continues reflecting live updates from desktop transcript
+  const desktopDetail = ctl.getSessionDetail(`antigravity:${desktopSid}`, { limit: 50 });
+  assert.equal(desktopDetail.session.id, `antigravity:${desktopSid}`);
+  assert.ok(!desktopDetail.session.timeline.some((it) => it.kind === "handoff_divider"));
+  await writeTranscript(
+    desktopBrain,
+    desktopSid,
+    [
+      {
+        step_index: 0,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: "2026-12-18T01:00:00Z",
+        content: "<USER_REQUEST>\n帮我修复 DSH 插件目录\n</USER_REQUEST>",
+      },
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-18T01:00:05Z",
+        content: "银月已查明原因是 desktop 目录被清空，可以一键恢复。",
+      },
+      {
+        step_index: 2,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: runAt,
+        content: "Checking...",
+      },
+      {
+        step_index: 3,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: new Date(Date.now() + 2000).toISOString(),
+        content: "桌面端原会话的新回复仍然可以独立读取。",
+      },
+    ],
+    Date.now() + 2000
+  );
+  const desktopRefreshed = ctl.getSessionDetail(`antigravity:${desktopSid}`, { limit: 50 });
+  assert.equal(desktopRefreshed.session.id, `antigravity:${desktopSid}`);
+  assert.ok(!desktopRefreshed.session.timeline.some((it) => it.kind === "handoff_divider"));
+  assert.ok(
+    desktopRefreshed.session.timeline.some((it) => it.kind === "assistant" && String(it.text || "").includes("桌面端原会话的新回复仍然可以独立读取。")),
+    "Desktop session must continue displaying new desktop replies independently"
+  );
 
-  // 2nd reply (even if sent to old desktop key or new acp key) routes along chain directly to acpSid without duplicate handoff
+  // CLI forked session inherits pre-fork desktop context above handoff_divider, excluding later desktop-only replies
+  const cliMerged = ctl.getSessionDetail(`antigravity:${acpSid}`, { limit: 50 });
+  assert.equal(cliMerged.session.id, `antigravity:${acpSid}`);
+  const divIdx = cliMerged.session.timeline.findIndex((it) => it.kind === "handoff_divider");
+  assert.ok(divIdx > 0, "CLI session must show pre-fork desktop context above handoff_divider");
+  const aboveDivider = cliMerged.session.timeline.slice(0, divIdx);
+  assert.ok(
+    aboveDivider.some((it) => it.kind === "user" && String(it.text || "").includes("帮我修复 DSH 插件目录")),
+    "Pre-fork desktop user turn must appear above divider in CLI session"
+  );
+  assert.ok(
+    aboveDivider.some((it) => it.kind === "assistant" && String(it.text || "").includes("desktop 目录被清空")),
+    "Pre-fork desktop assistant reply must appear above divider in CLI session"
+  );
+  assert.ok(
+    !aboveDivider.some((it) => String(it.text || "").includes("桌面端原会话的新回复仍然可以独立读取。")),
+    "Post-fork desktop-only reply must NOT bleed into CLI session history"
+  );
+
+  // Desktop source session must remain visible in listSessions (not folded away as a linear cross-engine chain)
+  const listed = ctl.listSessions({ force: true, limit: 50 });
+  assert.ok(
+    listed.sessions.some((s) => s.id === `antigravity:${desktopSid}`),
+    "Desktop source session must stay visible in listSessions after official ACP fork"
+  );
+  assert.ok(
+    listed.sessions.some((s) => s.id === `antigravity:${acpSid}`),
+    "Forked ACP CLI session must appear in listSessions"
+  );
+
+  // 2nd reply sent directly to the new ACP CLI session reuses acpSid without duplicate handoff
   const secondRes = await ctl.sendToSession({
-    id: `antigravity:${desktopSid}`,
+    id: `antigravity:${acpSid}`,
     prompt: "第二轮继续追问",
   });
 
@@ -457,6 +533,110 @@ test("Official ACP Only sendToSession on desktop Antigravity session auto-handof
   const secondPromptCall = calls.filter((c) => c.op === "prompt" && c.sessionId === acpSid)[1];
   assert.ok(secondPromptCall);
   assert.match(secondPromptCall.prompt.map((b) => b.text || "").join("\n"), /第二轮继续追问/);
+});
+
+test("Antigravity CLI parser strips localmcp://handoff resource blocks from titles, previews, and first user bubble", async (t) => {
+  const home = await makeTempDir(t, "local-mcp-hof-strip-");
+  const cliBrain = resolveAntigravityCliBrainDir(home);
+  const sidNormal = "f05fcde7-6085-40a9-beaa-0169923806a0";
+  const sidFallback = "a1b2c3d4-6085-40a9-beaa-0169923806a1";
+
+  const payload = JSON.stringify({
+    schemaVersion: "acp-handoff-v1",
+    handoffId: "hof_cd72c068fa83",
+    shortId: "cd72c068",
+    source: { engine: "antigravity", sessionId: "52bf8c36-788f-47d7-8fd2-b99fc87ca766", title: "存储库修复分支数量" },
+    messages: [{ role: "user", content: "old msg" }],
+  });
+
+  await writeTranscript(cliBrain, sidNormal, [
+    {
+      step_index: 0,
+      source: "USER_EXPLICIT",
+      type: "USER_INPUT",
+      status: "DONE",
+      created_at: "2026-12-19T16:49:09Z",
+      content: `<USER_REQUEST>\nContent of localmcp://handoff/cd72c068:\n${payload}\n可以了，不是我之前dsh 修复pr 引起的吧？\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n2026-12-20\n</ADDITIONAL_METADATA>`,
+    },
+    {
+      step_index: 1,
+      source: "MODEL",
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      created_at: "2026-12-19T16:49:15Z",
+      content: "主人放心，完全不是之前那个 PR 引起的。",
+    },
+  ]);
+
+  // Empty prompt after handoff block falls back to source.title
+  await writeTranscript(cliBrain, sidFallback, [
+    {
+      step_index: 0,
+      source: "USER_EXPLICIT",
+      type: "USER_INPUT",
+      status: "DONE",
+      created_at: "2026-12-19T16:50:00Z",
+      content: `<USER_REQUEST>\nContent of localmcp://handoff/cd72c068:\n${payload}\n</USER_REQUEST>`,
+    },
+  ]);
+
+  // Real agy acp compact transcript truncation: <head>\n<truncated N bytes>\n<tail>\n<real prompt>
+  const sidTruncated = "b2c3d4e5-6085-40a9-beaa-0169923806a2";
+  await writeTranscript(cliBrain, sidTruncated, [
+    {
+      step_index: 0,
+      source: "USER_EXPLICIT",
+      type: "USER_INPUT",
+      status: "DONE",
+      created_at: "2026-12-19T16:49:09Z",
+      truncated_fields: ["content"],
+      content: [
+        "<USER_REQUEST>",
+        "Content of localmcp://handoff/cd72c068:",
+        '{"schemaVersion":"acp-handoff-v1","handoffId":"hof_cd72c068fa83","shortId":"cd72c068","source":{"engine":"antigravity","title":"存储库修复分支数量"},"messages":[{"role":"assistant","text":"partial',
+        "<truncated 44877 bytes>",
+        'js](file:///Users/wen/code-developer/local-mcp/scripts/sessions-perf.test.js) 等"}],"time":"2026-12-19T16:47:36Z"}]}',
+        "可以了，不是我之前dsh 修复pr 引起的吧？",
+        "</USER_REQUEST>",
+        "<ADDITIONAL_METADATA>",
+        "2026-12-20",
+        "</ADDITIONAL_METADATA>",
+      ].join("\n"),
+    },
+    {
+      step_index: 1,
+      source: "MODEL",
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      created_at: "2026-12-19T16:49:15Z",
+      content: "主人放心，完全不是之前那个 PR 引起的。",
+    },
+  ]);
+
+  const scanned = scanAntigravitySessions(home, "");
+  const normalSum = scanned.find((s) => s.sessionId === sidNormal);
+  const fallbackSum = scanned.find((s) => s.sessionId === sidFallback);
+  const truncatedSum = scanned.find((s) => s.sessionId === sidTruncated);
+  assert.equal(normalSum?.title, "可以了，不是我之前dsh 修复pr 引起的吧？");
+  assert.ok(!String(normalSum?.title || "").includes("localmcp://handoff/"));
+  assert.equal(fallbackSum?.title, "存储库修复分支数量");
+  assert.equal(truncatedSum?.title, "可以了，不是我之前dsh 修复pr 引起的吧？");
+  assert.ok(!String(truncatedSum?.title || "").includes("<truncated"));
+
+  const normalDetail = loadAntigravitySessionDetail(home, sidNormal);
+  assert.equal(normalDetail?.title, "可以了，不是我之前dsh 修复pr 引起的吧？");
+  const firstUser = normalDetail?.timeline?.find((it) => it.kind === "user");
+  assert.equal(firstUser?.text, "可以了，不是我之前dsh 修复pr 引起的吧？");
+  assert.ok(!String(firstUser?.text || "").includes("schemaVersion"));
+
+  const fallbackDetail = loadAntigravitySessionDetail(home, sidFallback);
+  assert.equal(fallbackDetail?.title, "存储库修复分支数量");
+
+  const truncatedDetail = loadAntigravitySessionDetail(home, sidTruncated);
+  assert.equal(truncatedDetail?.title, "可以了，不是我之前dsh 修复pr 引起的吧？");
+  const truncFirstUser = truncatedDetail?.timeline?.find((it) => it.kind === "user");
+  assert.equal(truncFirstUser?.text, "可以了，不是我之前dsh 修复pr 引起的吧？");
+  assert.ok(!String(truncFirstUser?.text || "").includes("<truncated"));
 });
 
 test("Web UI app.js and built public-dist handle nextSessionKey switching on /api/ui/sessions/send", async () => {
