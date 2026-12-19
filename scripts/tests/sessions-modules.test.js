@@ -3625,3 +3625,55 @@ test("Desktop embed shell preserves ?embed=desktop across URL sync and compact s
   assert.equal(fmt(new Date(now - 3 * 3600_000).toISOString()), "3h");
   assert.equal(fmt(new Date(now - 2 * 86400_000).toISOString()), "2d");
 });
+
+test("Issue #62: DSH respondToPermission refuses queue fallback, disables unsupported UI options, and formats targetAgent without session- truncation", async (t) => {
+  const ctlHome = await makeTempDir(t, "dsh-perm-fix-");
+  const ctlRepo = path.join(ctlHome, "repo");
+  const sid = "session-12345678-aaaa-bbbb-cccc-111122223333";
+  await mkdir(path.join(ctlRepo, ".git"), { recursive: true });
+  await mkdir(path.join(ctlHome, ".dsh", "sessions", "ws1", sid), { recursive: true });
+  await writeFile(path.join(ctlHome, ".dsh", "sessions", "ws1", sid, "session.v4.jsonl.zstd"), "stub", "utf8");
+  await mkdir(path.join(ctlHome, ".dsh", "storages", "session_projcache", "sessions"), { recursive: true });
+  await writeFile(
+    path.join(ctlHome, ".dsh", "storages", "session_projcache", "sessions", `${sid}.json`),
+    JSON.stringify({ record: { identity: { cwd: ctlRepo }, rows: { title: { val: { title: "DSH Test" } } } } }),
+    "utf8"
+  );
+
+  const pushCalls = [];
+  const fakeDshProvider = {
+    probe: () => ({ engine: "dsh", installed: true, available: true, running: true, transport: "dsh_http", supportsPush: true }),
+    pushMessage: async (opts) => { pushCalls.push(opts); return { delivered: true, transport: "dsh_http", sessionId: sid }; },
+  };
+  const ctlCfg = createRuntimeConfig({ cwd: ctlRepo, env: { SECRET_KEY: "test-secret", ALLOW_AGENTS: "1" } });
+  const ctlHub = createAgentHub({ baseDir: path.join(ctlHome, "hub"), defaultCwd: ctlRepo, homeDir: ctlHome, providers: new Map([["dsh", fakeDshProvider]]) });
+  const { openUiDb } = await import("../../src/ui/ui-db.js");
+  const ctlDb = openUiDb(path.join(ctlHome, "ui.sqlite"));
+  const ctl = sessionsEntry.createSessionController({ config: ctlCfg, agentHub: ctlHub, homeDir: ctlHome, uiDb: ctlDb, enableTurnIndexer: false });
+  t.after(async () => { ctl.close?.(); ctlDb?.close(); await ctlHub.close?.(); });
+
+  const waitingTask = ctlHub.store.createTask({ engine: "dsh", sessionId: sid, targetAgent: "dsh:12345678", status: "input_required", transport: "dsh_http", prompt: "Run status", cwd: ctlRepo });
+  ctlHub.store.updateTask(waitingTask.taskId, { inputRequests: { dsh_approval: { requestId: "req-dsh-1", kind: "approval", toolName: "bash", command: "git status", summary: "bash: git status" } } });
+
+  const item = ctl.listSessions({ view: "legacy" }).sessions.find((s) => s.sessionId === sid);
+  assert.equal(item?.pendingPermission?.engine, "dsh");
+  assert.equal(item?.pendingPermission?.remoteReplySupported, false);
+  assert.deepEqual(item?.pendingPermission?.options, []);
+  assert.equal(item?.pendingPermission?.allowDenyInstruction, false);
+
+  await assert.rejects(() => ctl.respondToPermission({ id: `dsh:${sid}`, taskId: waitingTask.taskId, requestId: "req-dsh-1", allow: true }), /暂不支持/);
+  assert.equal(pushCalls.length, 0);
+  assert.equal(ctlHub.store.listTasks({}).filter((x) => x.prompt === "Yes, proceed." || x.prompt === "No, do not proceed.").length, 0);
+
+  await ctlHub.store.updateTask(waitingTask.taskId, { status: "completed", inputRequests: {} });
+  ctl.listSessions({ view: "legacy", force: true });
+  const follow = await ctl.sendToSession({ id: `dsh:${sid}`, prompt: "follow-up after approval" });
+  assert.equal(ctlHub.store.getTask(follow.taskId)?.targetAgent, "dsh:12345678");
+
+  const permCalls = [];
+  fakeDshProvider.respondToPermission = async (payload) => { permCalls.push(payload); return { ok: true, taskId: payload.taskId, approved: Boolean(payload.allow) }; };
+  const replyRes = await ctl.respondToPermission({ id: `dsh:${sid}`, taskId: waitingTask.taskId, requestId: "req-dsh-1", allow: true });
+  assert.equal(replyRes.ok, true);
+  assert.equal(permCalls.length, 1);
+  assert.equal(permCalls[0].requestId, "req-dsh-1");
+});

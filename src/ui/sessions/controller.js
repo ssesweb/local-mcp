@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { normalizeRunningSendMode } from "../../core/config.js";
+import { formatShortAgentId } from "../../agents/hub.js";
 import { resolveAcpAgentDefinition } from "../../agents/acp-registry.js";
 import {
   detectAntigravityStorageFromPath,
@@ -1154,7 +1155,7 @@ export function createSessionController({
     const initialBaselineMtimeMs = Number(session.sourceMtimeMs || session.mtimeMs || 0);
     const task = agentHub.store.createTask({
       engine: session.engine,
-      targetAgent: `${session.engine}:${session.sessionId.slice(0, 8)}`,
+      targetAgent: formatShortAgentId(session.engine, session.sessionId),
       fromAgent: "web-ui",
       sessionId: session.sessionId,
       title: summarizeTitle(cleanPrompt, session.title),
@@ -1962,12 +1963,29 @@ export function createSessionController({
     }
 
     if (resolvedEngine === "dsh" && !isAcpTarget) {
-      const approved = !cancelled && (typeof allow === "boolean" ? allow : optionId !== "deny");
-      const denyText = String(userDenyInstruction || "").trim();
-      const followText = approved ? "Yes, proceed." : denyText || "No, do not proceed.";
-      const sent = await dispatchFollowUpNow(foundSession || { id, engine: "dsh", sessionId: resolvedSessionId }, followText, {});
-      emitChange({ type: "session_permission_resolved", sessionId: id || resolvedSessionId, taskId: sent?.taskId || resolvedTaskId });
-      return { ok: true, engine: "dsh", approved, ...sent };
+      const provider = agentHub?.providers?.get?.("dsh");
+      if (!provider || typeof provider.respondToPermission !== "function") {
+        throw new Error("当前 DSH 暂不支持远程权限审批，请在 DeepSeek Harness 桌面端完成审批");
+      }
+      const res = await provider.respondToPermission({
+        taskId: resolvedTaskId,
+        sessionId: resolvedSessionId,
+        requestId,
+        optionId,
+        allow,
+        cancelled: Boolean(cancelled),
+        userDenyInstruction,
+        responses,
+      });
+      if (!res?.ok) {
+        throw new Error(res?.error || "DSH 权限审批响应失败");
+      }
+      emitChange({
+        type: "session_permission_resolved",
+        sessionId: id || resolvedSessionId,
+        taskId: res.taskId || resolvedTaskId,
+      });
+      return { ok: true, engine: "dsh", ...res };
     }
 
     const res = await agentHub.respondToAcpPermission({

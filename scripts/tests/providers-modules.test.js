@@ -70,6 +70,7 @@ import { resolveElectronNodeExecPath, shouldInjectElectronRunAsNode } from "../.
 import { createAgentHub } from "../../src/agents/hub.js";
 import { scanZCodeSessions } from "../../src/ui/sessions/zcode.js";
 import {
+  callDshRpc,
   createDshAdapter,
   decodeBase64Url,
   encodeBase64Url,
@@ -3080,4 +3081,39 @@ test("Windows verbatim prefix stripping, SemVer Codex binary ranking, and active
   });
   assert.equal(offlineSteer.supported, false);
   assert.equal(offlineSteer.reason, "unsupported_platform");
+});
+
+test("Issue #62: mintDshAuthCookie caches per (authority, secret), renews near expiry, and invalidates on 401", async () => {
+  const secretA = Buffer.alloc(32, 0x11);
+  const secretB = Buffer.alloc(32, 0x22);
+  const t0 = 1_750_000_000_000;
+
+  const c1 = mintDshAuthCookie("127.0.0.1:19191", secretA, t0);
+  const c2 = mintDshAuthCookie("127.0.0.1:19191", secretA, t0 + 60_000);
+  assert.equal(c1, c2);
+
+  const cRenewed = mintDshAuthCookie("127.0.0.1:19191", secretA, t0 + 56 * 60_000);
+  assert.notEqual(cRenewed, c1);
+  assert.notEqual(mintDshAuthCookie("127.0.0.1:19191", secretB, t0), c1);
+  assert.notEqual(mintDshAuthCookie("127.0.0.1:19192", secretA, t0), c1);
+
+  const sentCookies = [];
+  let force401 = false;
+  const mockFetch = async (_url, init) => {
+    sentCookies.push(init.headers.cookie);
+    if (force401) return new Response("unauthorized", { status: 401 });
+    return new Response(JSON.stringify({ type: "server-response", result: { ok: true, value: {} } }), { status: 200 });
+  };
+  const server = { baseUrl: "http://127.0.0.1:19193", authority: "127.0.0.1:19193", secret: secretA, cookie: "" };
+  await callDshRpc(server, "session/list", { _request: {} }, mockFetch);
+  await callDshRpc(server, "session/list", { _request: {} }, mockFetch);
+  assert.equal(sentCookies[0], sentCookies[1]);
+
+  force401 = true;
+  await assert.rejects(() => callDshRpc(server, "session/list", { _request: {} }, mockFetch), /HTTP 401/);
+  force401 = false;
+  await callDshRpc(server, "session/list", { _request: {} }, mockFetch);
+  assert.equal(sentCookies.length, 4);
+  assert.equal(typeof sentCookies[3], "string");
+  assert.ok(sentCookies[3].startsWith("dsh-auth-"));
 });

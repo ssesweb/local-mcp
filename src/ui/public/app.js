@@ -17113,9 +17113,10 @@ function renderPermissionBannerMarkup(detail) {
       return `<button type="button" class="${cls}" data-action="acp-permission" data-session-id="${esc(detail.id)}" data-task-id="${esc(detail.activeTaskId || "")}" data-request-id="${esc(perm.requestId || "")}" data-option-id="${esc(opt.optionId)}" data-interaction-type="${esc(perm.interactionType || "")}" data-trajectory-id="${esc(perm.trajectoryId || "")}" data-step-index="${esc(perm.stepIndex ?? "")}" data-abs-uri="${esc(perm.absolutePathUri || "")}" data-proposed-cmd="${esc(perm.proposedCommandLine || "")}"${allowAttr}${scopeAttr}${state.permissionBusy ? " disabled" : ""}>${esc(label)}</button>`;
     })
     .join("");
-  const cancelBtn = isAg
-    ? ""
-    : `<button type="button" class="btn btn-ghost" data-action="acp-permission" data-session-id="${esc(detail.id)}" data-task-id="${esc(detail.activeTaskId || "")}" data-request-id="${esc(perm.requestId || "")}" data-cancelled="1"${state.permissionBusy ? " disabled" : ""}>${esc(UI_COPY.session.permissionCancel || "Cancel")}</button>`;
+  const cancelBtn =
+    isAg || perm.remoteReplySupported === false
+      ? ""
+      : `<button type="button" class="btn btn-ghost" data-action="acp-permission" data-session-id="${esc(detail.id)}" data-task-id="${esc(detail.activeTaskId || "")}" data-request-id="${esc(perm.requestId || "")}" data-cancelled="1"${state.permissionBusy ? " disabled" : ""}>${esc(UI_COPY.session.permissionCancel || "Cancel")}</button>`;
   const denyInputHtml = perm.allowDenyInstruction
     ? `<input type="text" id="permission-deny-input" class="permission-deny-input" placeholder="${esc(UI_COPY.session.agDenyPlaceholder || "Optional: tell the agent what to do instead")}" autocomplete="off" />`
     : "";
@@ -17129,7 +17130,7 @@ function renderPermissionBannerMarkup(detail) {
       <div class="permission-title">${esc(perm.title || "")}</div>
       ${locText ? `<pre class="permission-meta">${esc(locText)}</pre>` : ""}
       ${denyInputHtml}
-      <div class="permission-actions">${btnHtml}${cancelBtn}</div>
+      ${btnHtml || cancelBtn ? `<div class="permission-actions">${btnHtml}${cancelBtn}</div>` : ""}
     </div>
   `;
 }

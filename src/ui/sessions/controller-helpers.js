@@ -776,6 +776,7 @@ export function resolveSessionTaskCalibration(agentHub, scheduleTaskInspectRecon
 
   const acpTimeline = authTask.transport === "acp" ? agentHub.acpManager?.readTaskTimeline?.(authTask.taskId) : null;
   const rawDshApproval = authTask.inputRequests?.dsh_approval || null;
+  const canReplyDshPerm = typeof agentHub?.providers?.get?.("dsh")?.respondToPermission === "function";
   const normalizedDshPerm = rawDshApproval
     ? {
         engine: "dsh",
@@ -784,11 +785,14 @@ export function resolveSessionTaskCalibration(agentHub, scheduleTaskInspectRecon
         title: String(rawDshApproval.summary || "DSH waiting for approval"),
         command: String(rawDshApproval.command || ""),
         locations: [],
-        allowDenyInstruction: true,
-        options: [
-          { optionId: "allow_once", kind: "allow_once", allow: true, labelKey: "permissionAllowOnce", name: "Allow Once" },
-          { optionId: "deny", kind: "reject_once", allow: false, labelKey: "permissionRejectOnce", name: "Reject" },
-        ],
+        allowDenyInstruction: canReplyDshPerm,
+        remoteReplySupported: canReplyDshPerm,
+        options: canReplyDshPerm
+          ? [
+              { optionId: "allow_once", kind: "allow_once", allow: true, labelKey: "permissionAllowOnce", name: "Allow Once" },
+              { optionId: "deny", kind: "reject_once", allow: false, labelKey: "permissionRejectOnce", name: "Reject" },
+            ]
+          : [],
       }
     : null;
   const pendingQuestion = showPendingPermission

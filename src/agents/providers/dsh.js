@@ -89,16 +89,33 @@ export function readDshBrowserSessionSecret(dshHomeOverride) {
   }
 }
 
+const DSH_COOKIE_CACHE = new Map();
+const DSH_COOKIE_TTL_MS = 3600_000;
+const DSH_COOKIE_REFRESH_MARGIN_MS = 5 * 60_000;
+
 export function mintDshAuthCookie(authority, secretBuf, nowMs = Date.now()) {
   if (!authority || !Buffer.isBuffer(secretBuf) || secretBuf.byteLength !== 32) return "";
+  const effectiveNow = Math.floor(nowMs);
+  const cacheKey = `${authority}\0${secretBuf.toString("hex")}`;
+  const cached = DSH_COOKIE_CACHE.get(cacheKey);
+  if (
+    cached &&
+    effectiveNow >= cached.issuedAt &&
+    effectiveNow < cached.expiresAt - DSH_COOKIE_REFRESH_MARGIN_MS
+  ) {
+    return cached.cookie;
+  }
   const cookieName = `dsh-auth-${encodeBase64Url(createHash("sha256").update(authority).digest())}`;
-  const issuedAt = Math.max(0, Math.floor(nowMs) - 1000);
-  const expiresAt = issuedAt + 3600_000;
+  const issuedAt = Math.max(0, effectiveNow - 1000);
+  const expiresAt = issuedAt + DSH_COOKIE_TTL_MS;
   const body = encodeBase64Url(
     Buffer.from(JSON.stringify({ version: 1, authority, issuedAt, expiresAt }), "utf8")
   );
   const sig = encodeBase64Url(createHmac("sha256", secretBuf).update(body).digest());
-  return `${cookieName}=v1.${body}.${sig}`;
+  const cookie = `${cookieName}=v1.${body}.${sig}`;
+  if (DSH_COOKIE_CACHE.size > 32) DSH_COOKIE_CACHE.clear();
+  DSH_COOKIE_CACHE.set(cacheKey, { cookie, issuedAt, expiresAt });
+  return cookie;
 }
 
 const execProbe = promisify(execFile);
@@ -238,6 +255,9 @@ export async function callDshRpc(server, method, args, runFetch, { timeoutMs = 8
       }),
     });
     if (!res.ok) {
+      if (res.status === 401 && !server.cookie && Buffer.isBuffer(server.secret) && server.authority) {
+        DSH_COOKIE_CACHE.delete(`${server.authority}\0${server.secret.toString("hex")}`);
+      }
       throw new Error(`DSH HTTP RPC ${method} returned HTTP ${res.status}`);
     }
     const json = await res.json().catch(() => null);
