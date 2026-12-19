@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>LocalMCP Web Planner</title>
+    <style>
+      body { margin: 0; padding: 12px; width: 320px; font: 14px/1.4 system-ui, sans-serif; }
+      label { display: block; margin-top: 8px; }
+      input { box-sizing: border-box; width: 100%; padding: 6px; margin-top: 4px; }
+      button { margin-top: 10px; padding: 6px 12px; }
+      #status { margin-top: 8px; white-space: pre-wrap; }
+    </style>
+  </head>
+  <body>
+    <strong>LocalMCP Web Planner</strong>
+    <label>LocalMCP 地址 <input id="endpoint" type="url" value="http://127.0.0.1:20549" /></label>
+    <label>配对令牌 <input id="token" type="password" autocomplete="off" /></label>
+    <button id="connect" type="button">连接</button>
+    <button id="disconnect" type="button">断开</button>
+    <div id="status">未连接</div>
+    <script src="popup.js"></script>
+  </body>
+</html>

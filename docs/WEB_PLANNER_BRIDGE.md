@@ -1,0 +1,115 @@
+# LocalMCP Web Planner Bridge（Web AI 规划层桥接）
+
+> 状态：骨架 v0.1（`feat/web-planner`）。本文记录经过 Google AI 模式
+> （Tabbit CLI）实测的协议，以及 LocalMCP 与浏览器扩展的模块边界。
+
+## 1. 定位
+
+网页 AI（Google AI 模式等）没有 MCP 接口，上下文也受平台控制。因此不把它
+当作执行者，只当作**云端规划层**：
+
+- 网页 AI：拆解目标、选下一步、写任务描述
+- LocalMCP：上下文真源、权限、审计、本地 Agent 调度
+- 本地 Agent：真正执行（通过既有 `agent_dispatch`）
+
+数据流：
+
+```text
+LocalMCP(goal) ─► 扩展 ─► Google AI 模式(规划) ─► 单条 JSON 计划
+     ▲                                              │
+     └── 状态回注（摘要） ◄── 本地执行结果 ◄── LocalMCP 执行
+```
+
+## 2. 协议 v1
+
+每轮只允许输出一个 JSON 对象，三种之一：
+
+```json
+{"op":"delegate","agent":"A","task":"给执行器的一句任务","reason":"一句原因"}
+{"op":"ask_user","question":"一个问题"}
+{"op":"done","summary":"完成摘要"}
+```
+
+### 首轮 Prompt（实测通过）
+
+```text
+请帮我规划下一步。请只输出一个 JSON 对象，不要其他文字，格式三选一：
+{"op":"delegate","agent":"A","task":"给执行器的一句任务","reason":"一句原因"}
+{"op":"ask_user","question":"一个问题"}
+{"op":"done","summary":"完成摘要"}
+可用执行器代号：A=写代码，B=写代码，C=调研。agent 字段填代号。
+目标：{goal}。已完成的步骤：{无|摘要}。请输出下一步。
+```
+
+### 状态回注（实测通过）
+
+```text
+状态回注：目标：{goal}。已完成：{completed}。执行结果：{result}。请根据以上状态输出下一步，仍然只输出一个 JSON 对象，不要其他文字，格式三选一：
+（同样三行 schema）
+可用执行器代号：A=写代码，B=写代码，C=调研。
+```
+
+`result` 使用紧凑摘要，例如 `{"ok":true,"summary":"package.json 的 name 字段值为 local-mcp"}`。
+
+### 校验失败反馈（实测通过）
+
+- 格式错误：`格式校验未通过：上一轮的回复不是合法 JSON。请重新只输出一个合法的 JSON 对象，不要其他文字，格式三选一：…`
+- 结构错误：`结构校验未通过：上一轮的 JSON 不符合要求（{detail}）。请修正并重新只输出一个合法的 JSON 对象，不要其他文字，格式三选一：…`
+
+**不要回显非法原文**（会导致 Google 直接拒答“似乎无法针对此搜索生成回答”）。
+
+### 实测约束（Tabbit + Google AI 模式）
+
+- 提示词里禁止出现真实引擎名 `codex` / `claude-code` / `gemini-cli` → 会被拒答；
+  必须用代号（A/B/C），映射表只留在本地。
+- 提示词要短（约 300 字）；长模板 / “角色设定”式长文会被拒答。
+- 临时对话固定 Hydrogen，只有普通 AI 模式能选 Helium / Neon / Carbon；
+  模型选择按会话生效，切换后要在当前会话立刻发送。
+- 发送按钮启用有延迟；发送后用「AI 模式正在思考您的查询」→
+  「AI 模式回答已准备就绪」判断完成。
+- 临时对话在 `veil.goog` iframe 内（`all_frames: true` 必须开）。
+- 失败会被上下文传染：被拒答后应开新会话，不要原地重试。
+
+## 3. 模块边界（骨架）
+
+```
+src/bridge/web-planner/
+  protocol.js   # 纯解析/校验：parsePlannerReply / validatePlannerPlan
+  prompt.js     # 首轮 prompt、状态回注、校验失败反馈的文案构造
+  state.js      # 纯状态机：idle → awaiting_plan → executing → … → done
+  executor.js   # plan.op → LocalMCP 动作（delegate → agent_dispatch）
+  pairing.js    # 6 位一次性配对码 → 256-bit token
+extension/
+  manifest.json                     # MV3，仅 google search / veil.goog / loopback
+  src/background.js                 # 回环 WebSocket 骨架
+  src/content/google-ai-mode.js     # DOM 助手（找输入框 / 发送按钮）
+  src/popup.html + src/popup.js     # 配对输入与连接状态
+```
+
+## 4. 状态机
+
+```
+idle --prompt_sent--> awaiting_plan --plan_received(delegate)--> executing
+                                              ├─(ask_user)--> awaiting_user --user_answer--> awaiting_plan
+                                              └─(done)------> done
+executing --delegate_result--> awaiting_plan
+任意状态 --stop--> stopped
+```
+
+`MAX_PLAN_ROUNDS = 8`；`state.js` 是纯函数，后续可原样落盘到 `ui-db`。
+
+## 5. 安全边界
+
+- 扩展只授权 `www.google.com/search*`、`veil.goog/*` 与 `127.0.0.1/localhost`。
+- 配对 token 只存在 `chrome.storage.local`，不暴露给页面 MAIN world。
+- 模型输出按不可信文本处理：先 `parsePlannerReply` 校验，再 `resolvePlannerAction`；
+  未知 alias 直接拒绝。
+- 默认只读工具；写文件/执行命令仍走既有权限提醒卡片。
+- 只把压缩摘要和 artifact 句柄回注，整份文件不进入网页上下文。
+
+## 6. 待办（下一步）
+
+- `src/server.js` 挂 `/api/web-planner/*` 路由与 `/api/web-planner/ws` upgrade。
+- 扩展与 LocalMCP 的配对 UI（6 位码）与连接握手。
+- `agent_dispatch` 真实调用、轮次预算与急停。
+- Tabbit CLI 全链路 E2E（本轮已覆盖协议文案，不跑在 CI 中）。
