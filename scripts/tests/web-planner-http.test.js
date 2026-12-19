@@ -124,6 +124,10 @@ test("web planner http: run routes bind to the orchestrator (create/reply/result
       calls.push(["handleReply", id, text]);
       return { ok: true, kind: "delegate", taskId: "task-1" };
     },
+    answerUser: (id, answer) => {
+      calls.push(["answerUser", id, answer]);
+      return { ok: true, prompt: "prompt-answer", state: { runId: id, status: "awaiting_plan" } };
+    },
     completeDelegate: (id, result) => {
       calls.push(["completeDelegate", id, result]);
       return { ok: true, prompt: "prompt-2" };
@@ -181,6 +185,27 @@ test("web planner http: run routes bind to the orchestrator (create/reply/result
     { auth, orchestrator }
   );
   assert.equal(JSON.parse(resultRes.out.body).prompt, "prompt-2");
+
+  const answerRes = makeResponse();
+  await handleWebPlannerRequest(
+    makeRequest({ method: "POST", body: { answer: "package.json" } }),
+    answerRes,
+    new URL("http://localhost/api/web-planner/runs/wp-1/answer"),
+    { auth, orchestrator }
+  );
+  assert.equal(answerRes.out.statusCode, 200);
+  assert.equal(JSON.parse(answerRes.out.body).prompt, "prompt-answer");
+  assert.deepEqual(calls.find(call => call[0] === "answerUser"), ["answerUser", "wp-1", "package.json"]);
+
+  const emptyAnswerRes = makeResponse();
+  await handleWebPlannerRequest(
+    makeRequest({ method: "POST", body: { answer: "   " } }),
+    emptyAnswerRes,
+    new URL("http://localhost/api/web-planner/runs/wp-1/answer"),
+    { auth, orchestrator }
+  );
+  assert.equal(emptyAnswerRes.out.statusCode, 400);
+  assert.equal(JSON.parse(emptyAnswerRes.out.body).error, "answer_required");
 
   const stopRes = makeResponse();
   await handleWebPlannerRequest(

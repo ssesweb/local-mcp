@@ -81,6 +81,7 @@ src/bridge/web-planner/
   pairing.js    # 6 位一次性配对码 → 256-bit token
   orchestrator.js # 轮次预算、状态推进、agent_dispatch 调度与急停
   tool-bridge.js  # delegate 动作 → 真实 agent_dispatch / agent_result 工具调用
+  e2e-stub.js     # 仅 LOCALMCP_WEB_PLANNER_E2E_STUB=1 的确定性 agent_dispatch 桩
 extension/
   manifest.json                     # MV3，仅 google search / veil.goog / loopback
   src/background.js                 # pair/redeem 兑换、token 存储、回环 WebSocket 与状态广播
@@ -102,6 +103,7 @@ desktop/runtime-manager.cjs         # workbenchApi 放行 /api/web-planner/pair/
 | `POST /api/web-planner/runs` | 新建运行并返回首轮 prompt（`{ goal, maxRounds? }`） |
 | `GET /api/web-planner/runs` / `GET …/runs/:id` | 运行快照（含 `roundBudget` / `activeTaskId`） |
 | `POST /api/web-planner/runs/:id/reply` | 提交网页 AI 回复；`delegate` 时真实调用 `agent_dispatch` |
+| `POST /api/web-planner/runs/:id/answer` | 回答 `ask_user` 问题并产出下一轮状态回注 prompt |
 | `POST /api/web-planner/runs/:id/result` | 回填委派结果并产出下一轮状态回注 prompt |
 | `POST /api/web-planner/runs/:id/stop` / `…/runs/stop-all` | 急停并取消 `activeTaskId` |
 
@@ -156,4 +158,34 @@ executing --delegate_result--> awaiting_plan
 - ~~LocalMCP 设置页的配对 UI（显示 6 位码与剩余时间）~~（已完成：设置页 `data-settings-sec="web-planner"`）。
 - ~~扩展 background 的 pair/redeem 请求与连接状态联动~~（已完成：background 兑换 + 状态广播）。
 - ~~`agent_dispatch` 真实调用、轮次预算与急停~~（已完成：orchestrator + tool-bridge）。
-- Tabbit CLI 全链路 E2E（本轮已覆盖协议文案，不跑在 CI 中）。
+- ~~Tabbit CLI 全链路 E2E~~（已完成：`scripts/web-planner-tabbit-e2e.mjs`，见第 7 节，不跑在 CI 中）。
+
+## 7. Tabbit CLI 全链路 E2E
+
+`scripts/web-planner-tabbit-e2e.mjs`（`npm run e2e:web-planner`）用 Tabbit CLI 驱动真实
+Google AI 模式页面，把 `LocalMCP HTTP → 规划 prompt → 网页 AI 回答 → /reply → delegate →
+/result → 状态回注 → 下一轮` 整条链路走通。不跑在 CI 中，需要本机已装 Tabbit CLI 且浏览器已登录
+Google。
+
+现场实测：约 23 秒、2 轮（首轮 `delegate` → 回填 → 次轮 `done`），最终 `status=done`、`round=2`。
+
+```bash
+node scripts/web-planner-tabbit-e2e.mjs --goal "确认 package.json 的 name 字段" --report e2e-report.json
+```
+
+- 隔离环境：随机回环端口 + 临时 `LOCALMCP_RUNTIME_DIR`，`CONNECTION_MODE=local`，随机
+  `SECRET_KEY`，`ALLOW_WRITES=0`、`ALLOW_SHELL=0`、`ALLOW_AGENTS=1`。
+- 前置链路：`/status` → `pair/issue` → `pair/redeem` → `pair/verify` → WS `hello` / `ping` 握手。
+- Tabbit 驱动：`tabbit-cli nodejs --task <name>` 新开 `google.com/search?udm=50` → 点
+  「发起临时对话」→ 在 `veil.goog` iframe 的 `textarea[placeholder="尽情提问"]` 填 prompt →
+  点 `button[aria-label="发送"]` → 轮询 body，直到「的回复」之后的文本可 `JSON.parse`（或
+  「似乎无法针对」拒答）。后续轮复用同一任务页（用 `context.pages()` 找带 veil frame 的页）。
+- 解析回传：`extractGoogleAiModeReply(bodyText)` → `parsePlannerReply` → `POST …/reply`；
+  `delegate` 走 `/result` 并回填摘要得到状态回注 prompt，`ask_user` 走 `/answer`，`done` 收尾；
+  非法 JSON 用 `/reply` 返回的 `feedback` 进入下一轮。
+- `LOCALMCP_WEB_PLANNER_E2E_STUB=1` 时 server 使用 `src/bridge/web-planner/e2e-stub.js` 的
+  确定性 dispatcher（记录 `engine/prompt`，返回合成 `wp-e2e-task-N`），不启动任何真实本地引擎。
+- 常用参数：`--goal`、`--max-rounds`（默认 3）、`--timeout-ms`（默认 180000）、`--report <json>`、
+  `--keep-task`、`--keep-artifacts`、`--tabbit-cli`、`--instance`（默认取 `tabbit-cli diagnose`
+  的 `selector`，或 `TABBIT_PLAYWRIGHT_INSTANCE`）。
+- 收尾：`stop-all` → `tabbit-cli finish --task <name> --discard` → 终止 server → 清理临时目录。

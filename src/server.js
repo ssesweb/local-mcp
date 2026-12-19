@@ -23,6 +23,7 @@ import { createPeerStore } from "./peers/store.js";
 import { handleWebPlannerRequest, handleWebPlannerUpgrade } from "./bridge/web-planner/http.js";
 import { createWebPlannerOrchestrator } from "./bridge/web-planner/orchestrator.js";
 import { createWebPlannerToolBridge, WEB_PLANNER_TOOL_AUTH } from "./bridge/web-planner/tool-bridge.js";
+import { createWebPlannerE2EStub } from "./bridge/web-planner/e2e-stub.js";
 
 const config = createRuntimeConfig();
 const audit = createAuditLogger({ auditDir: config.state.auditDir });
@@ -343,9 +344,13 @@ const webPlannerToolBridge = createWebPlannerToolBridge({
   callTool: (name, args) =>
     registry.callTool({ params: { name, arguments: args } }, WEB_PLANNER_TOOL_AUTH),
 });
+const webPlannerE2EStub =
+  String(process.env.LOCALMCP_WEB_PLANNER_E2E_STUB || "").trim() === "1" && config.state.connectionMode === "local"
+    ? createWebPlannerE2EStub()
+    : null;
 const webPlannerOrchestrator = createWebPlannerOrchestrator({
-  dispatchAgent: webPlannerToolBridge.dispatchAgent,
-  cancelAgent: webPlannerToolBridge.cancelAgent,
+  dispatchAgent: webPlannerE2EStub ? webPlannerE2EStub.dispatchAgent : webPlannerToolBridge.dispatchAgent,
+  cancelAgent: webPlannerE2EStub ? webPlannerE2EStub.cancelAgent : webPlannerToolBridge.cancelAgent,
 });
 
 const SERVER_SECURITY_HEADERS = {

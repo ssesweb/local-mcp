@@ -10,6 +10,7 @@
  *   GET  /api/web-planner/runs          -> list run snapshots
  *   GET  /api/web-planner/runs/:id      -> run snapshot
  *   POST /api/web-planner/runs/:id/reply   -> parse a planner reply (and dispatch)
+ *   POST /api/web-planner/runs/:id/answer  -> answer an ask_user question
  *   POST /api/web-planner/runs/:id/result  -> report a delegate result
  *   POST /api/web-planner/runs/:id/stop    -> emergency stop
  *   WS   /api/web-planner/ws?token=...
@@ -86,7 +87,7 @@ function parseWebPlannerRunPath(pathname) {
   const rest = pathname.slice(prefix.length);
   const [rawId, action = ""] = rest.split("/");
   if (!rawId) return null;
-  if (action && !["reply", "result", "stop"].includes(action)) return null;
+  if (action && !["reply", "answer", "result", "stop"].includes(action)) return null;
   let runId = "";
   try {
     runId = decodeURIComponent(rawId);
@@ -227,6 +228,13 @@ export async function handleWebPlannerRequest(req, res, url, { auth, orchestrato
           return true;
         }
         result = await orchestrator.handleReply(runPath.runId, text);
+      } else if (runPath.action === "answer") {
+        const answer = typeof body?.answer === "string" ? body.answer : body?.text;
+        if (typeof answer !== "string" || !answer.trim()) {
+          sendJson(res, 400, { ok: false, error: "answer_required" });
+          return true;
+        }
+        result = orchestrator.answerUser(runPath.runId, answer);
       } else if (runPath.action === "result") {
         result = orchestrator.completeDelegate(runPath.runId, {
           ok: body?.ok !== false,
