@@ -87,6 +87,7 @@ export function parseDoubaoSessionListJson(rawInput) {
         preview: summarizeTitle(titleRaw, ""),
         canReply: true,
         canStop: false,
+        extra: { source: "doubao_cli" },
       })
     );
   }

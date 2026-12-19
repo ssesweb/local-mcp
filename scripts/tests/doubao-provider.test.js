@@ -33,6 +33,7 @@ import {
   scanDoubaoSessions,
 } from "../../src/ui/sessions/doubao.js";
 import { normalizeSessionLookupId } from "../../src/ui/sessions/controller-helpers.js";
+import { createSnapshotStore } from "../../src/ui/sessions/snapshot-store.js";
 
 async function makeTempDir(t) {
   const dir = await realpath(await mkdtemp(path.join(os.tmpdir(), "lmcp-doubao-test-")));
@@ -739,4 +740,83 @@ test("Issue #65: getEngineModelCatalog resolves Windows .cmd shims safely via re
   assert.deepEqual(failCat.doubao?.models, []);
   assert.equal(warnings.length, 1);
   assert.match(warnings[0], /\[ModelCatalog\] doubao model probe failed \(doubao\.cmd\): code=EINVAL spawn EINVAL/);
+});
+
+test("snapshot-store merges doubao_cli sessions from provider and keeps them without disk db_storage.json", async (t) => {
+  const root = await makeTempDir(t);
+  const home = path.join(root, "home");
+  await mkdir(home, { recursive: true });
+
+  const parsed = parseDoubaoSessionListJson(
+    JSON.stringify({
+      type: "result",
+      subtype: "success",
+      is_error: false,
+      result: {
+        type: "session_list",
+        count: 1,
+        sessions: [
+          {
+            session_id: "38461228616595458",
+            title: "Doubao CLI Session",
+            updated_at: "2026-12-19T12:22:03.000Z",
+            cwd: home,
+          },
+        ],
+      },
+    })
+  );
+  assert.equal(parsed.sessions.length, 1);
+  assert.equal(parsed.sessions[0].source, "doubao_cli");
+
+  let refreshCalls = 0;
+  let cachedSessions = [...parsed.sessions];
+  const doubaoProvider = {
+    name: "doubao",
+    refreshProbe: async () => {
+      refreshCalls += 1;
+    },
+    listSessions: () => cachedSessions,
+  };
+  const agentHub = {
+    env: { LOCALMCP_INLINE_SNAPSHOT_SYNC: "1" },
+    providers: new Map([["doubao", doubaoProvider]]),
+    store: {
+      baseDir: "",
+      listRegistered: () => [],
+      listTasks: () => [],
+      hasActiveTasks: () => false,
+    },
+    probeEngines: () => [{ engine: "doubao", available: true, cliReady: true, transport: "doubao_cli" }],
+  };
+  const events = new EventEmitter();
+  const config = { state: { allowedRoots: [], disabledSessionEngines: [] } };
+  const store = createSnapshotStore({
+    config,
+    agentHub,
+    homeDir: home,
+    uiDb: null,
+    followUpQueues: new Map(),
+    discoveredCollabHints: new Map(),
+    events,
+    scheduleTaskInspectReconcile: () => {},
+    isClosed: () => false,
+  });
+
+  const snap = store.getSnapshot({ force: true });
+  const hit = snap.sortedList.find((s) => s.id === "doubao:38461228616595458");
+  assert.ok(hit, "expected doubao_cli session to be retained without sourcePath/db_storage.json");
+  assert.equal(hit.source, "doubao_cli");
+  assert.equal(hit.title, "Doubao CLI Session");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(refreshCalls, 1, "expected snapshot sync to trigger throttled doubao refreshProbe");
+
+  // Disabled engine must exclude doubao CLI sessions.
+  config.state.disabledSessionEngines = ["doubao"];
+  const disabledSnap = store.getSnapshot({ force: true });
+  assert.equal(
+    disabledSnap.sortedList.some((s) => s.engine === "doubao"),
+    false
+  );
+  store.stopBackgroundSync();
 });

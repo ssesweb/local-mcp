@@ -41,6 +41,7 @@ const PROJECTS_CACHE_TTL_MS = 60_000;
 const ECO_CACHE_TTL_MS = 60_000;
 const BG_SYNC_MIN_GAP_MS = 4_000;
 const PROBE_REUSE_BG_MS = 60_000;
+const DOUBAO_CLI_REFRESH_TTL_MS = 60_000;
 const WAL_CHECKPOINT_INTERVAL_MS = 10 * 60_000;
 const SNAPSHOT_WORKER_URL = new URL("./snapshot-worker.js", import.meta.url);
 
@@ -86,6 +87,9 @@ export function createSnapshotStore({
   let lastBgSyncFinishedAt = 0;
   let lastProbesAt = 0;
   let lastWalMaintenanceAt = 0;
+  let doubaoRefreshInFlight = false;
+  let lastDoubaoRefreshAt = 0;
+  let lastDoubaoSig = "";
 
   function resolveDisabledSpec() {
     const disabledList = (Array.isArray(config.state.disabledSessionEngines) ? config.state.disabledSessionEngines : [])
@@ -155,6 +159,7 @@ export function createSnapshotStore({
           s.source === "workbuddy_sqlite" ||
           s.source === "cursor_sqlite" ||
           s.source === "cursor_transcript" ||
+          s.source === "doubao_cli" ||
           Number(s.totalTurns || 0) > 0)
     );
   }
@@ -362,6 +367,91 @@ export function createSnapshotStore({
     return { probes, probeMap: new Map(probes.map((p) => [p.engine, p])) };
   }
 
+  function buildDoubaoListSignature(list) {
+    if (!Array.isArray(list) || list.length === 0) return "";
+    return list
+      .map((s) => `${s?.sessionId || ""}:${Number(s?.mtimeMs || 0)}:${s?.title || ""}:${s?.cwd || ""}`)
+      .join("|");
+  }
+
+  function mergeDoubaoProviderSessions(engineBuckets, disabledSet) {
+    if (disabledSet.has("doubao")) return engineBuckets;
+    const doubaoProvider = agentHub?.providers?.get?.("doubao");
+    if (!doubaoProvider || typeof doubaoProvider.listSessions !== "function") return engineBuckets;
+    let providerSessions = [];
+    try {
+      providerSessions = doubaoProvider.listSessions({ limit: MAX_SESSIONS_PER_ENGINE }) || [];
+    } catch {
+      return engineBuckets;
+    }
+    if (providerSessions.length === 0) return engineBuckets;
+
+    let foundBucket = false;
+    const nextBuckets = engineBuckets.map(([eng, list]) => {
+      if (eng !== "doubao") return [eng, list];
+      foundBucket = true;
+      const bySid = new Map();
+      for (const s of Array.isArray(list) ? list : []) {
+        if (s?.sessionId) bySid.set(s.sessionId, s);
+      }
+      for (const s of providerSessions) {
+        if (!s?.sessionId) continue;
+        const prev = bySid.get(s.sessionId);
+        bySid.set(
+          s.sessionId,
+          prev
+            ? {
+                ...prev,
+                ...s,
+                cwd: s.cwd || prev.cwd || "",
+                title: s.title || prev.title || "",
+                mtimeMs: Math.max(prev.mtimeMs || 0, s.mtimeMs || 0),
+                source: prev.source || s.source || "doubao_cli",
+              }
+            : s
+        );
+      }
+      const merged = Array.from(bySid.values())
+        .sort((a, b) => (b.mtimeMs || 0) - (a.mtimeMs || 0))
+        .slice(0, MAX_SESSIONS_PER_ENGINE);
+      return [eng, merged];
+    });
+    if (!foundBucket) {
+      nextBuckets.push(["doubao", providerSessions.slice(0, MAX_SESSIONS_PER_ENGINE)]);
+    }
+    return nextBuckets;
+  }
+
+  function scheduleDoubaoProviderRefresh(disabledSet, probeMap) {
+    if (isClosed() || doubaoRefreshInFlight || disabledSet.has("doubao")) return;
+    const doubaoProvider = agentHub?.providers?.get?.("doubao");
+    if (!doubaoProvider || typeof doubaoProvider.refreshProbe !== "function") return;
+    const probe = probeMap?.get?.("doubao");
+    if (!probe?.cliReady) return;
+    const now = Date.now();
+    if (now - lastDoubaoRefreshAt < DOUBAO_CLI_REFRESH_TTL_MS) return;
+    lastDoubaoRefreshAt = now;
+    doubaoRefreshInFlight = true;
+    Promise.resolve()
+      .then(() => doubaoProvider.refreshProbe())
+      .then(() => {
+        if (isClosed()) return;
+        const nextList =
+          typeof doubaoProvider.listSessions === "function"
+            ? doubaoProvider.listSessions({ limit: MAX_SESSIONS_PER_ENGINE }) || []
+            : [];
+        const nextSig = buildDoubaoListSignature(nextList);
+        if (nextSig !== lastDoubaoSig) {
+          lastDoubaoSig = nextSig;
+          scheduleBackgroundSync({ immediate: true });
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        doubaoRefreshInFlight = false;
+      });
+  }
+
   function commitScannedEngineBuckets({
     engineBuckets,
     disabledSig,
@@ -372,16 +462,18 @@ export function createSnapshotStore({
     projectsOverride = null,
     forceProjects = false,
   }) {
-    const truncatedEngines = engineBuckets
+    const mergedBuckets = mergeDoubaoProviderSessions(engineBuckets, disabledSet);
+    const truncatedEngines = mergedBuckets
       .filter(([, list]) => list.length >= MAX_SESSIONS_PER_ENGINE)
       .map(([eng]) => eng);
 
     const rawList = [
-      ...engineBuckets.flatMap(([, list]) => list),
+      ...mergedBuckets.flatMap(([, list]) => list),
       ...(agentHub.acpManager?.listKnownSessions?.() || [])
         .filter((s) => !disabledSet.has(String(s.engine || "").toLowerCase()))
         .map((s) => ({ ...s, status: normalizeKnownAcpSessionStatus(s.status) })),
     ];
+    scheduleDoubaoProviderRefresh(disabledSet, probeMap);
 
     attachReplyCapabilities(rawList, probeMap, registered);
 
