@@ -1,6 +1,6 @@
 # LocalMCP Web Planner Bridge（Web AI 规划层桥接）
 
-> 状态：骨架 v0.1（`feat/web-planner`）。本文记录经过 Google AI 模式
+> 状态：可运行骨架 v0.2（`feat/web-planner`）。本文记录经过 Google AI 模式
 > （Tabbit CLI）实测的协议，以及 LocalMCP 与浏览器扩展的模块边界。
 
 ## 1. 定位
@@ -79,6 +79,8 @@ src/bridge/web-planner/
   state.js      # 纯状态机：idle → awaiting_plan → executing → … → done
   executor.js   # plan.op → LocalMCP 动作（delegate → agent_dispatch）
   pairing.js    # 6 位一次性配对码 → 256-bit token
+  orchestrator.js # 轮次预算、状态推进、agent_dispatch 调度与急停
+  tool-bridge.js  # delegate 动作 → 真实 agent_dispatch / agent_result 工具调用
 extension/
   manifest.json                     # MV3，仅 google search / veil.goog / loopback
   src/background.js                 # pair/redeem 兑换、token 存储、回环 WebSocket 与状态广播
@@ -97,6 +99,11 @@ desktop/runtime-manager.cjs         # workbenchApi 放行 /api/web-planner/pair/
 | `GET /api/web-planner/pair/verify?token=…` | 校验 token 是否有效 |
 | `GET /api/web-planner/status` | `{ protocol, connections }` 状态 |
 | `WS /api/web-planner/ws?token=…` | 扩展回环 WebSocket（hello / ping-pong） |
+| `POST /api/web-planner/runs` | 新建运行并返回首轮 prompt（`{ goal, maxRounds? }`） |
+| `GET /api/web-planner/runs` / `GET …/runs/:id` | 运行快照（含 `roundBudget` / `activeTaskId`） |
+| `POST /api/web-planner/runs/:id/reply` | 提交网页 AI 回复；`delegate` 时真实调用 `agent_dispatch` |
+| `POST /api/web-planner/runs/:id/result` | 回填委派结果并产出下一轮状态回注 prompt |
+| `POST /api/web-planner/runs/:id/stop` / `…/runs/stop-all` | 急停并取消 `activeTaskId` |
 
 以上全部仅接受直连回环（`isDirectLoopback` + `isLoopbackHostHeader`），
 并额外允许 `chrome-extension://` 的 Origin；其他跨站网页请求 403。
@@ -110,6 +117,18 @@ desktop/runtime-manager.cjs         # workbenchApi 放行 /api/web-planner/pair/
   port（content script）与 `chrome.runtime.sendMessage`（popup）双路发出；断线按
   1s → 2s → 4s → 8s → 16s 退避重连，`chrome.alarms` 每分钟兜底唤醒。
 - 安全：background 只接受 `http://127.0.0.1[:port]` 或 `http://localhost[:port]`，不对其他地址发请求。
+
+### 运行编排与轮次预算（`orchestrator.js` / `tool-bridge.js`）
+
+- `createRun({ goal, maxRounds })` 立即占用第 1 轮并返回 `buildPlannerPrompt` 首轮 prompt；
+  `handleReply(runId, text)` 走 `parsePlannerReply → resolvePlannerAction`，`delegate` 时通过
+  `tool-bridge.js` 真实调用 registry 的 `agent_dispatch` 工具（`from_agent: "web-planner"`）。
+- 默认 `maxRounds = MAX_PLAN_ROUNDS = 8`；每发出一次 prompt `state.round++`，耗尽后
+  `status=stopped`、`stopReason=round_budget_exhausted`，不再产出下一轮 prompt。
+- `completeDelegate(runId, { ok, summary, error })` 产生 `buildStateReinjection` 下一轮 prompt；
+  `answerUser(runId, answer)` 同样消耗下一轮预算。
+- 急停 `stop(runId, reason)` / `stopAll()`（WS 也支持 `web-planner:stop`）将状态置 `stopped`，
+  并以 `agent_result(action="cancel")` 取消 `activeTaskId`；dispatch 返回前被急停时，迟到的 taskId 也会立即补取消。
 
 ## 4. 状态机
 
@@ -136,5 +155,5 @@ executing --delegate_result--> awaiting_plan
 
 - ~~LocalMCP 设置页的配对 UI（显示 6 位码与剩余时间）~~（已完成：设置页 `data-settings-sec="web-planner"`）。
 - ~~扩展 background 的 pair/redeem 请求与连接状态联动~~（已完成：background 兑换 + 状态广播）。
-- `agent_dispatch` 真实调用、轮次预算与急停。
+- ~~`agent_dispatch` 真实调用、轮次预算与急停~~（已完成：orchestrator + tool-bridge）。
 - Tabbit CLI 全链路 E2E（本轮已覆盖协议文案，不跑在 CI 中）。

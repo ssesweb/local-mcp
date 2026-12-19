@@ -110,3 +110,94 @@ test("web planner http: rejects non-loopback requests and unknown paths", async 
   );
   assert.equal(missing.out.statusCode, 404);
 });
+
+test("web planner http: run routes bind to the orchestrator (create/reply/result/stop)", async () => {
+  const calls = [];
+  const orchestrator = {
+    listRuns: () => [{ runId: "wp-1", status: "awaiting_plan" }],
+    createRun: input => {
+      calls.push(["createRun", input]);
+      return { ok: true, runId: "wp-1", prompt: "prompt-1", state: { runId: "wp-1" } };
+    },
+    getRun: id => (id === "wp-1" ? { runId: "wp-1", status: "awaiting_plan" } : null),
+    handleReply: async (id, text) => {
+      calls.push(["handleReply", id, text]);
+      return { ok: true, kind: "delegate", taskId: "task-1" };
+    },
+    completeDelegate: (id, result) => {
+      calls.push(["completeDelegate", id, result]);
+      return { ok: true, prompt: "prompt-2" };
+    },
+    stop: async (id, reason) => {
+      calls.push(["stop", id, reason]);
+      return { ok: true, state: { runId: id, status: "stopped" } };
+    },
+    stopAll: async reason => {
+      calls.push(["stopAll", reason]);
+      return { ok: true, stopped: ["wp-1"] };
+    },
+  };
+  const auth = loopbackAuth();
+
+  const listRes = makeResponse();
+  await handleWebPlannerRequest(
+    makeRequest({ method: "GET" }),
+    listRes,
+    new URL("http://localhost/api/web-planner/runs"),
+    { auth, orchestrator }
+  );
+  assert.equal(listRes.out.statusCode, 200);
+  assert.equal(JSON.parse(listRes.out.body).runs.length, 1);
+
+  const createRes = makeResponse();
+  await handleWebPlannerRequest(
+    makeRequest({ method: "POST", body: { goal: "确认 package.json 的 name", maxRounds: 3 } }),
+    createRes,
+    new URL("http://localhost/api/web-planner/runs"),
+    { auth, orchestrator }
+  );
+  assert.equal(createRes.out.statusCode, 200);
+  assert.equal(JSON.parse(createRes.out.body).prompt, "prompt-1");
+  assert.deepEqual(calls.find(call => call[0] === "createRun")[1], {
+    goal: "确认 package.json 的 name",
+    aliases: undefined,
+    maxRounds: 3,
+  });
+
+  const replyRes = makeResponse();
+  await handleWebPlannerRequest(
+    makeRequest({ method: "POST", body: { text: '{"op":"done","summary":"ok"}' } }),
+    replyRes,
+    new URL("http://localhost/api/web-planner/runs/wp-1/reply"),
+    { auth, orchestrator }
+  );
+  assert.equal(JSON.parse(replyRes.out.body).kind, "delegate");
+
+  const resultRes = makeResponse();
+  await handleWebPlannerRequest(
+    makeRequest({ method: "POST", body: { ok: true, summary: "done" } }),
+    resultRes,
+    new URL("http://localhost/api/web-planner/runs/wp-1/result"),
+    { auth, orchestrator }
+  );
+  assert.equal(JSON.parse(resultRes.out.body).prompt, "prompt-2");
+
+  const stopRes = makeResponse();
+  await handleWebPlannerRequest(
+    makeRequest({ method: "POST", body: { reason: "user_stop" } }),
+    stopRes,
+    new URL("http://localhost/api/web-planner/runs/wp-1/stop"),
+    { auth, orchestrator }
+  );
+  assert.equal(JSON.parse(stopRes.out.body).state.status, "stopped");
+
+  const unavailable = makeResponse();
+  await handleWebPlannerRequest(
+    makeRequest({ method: "GET" }),
+    unavailable,
+    new URL("http://localhost/api/web-planner/runs"),
+    { auth }
+  );
+  assert.equal(unavailable.out.statusCode, 503);
+  assert.equal(JSON.parse(unavailable.out.body).error, "orchestrator_unavailable");
+});

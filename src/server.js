@@ -21,6 +21,8 @@ import { createToolRegistry } from "./tools/registry.js";
 import { createLanDiscovery } from "./peers/lan-discovery.js";
 import { createPeerStore } from "./peers/store.js";
 import { handleWebPlannerRequest, handleWebPlannerUpgrade } from "./bridge/web-planner/http.js";
+import { createWebPlannerOrchestrator } from "./bridge/web-planner/orchestrator.js";
+import { createWebPlannerToolBridge, WEB_PLANNER_TOOL_AUTH } from "./bridge/web-planner/tool-bridge.js";
 
 const config = createRuntimeConfig();
 const audit = createAuditLogger({ auditDir: config.state.auditDir });
@@ -337,6 +339,15 @@ const registry = createToolRegistry({
 });
 peerGateway.attach({ registry, uiRouter, transportAdapter: peerTransport, lanDiscovery });
 
+const webPlannerToolBridge = createWebPlannerToolBridge({
+  callTool: (name, args) =>
+    registry.callTool({ params: { name, arguments: args } }, WEB_PLANNER_TOOL_AUTH),
+});
+const webPlannerOrchestrator = createWebPlannerOrchestrator({
+  dispatchAgent: webPlannerToolBridge.dispatchAgent,
+  cancelAgent: webPlannerToolBridge.cancelAgent,
+});
+
 const SERVER_SECURITY_HEADERS = {
   "Referrer-Policy": "no-referrer",
   "X-Content-Type-Options": "nosniff",
@@ -652,7 +663,7 @@ async function route(req, res) {
   }
 
   if (url.pathname.startsWith("/api/web-planner/")) {
-    if (await handleWebPlannerRequest(req, res, url, { auth })) return;
+    if (await handleWebPlannerRequest(req, res, url, { auth, orchestrator: webPlannerOrchestrator })) return;
   }
 
   if (url.pathname.startsWith("/__local_admin/")) {
@@ -953,7 +964,7 @@ httpServer.on("upgrade", (req, socket, head) => {
     return;
   }
   if (url.pathname === "/api/web-planner/ws") {
-    handleWebPlannerUpgrade(req, socket, head, url, { auth });
+    handleWebPlannerUpgrade(req, socket, head, url, { auth, orchestrator: webPlannerOrchestrator });
     return;
   }
   if (url.pathname === "/api/ui/ws" || /^\/api\/peers\/[^/]+\/ui\/ws$/.test(url.pathname)) {
