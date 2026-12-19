@@ -212,3 +212,21 @@ WebSocket 新增消息：服务器 → 扩展 `web-planner:prompt`（`{runId,pro
 `web-planner:run-state`；扩展 → 服务器 `web-planner:reply`（`{runId,text}`）与
 `web-planner:create-run`（`{goal,maxRounds?}`）。background 会在内存里缓存最近 prompt，
 新 content script port 连接时立即补发。
+
+## 9. 扩展 popup 发起任务与真实扩展 E2E
+
+- `extension/src/popup.html` / `popup.js` 新增 `#goal` 规划目标输入与 `#start`「开始规划」按钮：
+  点击后 `chrome.runtime.sendMessage({type:"web-planner:start-run", goal})`，background 经
+  `web-planner:create-run` 发到 WebSocket；`#runStatus` 随 `web-planner:prompt` /
+  `web-planner:run-state` 更新「第 N 轮 / 本地 agent 执行中 / 已完成」。
+- 新增 `scripts/web-planner-extension-e2e.mjs`（`npm run e2e:web-planner:extension`）：
+  隔离 local server（E2E stub）→ 用全新用户目录启动 Tabbit Browser 并 `--load-extension`
+  加载真实扩展 → CDP 打开 `chrome-extension://<id>/src/popup.html` → 在 popup 填 endpoint
+  与配对码并点「兑换配对码并连接」→ 新开 `google.com/search?udm=50` → 在 popup 填 goal 点
+  「开始规划」→ content script 自动填表发送并回传 delegate → 脚本 POST `/result` → 等
+  `status=done`，并核对 popup `#runStatus` 显示「已完成」。
+- CDP 通过 `Page.setWebLifecycleState(active)` + `Emulation.setFocusEmulationEnabled(true)`
+  保持页面可见（content script 会跳过隐藏标签页）。
+
+实测：`ok=true`、2 轮、约 26 秒，`status=done`；popup 状态「已完成：已确认 package.json
+的 name 字段为 local-mcp。」。

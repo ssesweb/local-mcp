@@ -4,6 +4,9 @@ const statusNode = document.getElementById("status");
 const pairButton = document.getElementById("pair");
 const connectButton = document.getElementById("connect");
 const disconnectButton = document.getElementById("disconnect");
+const goalInput = document.getElementById("goal");
+const startButton = document.getElementById("start");
+const runStatusNode = document.getElementById("runStatus");
 
 const STORAGE_KEYS = { endpoint: "webPlannerEndpoint", token: "webPlannerToken" };
 
@@ -22,6 +25,10 @@ const ERROR_TEXT = {
 
 function setStatus(text) {
   statusNode.textContent = text;
+}
+
+function setRunStatus(text) {
+  runStatusNode.textContent = text;
 }
 
 function errorText(code) {
@@ -93,8 +100,48 @@ disconnectButton.addEventListener("click", async () => {
   }
 });
 
+startButton.addEventListener("click", async () => {
+  const goal = goalInput.value.trim();
+  if (!goal) {
+    setRunStatus("请输入规划目标");
+    return;
+  }
+  setRunStatus("正在发起…");
+  try {
+    const result = await chrome.runtime.sendMessage({ type: "web-planner:start-run", goal });
+    if (!result?.ok) {
+      setRunStatus(`发起失败：${result?.error || "unknown"}`);
+      return;
+    }
+    goalInput.value = "";
+    setRunStatus("已发起，等待 Google AI 模式页面接手…");
+  } catch (error) {
+    setRunStatus(`发起失败：${error?.message || error}`);
+  }
+});
+
+function applyPlannerMessage(message) {
+  if (!message || typeof message !== "object") return;
+  if (message.type === "web-planner:prompt") {
+    setRunStatus(`第 ${Number(message.round) || 1} 轮：prompt 已推送给页面`);
+    return;
+  }
+  if (message.type === "web-planner:run-state") {
+    const labels = {
+      awaiting_plan: "等待网页规划",
+      executing: "本地 agent 执行中…",
+      awaiting_user: "等待用户回答",
+      done: "已完成",
+      stopped: "已停止",
+    };
+    const label = labels[message.status] || message.status || "未知状态";
+    setRunStatus(message.summary ? `${label}：${message.summary}` : label);
+  }
+}
+
 chrome.runtime.onMessage.addListener(message => {
   if (message?.type === "web-planner:state") applyState(message);
+  if (message?.type === "web-planner:server-message") applyPlannerMessage(message.message);
 });
 
 loadSettings().then(async () => {

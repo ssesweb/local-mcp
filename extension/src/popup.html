@@ -7,9 +7,10 @@
     <style>
       body { margin: 0; padding: 12px; width: 320px; font: 14px/1.4 system-ui, sans-serif; }
       label { display: block; margin-top: 8px; }
-      input { box-sizing: border-box; width: 100%; padding: 6px; margin-top: 4px; }
+      input, textarea { box-sizing: border-box; width: 100%; padding: 6px; margin-top: 4px; }
       button { margin-top: 10px; padding: 6px 12px; }
       #status { margin-top: 8px; white-space: pre-wrap; }
+      #runStatus { margin-top: 8px; white-space: pre-wrap; }
     </style>
   </head>
   <body>
@@ -20,6 +21,9 @@
     <button id="connect" type="button">重新连接</button>
     <button id="disconnect" type="button">断开</button>
     <div id="status">未连接</div>
+    <label>规划目标 <textarea id="goal" rows="3" placeholder="例如：确认 package.json 的 name 字段"></textarea></label>
+    <button id="start" type="button">开始规划</button>
+    <div id="runStatus">尚未发起任务</div>
     <script src="popup.js"></script>
   </body>
 </html>

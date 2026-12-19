@@ -61,3 +61,12 @@ test("web planner extension skeleton has no eval and targets only the local brid
   assert.match(popup, /web-planner:pair/);
   assert.doesNotMatch(popup, /\/api\/web-planner\/pair\/redeem/);
 });
+
+test("web planner extension popup exposes the goal entry that starts a run", () => {
+  const popupHtml = readFileSync(path.join(extensionDir, "src", "popup.html"), "utf8");
+  const popupSource = readFileSync(path.join(extensionDir, "src", "popup.js"), "utf8");
+  assert.match(popupHtml, /id="goal"/);
+  assert.match(popupHtml, /id="start"/);
+  assert.match(popupSource, /web-planner:start-run/);
+  assert.match(popupSource, /runStatus/);
+});

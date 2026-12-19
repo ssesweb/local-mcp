@@ -285,3 +285,22 @@ test("web planner background caches prompts for new ports and relays planner rep
     text: '{"op":"done","summary":"ok"}',
   });
 });
+
+test("web planner background start-run sends web-planner:create-run over the WS", async () => {
+  const h = createHarness({
+    storage: { webPlannerEndpoint: "http://127.0.0.1:20549", webPlannerToken: "tok-123" },
+  });
+  await flush();
+  const ws = FakeWebSocket.instances[0];
+  ws.emit("open");
+
+  let reply = null;
+  h.listeners.message[0]({ type: "web-planner:start-run", goal: "确认 name" }, {}, value => {
+    reply = value;
+  });
+  assert.equal(reply.ok, true);
+  assert.deepEqual(JSON.parse(ws.sent[0]), {
+    type: "web-planner:create-run",
+    goal: "确认 name",
+  });
+});

@@ -58,12 +58,16 @@ function rememberPromptMessage(message) {
 }
 
 function relayPlannerReply(message) {
-  if (!socket || socket.readyState !== 1) return { ok: false, error: "not_connected" };
   const runId = String(message?.runId || "");
   const text = typeof message?.text === "string" ? message.text : "";
   if (!runId || !text.trim()) return { ok: false, error: "invalid_reply" };
+  return sendWsMessage({ type: "web-planner:reply", runId, text });
+}
+
+function sendWsMessage(payload) {
+  if (!socket || socket.readyState !== 1) return { ok: false, error: "not_connected" };
   try {
-    socket.send(JSON.stringify({ type: "web-planner:reply", runId, text }));
+    socket.send(JSON.stringify(payload));
     return { ok: true };
   } catch {
     return { ok: false, error: "send_failed" };
@@ -296,6 +300,15 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
   if (message?.type === "web-planner:planner-reply") {
     sendResponse(relayPlannerReply(message));
+    return false;
+  }
+  if (message?.type === "web-planner:start-run") {
+    const goal = String(message.goal || "").trim();
+    if (!goal) {
+      sendResponse({ ok: false, error: "goal_required" });
+      return false;
+    }
+    sendResponse(sendWsMessage({ type: "web-planner:create-run", goal, maxRounds: message.maxRounds }));
     return false;
   }
   return false;
