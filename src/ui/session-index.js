@@ -332,10 +332,13 @@ function readDshProjCacheFile(cacheFile) {
     const rows = meta?.record?.rows || {};
     const cwd = stripExtendedPathPrefix(meta?.record?.identity?.cwd || "");
     const openTurn = rows?.turnBoundary?.val?.openTurnStartSeq != null;
-    const title = summarizeQuickTitle(
-      rows?.title?.val?.title || rows?.sessionTitle?.val?.title || "",
-      ""
-    );
+    // 兼容新版 DSH 将 rows.title.val 存为纯字符串，以及 titleSnapshot.val.title 结构
+    const rawTitle =
+      (typeof rows?.title?.val === "string" ? rows.title.val : rows?.title?.val?.title) ||
+      rows?.titleSnapshot?.val?.title ||
+      (typeof rows?.sessionTitle?.val === "string" ? rows.sessionTitle.val : rows?.sessionTitle?.val?.title) ||
+      "";
+    const title = summarizeQuickTitle(rawTitle, "");
 
     let preview = "";
     const outline = rows?.turnOutline?.val;

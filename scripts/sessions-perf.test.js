@@ -2041,7 +2041,7 @@ test("large JSONL (>2.5MB) cold tail fast-path beats full parse by >= 5x and sta
   );
 });
 
-test("mesh.mjs multi-target collab parsing, antigravity outboundCollabHints, turn-folding collab preservation, and TURNS_PARSER_VERSION=12", async (t) => {
+test("mesh.mjs multi-target collab parsing, antigravity outboundCollabHints, turn-folding collab preservation, and TURNS_PARSER_VERSION=13", async (t) => {
   const {
     extractMeshCliCollabCalls,
     extractCollabHintsFromCall,
@@ -2055,7 +2055,7 @@ test("mesh.mjs multi-target collab parsing, antigravity outboundCollabHints, tur
   const { createRuntimeConfig } = await import("../src/core/config.js");
   const { createSessionController } = await import("../src/ui/sessions.js");
 
-  assert.equal(TURNS_PARSER_VERSION, 12);
+  assert.equal(TURNS_PARSER_VERSION, 13);
 
   // 1. Chained PowerShell / Antigravity JSON-encoded mesh.mjs send commands + list ignore
   const chainedRaw = JSON.stringify(

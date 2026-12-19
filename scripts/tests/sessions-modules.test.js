@@ -4254,3 +4254,111 @@ test("Issue #68: Bug 4 & Bug 5 — resolveSessionTaskCalibration guards terminal
   assert.equal(crashReconciles[0].opts.markDone, false);
   assert.equal(crashReconciles[0].opts.markFailed, true);
 });
+
+test("DSH loader decompresses multi-frame zstd logs with skippable/truncated tail and reads string/snapshot projcache titles", async (t) => {
+  if (typeof zlib.zstdCompressSync !== "function") return;
+  clearSummaryCache();
+  const home = await makeTempDir(t);
+  const wsDir = path.join(home, ".dsh", "sessions", "--multi--");
+  const projCacheDir = path.join(home, ".dsh", "storages", "session_projcache", "sessions");
+  await mkdir(wsDir, { recursive: true });
+  await mkdir(projCacheDir, { recursive: true });
+
+  const now = Date.now();
+  const compressLine = (obj) => zlib.zstdCompressSync(Buffer.from(JSON.stringify(obj) + "\n", "utf8"));
+  // 构造 RFC 8878 Skippable Frame（魔数 0x184D2A50 + 4 字节小端长度 + 负载）
+  const skippablePayload = Buffer.from("skip-meta", "utf8");
+  const skippableFrame = Buffer.alloc(8 + skippablePayload.length);
+  skippableFrame.writeUInt32LE(0x184d2a50, 0);
+  skippableFrame.writeUInt32LE(skippablePayload.length, 4);
+  skippablePayload.copy(skippableFrame, 8);
+  // 模拟并发追加写入尚未落盘的半帧残字节（带合法帧魔数但载荷被截断）
+  const truncatedTail = Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x10]);
+
+  const multiId = "session-multi-frame-1";
+  const multiDir = path.join(wsDir, multiId);
+  await mkdir(multiDir, { recursive: true });
+  await writeFile(
+    path.join(multiDir, "session.v4.jsonl.zstd"),
+    Buffer.concat([
+      compressLine({ type: "session", version: 4, id: multiId, createdAt: now - 5000, cwd: home, delegationDepth: 0 }),
+      compressLine({ type: "session/title", time: now - 4500, data: { title: "多帧日志会话标题" } }),
+      skippableFrame,
+      compressLine({ type: "user/message", time: now - 4000, data: { content: [{ type: "text", text: "你好，帮我查一下状态" }] } }),
+      compressLine({
+        type: "assistant/message",
+        time: now - 3000,
+        data: { message: { role: "assistant", content: [{ type: "text", text: "已完整解析多帧 Zstd 中的助手回复！" }] } },
+      }),
+      truncatedTail,
+    ])
+  );
+  // 新版 projcache：rows.title.val 为纯字符串
+  await writeFile(
+    path.join(projCacheDir, `${multiId}.json`),
+    JSON.stringify({
+      version: 7,
+      record: {
+        identity: { cwd: home },
+        rows: {
+          title: { ver: 1, seq: 10, val: "多帧日志缓存纯字符串标题" },
+        },
+      },
+    }),
+    "utf8"
+  );
+
+  // 第二个会话验证 rows.titleSnapshot.val.title 回退读取
+  const snapId = "session-title-snapshot-2";
+  const snapDir = path.join(wsDir, snapId);
+  await mkdir(snapDir, { recursive: true });
+  await writeFile(
+    path.join(snapDir, "session.v4.jsonl.zstd"),
+    Buffer.concat([
+      compressLine({ type: "session", version: 4, id: snapId, createdAt: now - 2000, cwd: home, delegationDepth: 0 }),
+      compressLine({ type: "user/message", time: now - 1500, data: { content: [{ type: "text", text: "检查快照标题" }] } }),
+      compressLine({
+        type: "assistant/message",
+        time: now - 1000,
+        data: { message: { role: "assistant", content: [{ type: "text", text: "快照标题回复正常" }] } },
+      }),
+    ])
+  );
+  await writeFile(
+    path.join(projCacheDir, `${snapId}.json`),
+    JSON.stringify({
+      version: 7,
+      record: {
+        identity: { cwd: home },
+        rows: {
+          titleSnapshot: { ver: 1, seq: 5, val: { title: "快照嵌套标题正常读取" } },
+        },
+      },
+    }),
+    "utf8"
+  );
+
+  const list = scanDshSessions(home);
+  const multiEntry = list.find((s) => s.sessionId === multiId);
+  const snapEntry = list.find((s) => s.sessionId === snapId);
+  assert.equal(multiEntry?.title, "多帧日志缓存纯字符串标题");
+  assert.equal(snapEntry?.title, "快照嵌套标题正常读取");
+
+  const multiDetail = loadDshSessionDetail(home, multiId, multiEntry);
+  assert.equal(multiDetail?.title, "多帧日志会话标题");
+  assert.ok(Array.isArray(multiDetail?.timeline) && multiDetail.timeline.length >= 2, "Expected non-empty timeline from multi-frame zstd");
+  assert.ok(
+    multiDetail.timeline.some((it) => it.kind === "user" && String(it.text || "").includes("你好，帮我查一下状态")),
+    "Expected user message from frame 3"
+  );
+  assert.ok(
+    multiDetail.timeline.some((it) => it.kind === "assistant" && String(it.text || "").includes("已完整解析多帧 Zstd 中的助手回复！")),
+    "Expected assistant reply from frame 4"
+  );
+
+  const snapDetail = loadDshSessionDetail(home, snapId, snapEntry);
+  assert.equal(snapDetail?.title, "快照嵌套标题正常读取");
+  assert.ok(
+    snapDetail?.timeline?.some((it) => it.kind === "assistant" && String(it.text || "").includes("快照标题回复正常"))
+  );
+});

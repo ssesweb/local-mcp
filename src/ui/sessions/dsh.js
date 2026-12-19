@@ -4,6 +4,7 @@ import zlib from "node:zlib";
 
 import { isUuid } from "../../agents/providers/bin-resolve.js";
 import { sanitizeSensitiveText } from "../../agents/store.js";
+import { decompressZstdSync } from "../../core/zstd-utils.js";
 import { buildFastDshIndexEntries } from "../session-index.js";
 import { convertDshExtraEvent, enrichToolStepWithOutput, extractExitCode } from "../tool-normalizer.js";
 import {
@@ -66,9 +67,15 @@ export function parseSingleDshZstd(homeDir, candidate, { needFull = false, colla
       if (existsSync(cacheFile)) {
         try {
           const meta = JSON.parse(readFileSync(cacheFile, "utf8"));
+          const rows = meta?.record?.rows || {};
           cwd = String(meta?.record?.identity?.cwd || cwd || "");
-          openTurn = meta?.record?.rows?.turnBoundary?.val?.openTurnStartSeq != null;
-          const cachedTitle = meta?.record?.rows?.title?.val?.title || meta?.record?.rows?.sessionTitle?.val?.title;
+          openTurn = rows?.turnBoundary?.val?.openTurnStartSeq != null;
+          // 兼容新版 DSH 将 rows.title.val 存为纯字符串，以及 titleSnapshot.val.title 结构
+          const cachedTitle =
+            (typeof rows?.title?.val === "string" ? rows.title.val : rows?.title?.val?.title) ||
+            rows?.titleSnapshot?.val?.title ||
+            (typeof rows?.sessionTitle?.val === "string" ? rows.sessionTitle.val : rows?.sessionTitle?.val?.title) ||
+            "";
           if (cachedTitle) title = summarizeTitle(cachedTitle);
           break;
         } catch {}
@@ -94,7 +101,7 @@ export function parseSingleDshZstd(homeDir, candidate, { needFull = false, colla
       sizeLimitExceeded = true;
     } else if (canDecompress && candidate.size > 0 && candidate.size <= sizeLimit) {
       try {
-        const rawBuf = zlib.zstdDecompressSync(readFileSync(candidate.zstdFile), {
+        const rawBuf = decompressZstdSync(readFileSync(candidate.zstdFile), {
           maxOutputLength: needFull ? 128 * 1024 * 1024 : 8 * 1024 * 1024,
         });
         streamBufferLines(rawBuf, (line) => {

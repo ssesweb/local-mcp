@@ -11,6 +11,7 @@ import {
   evaluateEngineAvailability,
   inspectDshAuth,
 } from "../availability.js";
+import { decompressZstdSync } from "../../core/zstd-utils.js";
 import { pushViaCua, stopViaCua } from "../cua-push.js";
 import { resolveEngineDispatchDefaults } from "../model-catalog.js";
 import { resolveDshPermissionArgs } from "../permission-modes.js";
@@ -226,7 +227,7 @@ function resolveDshSessionCwd(sessionId, dshHome) {
     for (const wsSlug of readdirSync(sessRoot)) {
       const zf = path.join(sessRoot, wsSlug, canonical, "session.v4.jsonl.zstd");
       if (!existsSync(zf)) continue;
-      const raw = zlib.zstdDecompressSync(readFileSync(zf), { maxOutputLength: 8 * 1024 * 1024 }).toString("utf8");
+      const raw = decompressZstdSync(readFileSync(zf), { maxOutputLength: 8 * 1024 * 1024 }).toString("utf8");
       const firstLine = raw.split(/\r?\n/, 1)[0];
       if (!firstLine) continue;
       const obj = JSON.parse(firstLine);
