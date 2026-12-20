@@ -418,6 +418,34 @@ test("web planner background retry-file-run reports HTTP errors and requires a r
   assert.equal(reply.error, "RUN_NOT_RETRYABLE");
 });
 
+test("web planner background stop-file-run posts to the file run stop endpoint", async () => {
+  const calls = [];
+  const h = createHarness({
+    storage: { webPlannerEndpoint: "http://127.0.0.1:20549", webPlannerToken: "tok-123" },
+    fetchImpl: async (url, init) => {
+      calls.push({ url: String(url), init });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, state: { runId: "wpf-1", status: "stopped", attempt: 1 } }),
+      };
+    },
+  });
+  await flush();
+
+  let reply = null;
+  h.listeners.message[0]({ type: "web-planner:stop-file-run", runId: "wpf-1" }, {}, value => {
+    reply = value;
+  });
+  await flush();
+
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "http://127.0.0.1:20549/api/web-planner/file-runs/wpf-1/stop");
+  assert.equal(calls[0].init.method, "POST");
+  assert.equal(reply.ok, true);
+  assert.equal(reply.state.status, "stopped");
+});
+
 test("web planner background caches file prompts and relays file replies over the WS", async () => {
   const h = createHarness({
     storage: { webPlannerEndpoint: "http://127.0.0.1:20549", webPlannerToken: "tok-123" },

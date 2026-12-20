@@ -40,3 +40,13 @@ test("web planner file bridge e2e: popup retry flags require a forced first fail
     /--popup-retry requires --max-attempts 1/
   );
 });
+
+test("web planner file bridge e2e: popup stop flag is mutually exclusive with popup retry", () => {
+  const options = parseCliArgs(["--popup-stop"]);
+  assert.equal(options.popupStop, true);
+  assert.equal(parseCliArgs([]).popupStop, false);
+  assert.throws(
+    () => parseCliArgs(["--popup-retry", "--inject-failures", "1", "--max-attempts", "1", "--popup-stop"]),
+    /--popup-stop cannot be combined with --popup-retry/
+  );
+});

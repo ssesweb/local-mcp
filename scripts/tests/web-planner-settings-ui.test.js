@@ -32,6 +32,9 @@ const WEB_PLANNER_COPY_KEYS = [
   "wpFileRetryBtn",
   "wpFileRetryingBtn",
   "wpFileRetryFailedToast",
+  "wpFileStopBtn",
+  "wpFileStoppingBtn",
+  "wpFileStopFailedToast",
   "wpFileStatusLabel",
   "wpFileStatusEmpty",
   "wpFileStatusAwaiting",
@@ -89,10 +92,13 @@ test("web planner settings panel exposes the local file bridge entry", async () 
   assert.match(appSrc, /data-web-planner-file-send="true"/);
   assert.match(appSrc, /data-web-planner-file-state="true"/);
   assert.match(appSrc, /data-web-planner-file-retry="true"/);
+  assert.match(appSrc, /data-web-planner-file-stop="true"/);
   assert.match(appSrc, /\/api\/web-planner\/file-runs/);
   assert.match(appSrc, /\/api\/web-planner\/file-runs\/\$\{encodeURIComponent\(runId\)\}\/retry/);
+  assert.match(appSrc, /\/api\/web-planner\/file-runs\/\$\{encodeURIComponent\(runId\)\}\/stop/);
   assert.match(appSrc, /sendWebPlannerFileRun/);
   assert.match(appSrc, /retryWebPlannerFileRun/);
+  assert.match(appSrc, /stopWebPlannerFileRun/);
   assert.match(appSrc, /wpFileStatusAwaiting\.replace\(/);
 
   const fnMatch = appSrc.match(/function describeWebPlannerFileRun\(state, copy\) \{[\s\S]*?\n\}/);
@@ -127,10 +133,19 @@ test("web planner settings panel exposes the local file bridge entry", async () 
   assert.equal(isRetryable({ status: "done" }), false);
   assert.equal(isRetryable({ status: "awaiting_reply" }), false);
 
+  const stoppableMatch = appSrc.match(/function isWebPlannerFileRunStoppable\(state\) \{[\s\S]*?\n\}/);
+  assert.ok(stoppableMatch, "isWebPlannerFileRunStoppable helper must exist");
+  const isStoppable = new Function(`${stoppableMatch[0]}; return isWebPlannerFileRunStoppable;`)();
+  assert.equal(isStoppable(null), false);
+  assert.equal(isStoppable({ status: "awaiting_reply" }), true);
+  assert.equal(isStoppable({ status: "failed" }), false);
+  assert.equal(isStoppable({ status: "stopped" }), false);
+  assert.equal(isStoppable({ status: "done" }), false);
+
   const runtimeSrc = await readFile(path.join(ROOT, "desktop", "runtime-manager.cjs"), "utf8");
   assert.match(runtimeSrc, /"\/api\/web-planner\/file-runs"/);
   assert.ok(
-    runtimeSrc.includes("^\\/api\\/web-planner\\/file-runs\\/[A-Za-z0-9_-]+\\/retry$"),
-    "workbenchApiRequest should allow the file-run retry path"
+    runtimeSrc.includes("^\\/api\\/web-planner\\/file-runs\\/[A-Za-z0-9_-]+\\/(?:retry|stop)$"),
+    "workbenchApiRequest should allow the file-run retry and stop paths"
   );
 });

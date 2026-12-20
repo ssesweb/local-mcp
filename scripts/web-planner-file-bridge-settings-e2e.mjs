@@ -43,6 +43,7 @@ export function parseCliArgs(argv = []) {
     browserPath: "",
     keepProfile: false,
     settingsRetry: false,
+    settingsStop: false,
     help: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -73,6 +74,9 @@ export function parseCliArgs(argv = []) {
       case "--settings-retry":
         options.settingsRetry = true;
         break;
+      case "--settings-stop":
+        options.settingsStop = true;
+        break;
       case "--help":
       case "-h":
         options.help = true;
@@ -85,6 +89,9 @@ export function parseCliArgs(argv = []) {
     throw new Error("--timeout-ms must be at least 30000");
   }
   if (!String(options.prompt || "").trim()) throw new Error("--prompt must not be empty");
+  if (options.settingsRetry && options.settingsStop) {
+    throw new Error("--settings-stop cannot be combined with --settings-retry");
+  }
   return options;
 }
 
@@ -102,6 +109,7 @@ export function helpText() {
     "  --extension-dir <dir>   Unpacked extension directory (default: <repo>/extension)",
     "  --browser <path>        Chromium browser executable (default: Tabbit Browser)",
     "  --settings-retry        Force one file failure, then click the settings page Retry button",
+    "  --settings-stop         Click the settings page Stop button while awaiting the reply",
     "  --keep-profile          Keep the temporary browser profile",
     "  --help                  Show this help",
   ].join("\n");
@@ -341,6 +349,7 @@ export function buildSettingsHarness({
   prompt,
   timeoutMs,
   settingsRetry = false,
+  settingsStop = false,
 }) {
   return `"use strict";
 const fs = require("node:fs");
@@ -354,6 +363,7 @@ const outputPath = ${JSON.stringify(outputPath)};
 const promptText = ${JSON.stringify(prompt)};
 const timeoutMs = ${Number(timeoutMs) || 300000};
 const settingsRetry = ${settingsRetry ? "true" : "false"};
+const settingsStop = ${settingsStop ? "true" : "false"};
 
 app.setPath("userData", paths.electronUserData);
 
@@ -560,15 +570,43 @@ app.whenReady().then(async () => {
       if (!retryClicked) throw new Error("settings page retry button did not work");
     }
 
-    const stateText = await waitUntil(
-      () =>
-        evalJs(
-          "(() => { const t = (document.querySelector('[data-web-planner-file-state=\\"true\\"]')?.textContent || '').trim(); return t.includes('\\u5df2\\u5b8c\\u6210') ? t : ''; })()"
-        ),
-      timeoutMs,
-      500
-    );
-    if (!stateText) throw new Error("settings page file state did not reach done");
+    let stateText = "";
+    if (settingsStop) {
+      const stopReady = await waitUntil(
+        () => evalJs("Boolean(document.querySelector('[data-web-planner-file-stop=\\"true\\"]'))"),
+        15000,
+        200
+      );
+      if (!stopReady) throw new Error("settings page stop button did not appear");
+      const stopClicked = await clickSelector("[data-web-planner-file-stop=\\"true\\"]");
+      if (!stopClicked) throw new Error("settings page stop button did not work");
+      stateText = await waitUntil(
+        () =>
+          evalJs(
+            "(() => { const t = (document.querySelector('[data-web-planner-file-state=\\"true\\"]')?.textContent || '').trim(); return t.includes('\\u5df2\\u505c\\u6b62') ? t : ''; })()"
+          ),
+        timeoutMs,
+        500
+      );
+      if (!stateText) throw new Error("settings page file state did not reach stopped");
+      probe.stoppedStateText = String(stateText);
+      const retryAfterStop = await waitUntil(
+        () => evalJs("Boolean(document.querySelector('[data-web-planner-file-retry=\\"true\\"]'))"),
+        15000,
+        200
+      );
+      if (!retryAfterStop) throw new Error("settings page retry button did not appear after stopping");
+    } else {
+      stateText = await waitUntil(
+        () =>
+          evalJs(
+            "(() => { const t = (document.querySelector('[data-web-planner-file-state=\\"true\\"]')?.textContent || '').trim(); return t.includes('\\u5df2\\u5b8c\\u6210') ? t : ''; })()"
+          ),
+        timeoutMs,
+        500
+      );
+      if (!stateText) throw new Error("settings page file state did not reach done");
+    }
     probe.stateText = String(stateText);
     try {
       const listRes = await runtime.workbenchApiRequest({ method: "GET", pathname: "/api/web-planner/file-runs" });
@@ -687,6 +725,7 @@ export async function main(argv = process.argv.slice(2)) {
         prompt: options.prompt,
         timeoutMs: options.timeoutMs,
         settingsRetry: options.settingsRetry,
+        settingsStop: options.settingsStop,
       }),
       "utf8"
     );
@@ -819,6 +858,14 @@ export async function main(argv = process.argv.slice(2)) {
     }
     step("settings:done", { stateText: probe.stateText || "" });
 
+    if (options.settingsStop) {
+      ensure(report.finalStatus === "stopped", `expected a stopped run, got ${report.finalStatus}`);
+      ensure(!existsSync(outputPath), "stopped run should not write the output file");
+      report.stopped = true;
+      report.settingsStop = true;
+      step("file-run:stopped", { attempt: report.attempt });
+      report.ok = true;
+    } else {
     const outputText = readFileSync(outputPath, "utf8");
     report.outputChars = outputText.length;
     report.outputPreview = outputText.slice(0, 200);
@@ -845,6 +892,7 @@ export async function main(argv = process.argv.slice(2)) {
 
     report.settingsRetry = Boolean(options.settingsRetry);
     report.ok = true;
+    }
   } catch (error) {
     report.error = String(error?.stack || error);
     console.error(`[web-planner-file-bridge-settings-e2e] FAILED: ${report.error}`);

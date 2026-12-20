@@ -190,6 +190,10 @@ function isWebPlannerFileRunRetryable(state) {
   return Boolean(state && (state.status === "failed" || state.status === "stopped"));
 }
 
+function isWebPlannerFileRunStoppable(state) {
+  return Boolean(state && state.status === "awaiting_reply");
+}
+
 function resolveFooterUpdateBadge(updateInfo, settings, navCopy) {
   const policy = settings?.updatePolicy || "auto_hot_notify_restart";
   if (policy === "disabled" || !updateInfo) return null;
@@ -2249,6 +2253,7 @@ export default function App() {
   const [webPlannerFilePrompt, setWebPlannerFilePrompt] = useState("");
   const [webPlannerFileSending, setWebPlannerFileSending] = useState(false);
   const [webPlannerFileRetrying, setWebPlannerFileRetrying] = useState(false);
+  const [webPlannerFileStopping, setWebPlannerFileStopping] = useState(false);
   const [webPlannerFileRun, setWebPlannerFileRun] = useState(null);
   const tsAutoConnectRef = useRef(false);
   const lastSyncedTsRef = useRef({ tailscaleHostname: "", tailscaleAuthKey: "" });
@@ -4898,6 +4903,28 @@ export default function App() {
       pushToast(err?.message || String(err), true);
     } finally {
       setWebPlannerFileRetrying(false);
+    }
+  };
+
+  const stopWebPlannerFileRun = async () => {
+    if (!api || webPlannerFileStopping) return;
+    const runId = String(webPlannerFileRun?.runId || "");
+    if (!runId) return;
+    setWebPlannerFileStopping(true);
+    try {
+      const res = await api.invoke("workbenchApi", {
+        method: "POST",
+        pathname: `/api/web-planner/file-runs/${encodeURIComponent(runId)}/stop`,
+      });
+      if (res?.ok) {
+        if (res.state) setWebPlannerFileRun(res.state);
+      } else {
+        pushToast(res?.error || res?.errorCode || dCopy.settings.wpFileStopFailedToast, true);
+      }
+    } catch (err) {
+      pushToast(err?.message || String(err), true);
+    } finally {
+      setWebPlannerFileStopping(false);
     }
   };
 
@@ -8436,6 +8463,24 @@ export default function App() {
                           >
                             {describeWebPlannerFileRun(webPlannerFileRun, dCopy.settings)}
                           </span>
+                          {isWebPlannerFileRunStoppable(webPlannerFileRun) && (
+                            <Button
+                              type="button"
+                              size="xs"
+                              className={getModShortBtnClass(
+                                webPlannerFileStopping
+                                  ? dCopy.settings.wpFileStoppingBtn
+                                  : dCopy.settings.wpFileStopBtn
+                              )}
+                              disabled={webPlannerFileStopping}
+                              onClick={() => void stopWebPlannerFileRun()}
+                              data-web-planner-file-stop="true"
+                            >
+                              {webPlannerFileStopping
+                                ? dCopy.settings.wpFileStoppingBtn
+                                : dCopy.settings.wpFileStopBtn}
+                            </Button>
+                          )}
                           {isWebPlannerFileRunRetryable(webPlannerFileRun) && (
                             <Button
                               type="button"

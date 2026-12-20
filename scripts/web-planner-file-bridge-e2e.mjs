@@ -43,6 +43,7 @@ export function parseCliArgs(argv = []) {
     maxReplyChars: 0,
     maxAttempts: 0,
     popupRetry: false,
+    popupStop: false,
     help: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -82,6 +83,9 @@ export function parseCliArgs(argv = []) {
       case "--popup-retry":
         options.popupRetry = true;
         break;
+      case "--popup-stop":
+        options.popupStop = true;
+        break;
       case "--help":
       case "-h":
         options.help = true;
@@ -109,6 +113,9 @@ export function parseCliArgs(argv = []) {
   if (options.popupRetry && options.maxAttempts !== 1) {
     throw new Error("--popup-retry requires --max-attempts 1");
   }
+  if (options.popupStop && options.popupRetry) {
+    throw new Error("--popup-stop cannot be combined with --popup-retry");
+  }
   return options;
 }
 
@@ -129,6 +136,7 @@ export function helpText() {
     "  --max-reply-chars <n>   Override LOCALMCP_WEB_PLANNER_FILE_MAX_REPLY_CHARS (default: 0)",
     "  --max-attempts <n>      Override LOCALMCP_WEB_PLANNER_FILE_MAX_ATTEMPTS (default: 0)",
     "  --popup-retry           After a failed run, click the popup Retry button and expect completion",
+    "  --popup-stop            Click the popup Stop button while awaiting the reply and expect stopped",
     "  --keep-profile          Keep the temporary browser profile",
     "  --help                  Show this help",
   ].join("\n");
@@ -530,6 +538,39 @@ export async function main(argv = process.argv.slice(2)) {
     const postStatus = await requestJson(origin, "GET", "/api/web-planner/status");
     step("server:status-after", { connections: Number(postStatus.data?.connections || 0) });
 
+    if (options.popupStop) {
+      const stopVisible = await waitForCondition(
+        async () => cdpEval(popup, "!document.getElementById('stopFile').hidden"),
+        15000
+      );
+      ensure(stopVisible, "popup stop button did not appear while awaiting the reply");
+      step("popup:stop-visible", {});
+      await cdpEval(popup, "document.getElementById('stopFile').click()");
+      step("popup:stop-clicked", {});
+      const stopped = await waitForCondition(async () => {
+        const response = await requestJson(origin, "GET", `/api/web-planner/file-runs/${encodeURIComponent(runId)}`);
+        const state = response.data?.state || null;
+        return state && state.status === "stopped" ? state : null;
+      }, 15000);
+      ensure(stopped, "file run did not become stopped after clicking the popup stop button");
+      report.finalState = stopped;
+      report.attempt = Number(stopped.attempt) || 1;
+      report.stopped = true;
+      ensure(!existsSync(outputPath), "stopped run should not write the output file");
+      const popupSawStopped = await waitForCondition(
+        async () => cdpEval(popup, "document.getElementById('fileStatus').textContent.includes('已停止')"),
+        15000
+      );
+      ensure(popupSawStopped, "popup fileStatus did not report the stopped state");
+      step("file-run:stopped", { attempt: report.attempt });
+      const retryAfterStop = await waitForCondition(
+        async () => cdpEval(popup, "!document.getElementById('retryFile').hidden"),
+        15000
+      );
+      ensure(retryAfterStop, "popup retry button did not appear after stopping");
+    }
+
+    if (!options.popupStop) {
     const terminalRun = async () => {
       const response = await requestJson(origin, "GET", `/api/web-planner/file-runs/${encodeURIComponent(runId)}`);
       const state = response.data?.state || null;
@@ -601,6 +642,8 @@ export async function main(argv = process.argv.slice(2)) {
     );
     ensure(popupSawDone, "popup fileStatus did not report completion");
     step("popup:file-done", {});
+
+    }
 
     report.ok = true;
   } catch (error) {

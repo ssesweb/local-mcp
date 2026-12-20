@@ -12,6 +12,7 @@ const fileOutputPath = document.getElementById("fileOutputPath");
 const filePromptInput = document.getElementById("filePrompt");
 const startFileButton = document.getElementById("startFile");
 const fileStatusNode = document.getElementById("fileStatus");
+const stopFileButton = document.getElementById("stopFile");
 const retryFileButton = document.getElementById("retryFile");
 let currentFileRunId = "";
 let currentFileRunStatus = "";
@@ -47,6 +48,7 @@ function applyFileRunState(state) {
   if (!state || typeof state !== "object") return;
   if (state.runId) currentFileRunId = String(state.runId);
   currentFileRunStatus = String(state.status || "");
+  stopFileButton.hidden = currentFileRunStatus !== "awaiting_reply";
   retryFileButton.hidden = !(currentFileRunStatus === "failed" || currentFileRunStatus === "stopped");
 }
 
@@ -190,6 +192,31 @@ retryFileButton.addEventListener("click", async () => {
     setFileStatus(`重试失败：${error?.message || error}`);
   } finally {
     retryFileButton.disabled = false;
+  }
+});
+
+stopFileButton.addEventListener("click", async () => {
+  if (!currentFileRunId) {
+    setFileStatus("没有可停止的文件任务");
+    return;
+  }
+  stopFileButton.disabled = true;
+  setFileStatus("正在停止…");
+  try {
+    const result = await chrome.runtime.sendMessage({
+      type: "web-planner:stop-file-run",
+      runId: currentFileRunId,
+    });
+    if (!result?.ok) {
+      setFileStatus(`停止失败：${result?.error || "unknown"}`);
+      return;
+    }
+    if (result.state) applyFileRunState(result.state);
+    setFileStatus("已停止");
+  } catch (error) {
+    setFileStatus(`停止失败：${error?.message || error}`);
+  } finally {
+    stopFileButton.disabled = false;
   }
 });
 

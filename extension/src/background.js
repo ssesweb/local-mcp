@@ -275,7 +275,7 @@ async function pairWithCode(endpoint, code) {
   };
 }
 
-async function retryFileRun(runId) {
+async function requestFileRunAction(runId, action) {
   const cleanRunId = String(runId || "").trim();
   if (!cleanRunId) return { ok: false, error: "run_id_required" };
   const { endpoint } = await loadSettings();
@@ -285,7 +285,7 @@ async function retryFileRun(runId) {
   let response = null;
   try {
     response = await fetch(
-      `${cleanEndpoint}/api/web-planner/file-runs/${encodeURIComponent(cleanRunId)}/retry`,
+      `${cleanEndpoint}/api/web-planner/file-runs/${encodeURIComponent(cleanRunId)}/${action}`,
       {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -309,6 +309,14 @@ async function retryFileRun(runId) {
     };
   }
   return { ok: true, state: result?.state || null };
+}
+
+function retryFileRun(runId) {
+  return requestFileRunAction(runId, "retry");
+}
+
+function stopFileRun(runId) {
+  return requestFileRunAction(runId, "stop");
 }
 
 chrome.runtime.onConnect.addListener(port => {
@@ -393,6 +401,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
   if (message?.type === "web-planner:retry-file-run") {
     retryFileRun(message.runId).then(sendResponse);
+    return true;
+  }
+  if (message?.type === "web-planner:stop-file-run") {
+    stopFileRun(message.runId).then(sendResponse);
     return true;
   }
   if (message?.type === "web-planner:inject-file-failure") {

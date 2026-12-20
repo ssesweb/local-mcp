@@ -12,8 +12,14 @@ test("web planner file bridge settings e2e: parses its CLI flags", () => {
   assert.equal(options.timeoutMs, 60000);
   assert.equal(options.keepProfile, true);
   assert.equal(options.settingsRetry, false);
+  assert.equal(options.settingsStop, false);
   assert.match(options.extensionDir, /extension$/);
   assert.equal(parseCliArgs(["--settings-retry"]).settingsRetry, true);
+  assert.equal(parseCliArgs(["--settings-stop"]).settingsStop, true);
+  assert.throws(
+    () => parseCliArgs(["--settings-retry", "--settings-stop"]),
+    /--settings-stop cannot be combined with --settings-retry/
+  );
 
   const defaults = parseCliArgs([]);
   assert.equal(defaults.timeoutMs, 300000);
@@ -57,6 +63,7 @@ test("web planner file bridge settings e2e: harness drives the real settings pag
   assert.match(harness, /data-web-planner-file-state/);
   assert.match(harness, /data-web-planner-file-retry/);
   assert.match(harness, /const settingsRetry = false;/);
+  assert.match(harness, /const settingsStop = false;/);
   assert.match(harness, /handshakeFile/);
   assert.match(harness, /browserReadyFile/);
 
@@ -77,4 +84,22 @@ test("web planner file bridge settings e2e: harness drives the real settings pag
   });
   assert.match(retryHarness, /const settingsRetry = true;/);
   assert.match(retryHarness, /data-web-planner-file-retry/);
+
+  const stopHarness = buildSettingsHarness({
+    repoRoot: "F:\\repo",
+    paths: {
+      userDataDir: "F:\\tmp\\user-data",
+      electronUserData: "F:\\tmp\\electron-user-data",
+      probeFile: "F:\\tmp\\probe.json",
+      handshakeFile: "F:\\tmp\\handshake.json",
+      browserReadyFile: "F:\\tmp\\browser-ready.flag",
+    },
+    inputPath: "F:\\tmp\\in.txt",
+    outputPath: "F:\\tmp\\out.md",
+    prompt: "总结这个文件",
+    timeoutMs: 120000,
+    settingsStop: true,
+  });
+  assert.match(stopHarness, /const settingsStop = true;/);
+  assert.match(stopHarness, /data-web-planner-file-stop/);
 });

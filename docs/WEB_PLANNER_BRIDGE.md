@@ -172,6 +172,7 @@ executing --delegate_result--> awaiting_plan
 - ~~设置页发起的文件桥真实扩展 E2E~~（已完成：见第 11.6 节）。
 - ~~文件桥失败重试与超长回复截断校验~~（已完成：见第 11.7 节）。
 - ~~文件桥失败任务的重试按钮接入设置页与弹窗~~（已完成：见第 11.8 节）。
+- ~~文件桥等待中任务的停止按钮接入设置页与弹窗~~（已完成：见第 11.9 节）。
 
 ## 7. Tabbit CLI 全链路 E2E
 
@@ -348,11 +349,14 @@ package.json 的 name 字段为 local-mcp。」。`--stub` 模式同样通过（
   最近文件任务状态行；经 `workbenchApi` 调 `POST /api/web-planner/file-runs`，
   `awaiting_reply` 期间每 2 秒 GET 列表刷新，`runtime-manager.cjs` 的 `workbenchApiRequest`
   白名单放行 `/api/web-planner/file-runs`。
+- 等待网页回答的最近文件任务在 popup 与设置页显示「停止」按钮：popup `#stopFile` 经 background
+  `web-planner:stop-file-run` 调 `POST /api/web-planner/file-runs/:id/stop`；设置页
+  `data-web-planner-file-stop` 经 `workbenchApi` 调同一路由。停止后进入 `stopped`，可再点「重试」。
 - 失败或停止的最近文件任务在 popup 与设置页显示「重试」按钮：popup `#retryFile` 经 background
   `web-planner:retry-file-run` 调 `POST /api/web-planner/file-runs/:id/retry`；设置页
-  `data-web-planner-file-retry` 经 `workbenchApi` 调同一路由（`workbenchApiRequest` 按
-  `^/api/web-planner/file-runs/<id>/retry$` 正则放行）。成功后 `attempt+1` 并重发 `web-planner:file-prompt`。
-- `src/ui/copy.js` 九语同步 22 个 `wpFile*` 词条（含 `{chunks}` / `{chars}` / `{error}` 占位符）。
+  `data-web-planner-file-retry` 经 `workbenchApi` 调同一路由。`workbenchApiRequest` 按
+  `^/api/web-planner/file-runs/<id>/(?:retry|stop)$` 正则放行。成功后 `attempt+1` 并重发 `web-planner:file-prompt`。
+- `src/ui/copy.js` 九语同步 25 个 `wpFile*` 词条（含 `{chunks}` / `{chars}` / `{error}` 占位符）。
 
 ### 11.6 设置页发起的真实扩展 E2E
 
@@ -383,3 +387,13 @@ popup 发起文件任务 → 第 1 次失败后 `#retryFile` 出现并点击 →
 `workbenchApi` 走 retry 路由 → 完成。
 实测 popup 重试 E2E `ok=true`，约 16 秒，`attempt=2`，`replyChars=19`；
 设置页重试 E2E `ok=true`，约 23 秒，`attempt=2`，`replyChars=19`（失败态文案 `失败：injected_failure`）。
+
+### 11.9 停止按钮 E2E（popup 与设置页）
+
+`npm run e2e:web-planner:file-bridge-stop`（`--popup-stop`）：popup 发起文件任务 → 等待
+`#stopFile` 出现并点击 → `web-planner:stop-file-run` → `POST /api/web-planner/file-runs/:id/stop`
+→ 状态 `stopped` → 输出文件不生成。
+`npm run e2e:web-planner:file-bridge-settings-stop`（`--settings-stop`）：设置页发起 → 等待
+`data-web-planner-file-stop` 出现并点击 → `workbenchApi` 走 stop 路由 → 状态 `stopped`。
+实测 popup 停止 E2E `ok=true`，约 9 秒，`attempt=1`，`status=stopped`；
+设置页停止 E2E `ok=true`，约 7 秒，`attempt=1`，`status=stopped`。

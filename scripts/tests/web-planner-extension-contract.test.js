@@ -84,12 +84,15 @@ test("web planner extension popup exposes the local file bridge entry", () => {
   assert.match(popupHtml, /id="startFile"/);
   assert.match(popupHtml, /id="fileStatus"/);
   assert.match(popupHtml, /id="retryFile"/);
+  assert.match(popupHtml, /id="stopFile"/);
   assert.match(popupSource, /web-planner:start-file-run/);
   assert.match(popupSource, /web-planner:retry-file-run/);
+  assert.match(popupSource, /web-planner:stop-file-run/);
   assert.match(popupSource, /web-planner:file-state/);
   assert.match(popupSource, /web-planner:file-run-ack/);
   assert.match(background, /web-planner:start-file-run/);
   assert.match(background, /web-planner:create-file-run/);
   assert.match(background, /web-planner:retry-file-run/);
-  assert.match(background, /\/api\/web-planner\/file-runs\/\$\{encodeURIComponent\(cleanRunId\)\}\/retry/);
+  assert.match(background, /web-planner:stop-file-run/);
+  assert.match(background, /\/api\/web-planner\/file-runs\/\$\{encodeURIComponent\(cleanRunId\)\}\/\$\{action\}/);
 });
