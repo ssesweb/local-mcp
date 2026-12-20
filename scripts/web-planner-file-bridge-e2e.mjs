@@ -42,6 +42,7 @@ export function parseCliArgs(argv = []) {
     injectFailures: 0,
     maxReplyChars: 0,
     maxAttempts: 0,
+    popupRetry: false,
     help: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -78,6 +79,9 @@ export function parseCliArgs(argv = []) {
       case "--max-attempts":
         options.maxAttempts = Number(takeValue());
         break;
+      case "--popup-retry":
+        options.popupRetry = true;
+        break;
       case "--help":
       case "-h":
         options.help = true;
@@ -99,6 +103,12 @@ export function parseCliArgs(argv = []) {
   if (!Number.isInteger(options.maxAttempts) || options.maxAttempts < 0) {
     throw new Error("--max-attempts must be a non-negative integer");
   }
+  if (options.popupRetry && options.injectFailures < 1) {
+    throw new Error("--popup-retry requires --inject-failures >= 1");
+  }
+  if (options.popupRetry && options.maxAttempts !== 1) {
+    throw new Error("--popup-retry requires --max-attempts 1");
+  }
   return options;
 }
 
@@ -118,6 +128,7 @@ export function helpText() {
     "  --inject-failures <n>   Make the first n file turns fail before touching the page (default: 0)",
     "  --max-reply-chars <n>   Override LOCALMCP_WEB_PLANNER_FILE_MAX_REPLY_CHARS (default: 0)",
     "  --max-attempts <n>      Override LOCALMCP_WEB_PLANNER_FILE_MAX_ATTEMPTS (default: 0)",
+    "  --popup-retry           After a failed run, click the popup Retry button and expect completion",
     "  --keep-profile          Keep the temporary browser profile",
     "  --help                  Show this help",
   ].join("\n");
@@ -519,13 +530,36 @@ export async function main(argv = process.argv.slice(2)) {
     const postStatus = await requestJson(origin, "GET", "/api/web-planner/status");
     step("server:status-after", { connections: Number(postStatus.data?.connections || 0) });
 
-    const finished = await waitForCondition(async () => {
+    const terminalRun = async () => {
       const response = await requestJson(origin, "GET", `/api/web-planner/file-runs/${encodeURIComponent(runId)}`);
       const state = response.data?.state || null;
       if (!state) return null;
       return state.status === "done" || state.status === "failed" || state.status === "stopped" ? state : null;
-    }, options.timeoutMs);
-    ensure(finished, "file run did not reach a terminal state");
+    };
+    let finished = await waitForCondition(terminalRun, options.timeoutMs);
+
+    if (options.popupRetry) {
+      ensure(finished, "file run did not reach a terminal state");
+      ensure(finished.status === "failed", `expected a failed file run before retry, got ${finished.status}`);
+      const failedAttempt = Number(finished.attempt) || 1;
+      step("file-run:failed-before-retry", { error: finished.error || "" });
+      const retryVisible = await waitForCondition(
+        async () => cdpEval(popup, "!document.getElementById('retryFile').hidden"),
+        15000
+      );
+      ensure(retryVisible, "popup retry button did not appear after the file run failed");
+      step("popup:retry-visible", {});
+      await cdpEval(popup, "document.getElementById('retryFile').click()");
+      step("popup:retry-clicked", {});
+      finished = await waitForCondition(async () => {
+        const state = await terminalRun();
+        if (!state) return null;
+        return (Number(state.attempt) || 1) > failedAttempt ? state : null;
+      }, options.timeoutMs);
+      ensure(finished, "file run did not reach a terminal state after retry");
+    } else {
+      ensure(finished, "file run did not reach a terminal state");
+    }
     ensure(finished.status === "done", `file run ended with ${finished.status}: ${finished.error || "unknown"}`);
     report.finalState = finished;
     report.attempt = Number(finished.attempt) || 1;

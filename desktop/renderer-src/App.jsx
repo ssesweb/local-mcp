@@ -186,6 +186,10 @@ function describeWebPlannerFileRun(state, copy) {
   return copy.wpFileStatusEmpty;
 }
 
+function isWebPlannerFileRunRetryable(state) {
+  return Boolean(state && (state.status === "failed" || state.status === "stopped"));
+}
+
 function resolveFooterUpdateBadge(updateInfo, settings, navCopy) {
   const policy = settings?.updatePolicy || "auto_hot_notify_restart";
   if (policy === "disabled" || !updateInfo) return null;
@@ -2244,6 +2248,7 @@ export default function App() {
   const [webPlannerFileOutput, setWebPlannerFileOutput] = useState("");
   const [webPlannerFilePrompt, setWebPlannerFilePrompt] = useState("");
   const [webPlannerFileSending, setWebPlannerFileSending] = useState(false);
+  const [webPlannerFileRetrying, setWebPlannerFileRetrying] = useState(false);
   const [webPlannerFileRun, setWebPlannerFileRun] = useState(null);
   const tsAutoConnectRef = useRef(false);
   const lastSyncedTsRef = useRef({ tailscaleHostname: "", tailscaleAuthKey: "" });
@@ -4871,6 +4876,28 @@ export default function App() {
       pushToast(err?.message || String(err), true);
     } finally {
       setWebPlannerFileSending(false);
+    }
+  };
+
+  const retryWebPlannerFileRun = async () => {
+    if (!api || webPlannerFileRetrying) return;
+    const runId = String(webPlannerFileRun?.runId || "");
+    if (!runId) return;
+    setWebPlannerFileRetrying(true);
+    try {
+      const res = await api.invoke("workbenchApi", {
+        method: "POST",
+        pathname: `/api/web-planner/file-runs/${encodeURIComponent(runId)}/retry`,
+      });
+      if (res?.ok) {
+        if (res.state) setWebPlannerFileRun(res.state);
+      } else {
+        pushToast(res?.error || res?.errorCode || dCopy.settings.wpFileRetryFailedToast, true);
+      }
+    } catch (err) {
+      pushToast(err?.message || String(err), true);
+    } finally {
+      setWebPlannerFileRetrying(false);
     }
   };
 
@@ -8401,13 +8428,33 @@ export default function App() {
                         <span className="shrink-0 text-[14px] text-foreground">
                           {dCopy.settings.wpFileStatusLabel}
                         </span>
-                        <span
-                          data-web-planner-file-state="true"
-                          className="max-w-[262px] truncate text-[13px] text-muted-foreground"
-                          title={describeWebPlannerFileRun(webPlannerFileRun, dCopy.settings)}
-                        >
-                          {describeWebPlannerFileRun(webPlannerFileRun, dCopy.settings)}
-                        </span>
+                        <div className="flex min-w-0 items-center gap-2">
+                          <span
+                            data-web-planner-file-state="true"
+                            className="max-w-[262px] truncate text-[13px] text-muted-foreground"
+                            title={describeWebPlannerFileRun(webPlannerFileRun, dCopy.settings)}
+                          >
+                            {describeWebPlannerFileRun(webPlannerFileRun, dCopy.settings)}
+                          </span>
+                          {isWebPlannerFileRunRetryable(webPlannerFileRun) && (
+                            <Button
+                              type="button"
+                              size="xs"
+                              className={getModShortBtnClass(
+                                webPlannerFileRetrying
+                                  ? dCopy.settings.wpFileRetryingBtn
+                                  : dCopy.settings.wpFileRetryBtn
+                              )}
+                              disabled={webPlannerFileRetrying}
+                              onClick={() => void retryWebPlannerFileRun()}
+                              data-web-planner-file-retry="true"
+                            >
+                              {webPlannerFileRetrying
+                                ? dCopy.settings.wpFileRetryingBtn
+                                : dCopy.settings.wpFileRetryBtn}
+                            </Button>
+                          )}
+                        </div>
                       </div>
                     </div>
                   </div>

@@ -12,6 +12,9 @@ const fileOutputPath = document.getElementById("fileOutputPath");
 const filePromptInput = document.getElementById("filePrompt");
 const startFileButton = document.getElementById("startFile");
 const fileStatusNode = document.getElementById("fileStatus");
+const retryFileButton = document.getElementById("retryFile");
+let currentFileRunId = "";
+let currentFileRunStatus = "";
 
 const STORAGE_KEYS = { endpoint: "webPlannerEndpoint", token: "webPlannerToken" };
 
@@ -38,6 +41,13 @@ function setRunStatus(text) {
 
 function setFileStatus(text) {
   fileStatusNode.textContent = text;
+}
+
+function applyFileRunState(state) {
+  if (!state || typeof state !== "object") return;
+  if (state.runId) currentFileRunId = String(state.runId);
+  currentFileRunStatus = String(state.status || "");
+  retryFileButton.hidden = !(currentFileRunStatus === "failed" || currentFileRunStatus === "stopped");
 }
 
 function errorText(code) {
@@ -158,6 +168,31 @@ startFileButton.addEventListener("click", async () => {
   }
 });
 
+retryFileButton.addEventListener("click", async () => {
+  if (!currentFileRunId) {
+    setFileStatus("没有可重试的文件任务");
+    return;
+  }
+  retryFileButton.disabled = true;
+  setFileStatus("正在重试…");
+  try {
+    const result = await chrome.runtime.sendMessage({
+      type: "web-planner:retry-file-run",
+      runId: currentFileRunId,
+    });
+    if (!result?.ok) {
+      setFileStatus(`重试失败：${result?.error || "unknown"}`);
+      return;
+    }
+    if (result.state) applyFileRunState(result.state);
+    setFileStatus("已重新发送，等待网页回答…");
+  } catch (error) {
+    setFileStatus(`重试失败：${error?.message || error}`);
+  } finally {
+    retryFileButton.disabled = false;
+  }
+});
+
 function applyPlannerMessage(message) {
   if (!message || typeof message !== "object") return;
   if (message.type === "web-planner:prompt") {
@@ -178,6 +213,9 @@ function applyPlannerMessage(message) {
   }
   if (message.type === "web-planner:file-run-ack") {
     if (message.ok) {
+      if (message.state) {
+        applyFileRunState({ ...message.state, runId: message.state.runId || message.runId });
+      }
       setFileStatus(
         `已创建文件任务：${Number(message.state?.chunkCount) || 0} 个切片，等待网页回答…`
       );
@@ -187,6 +225,7 @@ function applyPlannerMessage(message) {
     return;
   }
   if (message.type === "web-planner:file-state") {
+    applyFileRunState(message);
     if (message.status === "awaiting_reply") {
       setFileStatus("等待网页回答…");
     } else if (message.status === "done") {

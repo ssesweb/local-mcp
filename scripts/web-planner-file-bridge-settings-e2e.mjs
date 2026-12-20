@@ -42,6 +42,7 @@ export function parseCliArgs(argv = []) {
     extensionDir: path.join(ROOT, "extension"),
     browserPath: "",
     keepProfile: false,
+    settingsRetry: false,
     help: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -68,6 +69,9 @@ export function parseCliArgs(argv = []) {
         break;
       case "--keep-profile":
         options.keepProfile = true;
+        break;
+      case "--settings-retry":
+        options.settingsRetry = true;
         break;
       case "--help":
       case "-h":
@@ -97,6 +101,7 @@ export function helpText() {
     "  --report <path>         Write a JSON report to this path",
     "  --extension-dir <dir>   Unpacked extension directory (default: <repo>/extension)",
     "  --browser <path>        Chromium browser executable (default: Tabbit Browser)",
+    "  --settings-retry        Force one file failure, then click the settings page Retry button",
     "  --keep-profile          Keep the temporary browser profile",
     "  --help                  Show this help",
   ].join("\n");
@@ -328,7 +333,15 @@ function writeFileBridgeInput(filePath) {
   return text.length;
 }
 
-export function buildSettingsHarness({ repoRoot, paths, inputPath, outputPath, prompt, timeoutMs }) {
+export function buildSettingsHarness({
+  repoRoot,
+  paths,
+  inputPath,
+  outputPath,
+  prompt,
+  timeoutMs,
+  settingsRetry = false,
+}) {
   return `"use strict";
 const fs = require("node:fs");
 const path = require("node:path");
@@ -340,6 +353,7 @@ const inputPath = ${JSON.stringify(inputPath)};
 const outputPath = ${JSON.stringify(outputPath)};
 const promptText = ${JSON.stringify(prompt)};
 const timeoutMs = ${Number(timeoutMs) || 300000};
+const settingsRetry = ${settingsRetry ? "true" : "false"};
 
 app.setPath("userData", paths.electronUserData);
 
@@ -525,6 +539,27 @@ app.whenReady().then(async () => {
     const sendClicked = await clickSelector("[data-web-planner-file-send=\\"true\\"]");
     if (!sendClicked) throw new Error("file bridge send button not found");
 
+    if (settingsRetry) {
+      const failedText = await waitUntil(
+        () =>
+          evalJs(
+            "(() => { const t = (document.querySelector('[data-web-planner-file-state=\\"true\\"]')?.textContent || '').trim(); return t.includes('\\u5931\\u8d25') ? t : ''; })()"
+          ),
+        timeoutMs,
+        500
+      );
+      if (!failedText) throw new Error("settings page file state did not reach failed");
+      probe.failedStateText = String(failedText);
+      const retryReady = await waitUntil(
+        () => evalJs("Boolean(document.querySelector('[data-web-planner-file-retry=\\"true\\"]'))"),
+        15000,
+        200
+      );
+      if (!retryReady) throw new Error("settings page retry button did not appear");
+      const retryClicked = await clickSelector("[data-web-planner-file-retry=\\"true\\"]");
+      if (!retryClicked) throw new Error("settings page retry button did not work");
+    }
+
     const stateText = await waitUntil(
       () =>
         evalJs(
@@ -535,6 +570,21 @@ app.whenReady().then(async () => {
     );
     if (!stateText) throw new Error("settings page file state did not reach done");
     probe.stateText = String(stateText);
+    try {
+      const listRes = await runtime.workbenchApiRequest({ method: "GET", pathname: "/api/web-planner/file-runs" });
+      const runs = Array.isArray(listRes?.runs) ? listRes.runs : [];
+      const latest = runs[runs.length - 1] || null;
+      if (latest) {
+        probe.finalRun = {
+          runId: latest.runId,
+          status: latest.status,
+          attempt: latest.attempt,
+          chunkCount: latest.chunkCount,
+          replyChars: latest.replyChars,
+          truncated: Boolean(latest.truncated),
+        };
+      }
+    } catch {}
     probe.consoleErrors = consoleErrors;
     probe.ok = true;
     writeProbe(probe);
@@ -636,6 +686,7 @@ export async function main(argv = process.argv.slice(2)) {
         outputPath,
         prompt: options.prompt,
         timeoutMs: options.timeoutMs,
+        settingsRetry: options.settingsRetry,
       }),
       "utf8"
     );
@@ -643,6 +694,7 @@ export async function main(argv = process.argv.slice(2)) {
     const electronExe = resolveElectronPath();
     const childEnv = {
       ...process.env,
+      ...(options.settingsRetry ? { LOCALMCP_WEB_PLANNER_FILE_MAX_ATTEMPTS: "1" } : {}),
       HOME: homeDir,
       USERPROFILE: homeDir,
       APPDATA: electronUserData,
@@ -725,6 +777,30 @@ export async function main(argv = process.argv.slice(2)) {
     ensure(composerReady, "Google AI 模式 composer did not appear");
     step("google:ready", {});
 
+    const fileUiReady = await waitForCondition(
+      async () =>
+        cdpEval(
+          google,
+          "Array.from(document.querySelectorAll('button,[role=button]')).some(el => { const style = getComputedStyle(el); const visible = (el.offsetWidth > 0 || el.offsetHeight > 0) && style.visibility !== 'hidden'; return visible && String(el.getAttribute('aria-label') || '').includes('添加文件'); })"
+        ),
+      30000
+    );
+    ensure(fileUiReady, "Google AI 模式 file upload control did not appear");
+
+    if (options.settingsRetry) {
+      const contentReady = await waitForCondition(
+        async () => cdpEval(google, "document.documentElement.getAttribute('data-lmcp-content') === '1'"),
+        30000
+      );
+      ensure(contentReady, "extension content script did not mark the Google AI 模式 page");
+      const injected = await cdpEval(
+        popup,
+        'chrome.runtime.sendMessage({ type: "web-planner:inject-file-failure", count: 1 }).then(r => Boolean(r && r.ok))'
+      );
+      ensure(injected === true, "could not inject the file failure");
+      step("extension:inject-failure", { count: 1 });
+    }
+
     writeFileSync(paths.browserReadyFile, JSON.stringify({ ready: true }), "utf8");
     step("settings:send-clicked", {});
 
@@ -732,6 +808,15 @@ export async function main(argv = process.argv.slice(2)) {
     ensure(probe, `settings-page harness produced no probe: ${electronStderr.slice(-1200)}`);
     report.probe = probe;
     ensure(probe.ok === true, `settings-page harness failed: ${probe.fatal || JSON.stringify(probe)}`);
+    if (probe.finalRun) {
+      report.attempt = Number(probe.finalRun.attempt) || 0;
+      report.finalStatus = probe.finalRun.status || "";
+      report.replyChars = Number(probe.finalRun.replyChars) || 0;
+      report.chunkCount = Number(probe.finalRun.chunkCount) || 0;
+    }
+    if (options.settingsRetry) {
+      ensure(report.attempt >= 2, `expected a retried run, got attempt ${report.attempt}`);
+    }
     step("settings:done", { stateText: probe.stateText || "" });
 
     const outputText = readFileSync(outputPath, "utf8");
@@ -749,11 +834,16 @@ export async function main(argv = process.argv.slice(2)) {
       report.runId = latest.runId || "";
       report.chunkCount = Number(latest.chunkCount) || 0;
       report.replyChars = Number(latest.replyChars) || 0;
+      report.attempt = Number(latest.attempt) || 0;
       report.finalStatus = latest.status || "";
       ensure(latest.status === "done", `unexpected file run status: ${latest.status}`);
+      if (options.settingsRetry) {
+        ensure(report.attempt >= 2, `expected a retried run, got attempt ${report.attempt}`);
+      }
       step("file-run:verified", { runId: latest.runId, chunkCount: latest.chunkCount, replyChars: latest.replyChars });
     }
 
+    report.settingsRetry = Boolean(options.settingsRetry);
     report.ok = true;
   } catch (error) {
     report.error = String(error?.stack || error);

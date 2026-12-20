@@ -357,6 +357,67 @@ test("web planner background start-file-run sends web-planner:create-file-run ov
   assert.equal(missingInput.error, "input_path_required");
 });
 
+test("web planner background retry-file-run posts to the file run retry endpoint", async () => {
+  const calls = [];
+  const h = createHarness({
+    storage: { webPlannerEndpoint: "http://127.0.0.1:20549", webPlannerToken: "tok-123" },
+    fetchImpl: async (url, init) => {
+      calls.push({ url: String(url), init });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          state: { runId: "wpf-1", status: "awaiting_reply", attempt: 3 },
+        }),
+      };
+    },
+  });
+  await flush();
+
+  let reply = null;
+  h.listeners.message[0]({ type: "web-planner:retry-file-run", runId: "wpf-1" }, {}, value => {
+    reply = value;
+  });
+  await flush();
+
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "http://127.0.0.1:20549/api/web-planner/file-runs/wpf-1/retry");
+  assert.equal(calls[0].init.method, "POST");
+  assert.equal(reply.ok, true);
+  assert.equal(reply.state.status, "awaiting_reply");
+  assert.equal(reply.state.attempt, 3);
+});
+
+test("web planner background retry-file-run reports HTTP errors and requires a run id", async () => {
+  let calls = 0;
+  const h = createHarness({
+    storage: { webPlannerEndpoint: "http://127.0.0.1:20549", webPlannerToken: "tok-123" },
+    fetchImpl: async () => {
+      calls += 1;
+      return { ok: false, status: 400, json: async () => ({ ok: false, errorCode: "RUN_NOT_RETRYABLE" }) };
+    },
+  });
+  await flush();
+
+  let empty = null;
+  h.listeners.message[0]({ type: "web-planner:retry-file-run", runId: "  " }, {}, value => {
+    empty = value;
+  });
+  await flush();
+  assert.equal(empty.ok, false);
+  assert.equal(empty.error, "run_id_required");
+  assert.equal(calls, 0);
+
+  let reply = null;
+  h.listeners.message[0]({ type: "web-planner:retry-file-run", runId: "wpf-1" }, {}, value => {
+    reply = value;
+  });
+  await flush();
+  assert.equal(reply.ok, false);
+  assert.equal(reply.error, "RUN_NOT_RETRYABLE");
+});
+
 test("web planner background caches file prompts and relays file replies over the WS", async () => {
   const h = createHarness({
     storage: { webPlannerEndpoint: "http://127.0.0.1:20549", webPlannerToken: "tok-123" },

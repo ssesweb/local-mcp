@@ -171,6 +171,7 @@ executing --delegate_result--> awaiting_plan
 - ~~文件桥 popup / 设置页 UI 入口~~（已完成：见第 11.5 节）。
 - ~~设置页发起的文件桥真实扩展 E2E~~（已完成：见第 11.6 节）。
 - ~~文件桥失败重试与超长回复截断校验~~（已完成：见第 11.7 节）。
+- ~~文件桥失败任务的重试按钮接入设置页与弹窗~~（已完成：见第 11.8 节）。
 
 ## 7. Tabbit CLI 全链路 E2E
 
@@ -347,7 +348,11 @@ package.json 的 name 字段为 local-mcp。」。`--stub` 模式同样通过（
   最近文件任务状态行；经 `workbenchApi` 调 `POST /api/web-planner/file-runs`，
   `awaiting_reply` 期间每 2 秒 GET 列表刷新，`runtime-manager.cjs` 的 `workbenchApiRequest`
   白名单放行 `/api/web-planner/file-runs`。
-- `src/ui/copy.js` 九语同步新增 18 个 `wpFile*` 词条（含 `{chunks}` / `{chars}` / `{error}` 占位符）。
+- 失败或停止的最近文件任务在 popup 与设置页显示「重试」按钮：popup `#retryFile` 经 background
+  `web-planner:retry-file-run` 调 `POST /api/web-planner/file-runs/:id/retry`；设置页
+  `data-web-planner-file-retry` 经 `workbenchApi` 调同一路由（`workbenchApiRequest` 按
+  `^/api/web-planner/file-runs/<id>/retry$` 正则放行）。成功后 `attempt+1` 并重发 `web-planner:file-prompt`。
+- `src/ui/copy.js` 九语同步 22 个 `wpFile*` 词条（含 `{chunks}` / `{chars}` / `{error}` 占位符）。
 
 ### 11.6 设置页发起的真实扩展 E2E
 
@@ -367,3 +372,14 @@ package.json 的 name 字段为 local-mcp。」。`--stub` 模式同样通过（
 → 回复 19 字被截断为 16 字（`truncated=true`，`replyRawChars=19`）。
 实测 `ok=true`，约 16 秒，`attempt=2`，`chunkCount=2`，`replyChars=16`。
 content script 在页面打 `data-lmcp-content="1"` 就绪标记，E2E 等它出现后再注入失败。
+
+### 11.8 重试按钮 E2E（popup 与设置页）
+
+`npm run e2e:web-planner:file-bridge-retry`（`--inject-failures 1 --max-attempts 1 --popup-retry`）：
+popup 发起文件任务 → 第 1 次失败后 `#retryFile` 出现并点击 → background `web-planner:retry-file-run`
+→ `POST /api/web-planner/file-runs/:id/retry` → `attempt=2` → 完成。
+`npm run e2e:web-planner:file-bridge-settings-retry`（`--settings-retry`）：设置页发起 →
+`LOCALMCP_WEB_PLANNER_FILE_MAX_ATTEMPTS=1` 强制失败 → `data-web-planner-file-retry` 出现并点击 →
+`workbenchApi` 走 retry 路由 → 完成。
+实测 popup 重试 E2E `ok=true`，约 16 秒，`attempt=2`，`replyChars=19`；
+设置页重试 E2E `ok=true`，约 23 秒，`attempt=2`，`replyChars=19`（失败态文案 `失败：injected_failure`）。

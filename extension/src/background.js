@@ -275,6 +275,42 @@ async function pairWithCode(endpoint, code) {
   };
 }
 
+async function retryFileRun(runId) {
+  const cleanRunId = String(runId || "").trim();
+  if (!cleanRunId) return { ok: false, error: "run_id_required" };
+  const { endpoint } = await loadSettings();
+  const cleanEndpoint = normalizeEndpoint(endpoint);
+  if (!cleanEndpoint) return { ok: false, error: "endpoint_invalid" };
+
+  let response = null;
+  try {
+    response = await fetch(
+      `${cleanEndpoint}/api/web-planner/file-runs/${encodeURIComponent(cleanRunId)}/retry`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+        cache: "no-store",
+      }
+    );
+  } catch {
+    return { ok: false, error: "fetch_failed" };
+  }
+
+  let result = null;
+  try {
+    result = await response.json();
+  } catch {}
+  if (!response.ok || !result?.ok) {
+    return {
+      ok: false,
+      error: String(result?.errorCode || result?.error || "retry_failed"),
+      state: result?.state || null,
+    };
+  }
+  return { ok: true, state: result?.state || null };
+}
+
 chrome.runtime.onConnect.addListener(port => {
   if (port.name !== PORT_NAME) return;
   ports.add(port);
@@ -354,6 +390,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     }
     sendResponse(sendWsMessage({ type: "web-planner:create-file-run", prompt, inputPath, outputPath }));
     return false;
+  }
+  if (message?.type === "web-planner:retry-file-run") {
+    retryFileRun(message.runId).then(sendResponse);
+    return true;
   }
   if (message?.type === "web-planner:inject-file-failure") {
     const count = Math.max(0, Math.floor(Number(message.count) || 0));

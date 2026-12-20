@@ -29,3 +29,14 @@ test("web planner file bridge e2e: parses the resilience flags", () => {
   assert.throws(() => parseCliArgs(["--inject-failures", "-1"]), /non-negative integer/);
   assert.throws(() => parseCliArgs(["--max-reply-chars", "abc"]), /non-negative integer/);
 });
+
+test("web planner file bridge e2e: popup retry flags require a forced first failure", () => {
+  const options = parseCliArgs(["--inject-failures", "1", "--max-attempts", "1", "--popup-retry"]);
+  assert.equal(options.popupRetry, true);
+  assert.equal(parseCliArgs([]).popupRetry, false);
+  assert.throws(() => parseCliArgs(["--popup-retry"]), /--popup-retry requires --inject-failures >= 1/);
+  assert.throws(
+    () => parseCliArgs(["--popup-retry", "--inject-failures", "1"]),
+    /--popup-retry requires --max-attempts 1/
+  );
+});
