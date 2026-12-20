@@ -169,6 +169,7 @@ executing --delegate_result--> awaiting_plan
 - ~~Tabbit CLI 全链路 E2E~~（已完成：`scripts/web-planner-tabbit-e2e.mjs`，见第 7 节，不跑在 CI 中）。
 - ~~文件桥 v1（本地文件切片上传 → 回复全文 → 本地落盘）~~（已完成：见第 11 节）。
 - ~~文件桥 popup / 设置页 UI 入口~~（已完成：见第 11.5 节）。
+- ~~设置页发起的文件桥真实扩展 E2E~~（已完成：见第 11.6 节）。
 
 ## 7. Tabbit CLI 全链路 E2E
 
@@ -341,3 +342,13 @@ package.json 的 name 字段为 local-mcp。」。`--stub` 模式同样通过（
   `awaiting_reply` 期间每 2 秒 GET 列表刷新，`runtime-manager.cjs` 的 `workbenchApiRequest`
   白名单放行 `/api/web-planner/file-runs`。
 - `src/ui/copy.js` 九语同步新增 18 个 `wpFile*` 词条（含 `{chunks}` / `{chars}` / `{error}` 占位符）。
+
+### 11.6 设置页发起的真实扩展 E2E
+
+`scripts/web-planner-file-bridge-settings-e2e.mjs`（`npm run e2e:web-planner:file-bridge-settings`）：
+真实 Electron 渲染 `localmcp-app://app/` → 左侧「设置」→「对外接入」→ `[ 05 // WEB PLANNER ]`，
+由真实 `RuntimeManager`（隔离 dataDir、`allowedRoots` 指向临时 runtime 目录）提供
+`workbenchApiRequest` → `POST /api/web-planner/file-runs`；设置页点「生成配对码」拿 6 位码，
+真实扩展 popup 配对并打开 Google AI 模式，再在设置页填输入/输出路径与文件指令并点「发送文件」。
+断言 `data-web-planner-file-state` 显示「已完成：回复 N 字」、输出文件含 `ZEBRA-FILE-BRIDGE-1`。
+实测 `ok=true`，约 48 秒，`chunkCount=2`，`replyChars=55`，consoleErrors=0。
