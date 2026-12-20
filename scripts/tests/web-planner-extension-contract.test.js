@@ -57,6 +57,9 @@ test("web planner extension skeleton has no eval and targets only the local brid
   assert.match(content, /getState/);
   assert.match(content, /web-planner:state/);
   assert.match(content, /port\.onMessage\.addListener/);
+  assert.match(content, /web-planner:file-prompt/);
+  assert.match(content, /web-planner:file-reply/);
+  assert.match(background, /web-planner:file-reply/);
   assert.match(popup, /web-planner:connect/);
   assert.match(popup, /web-planner:pair/);
   assert.doesNotMatch(popup, /\/api\/web-planner\/pair\/redeem/);

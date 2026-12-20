@@ -167,8 +167,7 @@ executing --delegate_result--> awaiting_plan
 - ~~扩展 background 的 pair/redeem 请求与连接状态联动~~（已完成：background 兑换 + 状态广播）。
 - ~~`agent_dispatch` 真实调用、轮次预算与急停~~（已完成：orchestrator + tool-bridge）。
 - ~~Tabbit CLI 全链路 E2E~~（已完成：`scripts/web-planner-tabbit-e2e.mjs`，见第 7 节，不跑在 CI 中）。
-- 文件桥（方向校正后的主线）：本地文件 → 附件上传（DataTransfer 注入）→ 回复全文 → 本地落盘，
-  按第 10 节基线做切片、报错与重试。
+- ~~文件桥 v1（本地文件切片上传 → 回复全文 → 本地落盘）~~（已完成：见第 11 节）。
 
 ## 7. Tabbit CLI 全链路 E2E
 
@@ -285,3 +284,45 @@ package.json 的 name 字段为 local-mcp。」。`--stub` 模式同样通过（
 
 复现要点：CDP `DOM.setFileInputFiles` 可上传真实文件；也可在页面内用 `DataTransfer` 造 `File`
 注入（扩展的可行路径）。附件挂载成功文案是「已将“<文件名>”添加到输入上下文。」。
+
+## 11. 文件桥 v1（本地文件 ⇄ Google AI 模式）
+
+按第 10 节基线落地的第一条文件通信链路。
+
+### 11.1 HTTP 与 WS
+
+| 入口 | 说明 |
+| --- | --- |
+| `POST /api/web-planner/file-runs` | `{ prompt, inputPath?, outputPath? }`：读本地文本、切片、推 `web-planner:file-prompt`；返回 `{ ok, runId, state }` |
+| `GET /api/web-planner/file-runs` / `GET .../:id` | 文件 run 快照：`status` / `inputChars` / `chunkCount` / `replyChars` / `outputPath` / `error` |
+| `POST /api/web-planner/file-runs/:id/stop` | 置 `stopped` |
+| WS 服务端 → 扩展 | `web-planner:file-prompt` `{ runId, prompt, attachments: [{ name, text }] }` |
+| WS 扩展 → 服务端 | `web-planner:file-reply` `{ runId, ok, text \\| error }` → 写 `outputPath`，置 `done`，广播 `web-planner:file-state` |
+
+### 11.2 切片与校验
+
+- `splitTextIntoChunks`：默认 `chunkChars=400_000`，优先换行边界，不拆 UTF-16 代理对；分片名
+  `name.part1of3.txt`，prompt 自动加「附件是本地文件《…》按顺序切成的 N 个切片…」。
+- 预算：`chunkChars=400000` × `maxChunks=3` = 1.2M 字符（留在实测 1.59M 截断线以下）；
+  超限 `FILE_TOO_LARGE`；prompt 超 `30000` 字符（textarea maxlength）→ `PROMPT_TOO_LONG`；
+  非文本 `INPUT_NOT_TEXT`；读写失败 `INPUT_READ_FAILED` / `OUTPUT_WRITE_FAILED`。
+- 读写路径均走 `config.resolveAllowedPath` 的 `LOCAL_CONTROL_ROOTS` 校验（不能越界）。
+
+### 11.3 扩展侧
+
+- content script 收到 `web-planner:file-prompt`：自动点「添加文件、工具并选择模型」→
+  `DataTransfer + new File` 注入 `input[type=file]` → 等「添加到输入上下文」计数增量 →
+  填 composer → 发送 → `waitForFileAnswer` 读全文（优先「AI 模式回答已准备就绪」，
+  否则文本稳定 1.5s）→ `web-planner:file-reply`。
+- background 缓存 file prompt 供重连补发；content script 的 port `onDisconnect` 1 秒后重连
+  （MV3 service worker 被回收后重新接上）。
+- 顺带修复：content script 现在也会把稳定下来的非法 JSON 回传 LocalMCP，让服务端走
+  `INVALID_JSON` → 校验反馈 → 自动纠正的既有闭环。
+
+### 11.4 E2E
+
+`scripts/web-planner-file-bridge-e2e.mjs`（`npm run e2e:web-planner:file-bridge`）：
+生成 450,042 字符的 `bridge-input.txt` → 隔离 server + 真实扩展 + Google AI 模式 →
+`POST /api/web-planner/file-runs`（`chunkCount=2`）→ 等 `done` →
+断言 `bridge-answer.md` 含 `ZEBRA-FILE-BRIDGE-1`。
+实测 `ok=true`，约 41 秒，`replyChars=19`（`ZEBRA-FILE-BRIDGE-1`），连续两次通过。

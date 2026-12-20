@@ -135,6 +135,62 @@
     composer.dispatchEvent(new Event("change", { bubbles: true }));
   }
 
+  function countOccurrences(text, needle) {
+    let count = 0;
+    let from = 0;
+    for (;;) {
+      const at = text.indexOf(needle, from);
+      if (at < 0) return count;
+      count += 1;
+      from = at + needle.length;
+    }
+  }
+
+  function findGeneralFileInput() {
+    const inputs = [...document.querySelectorAll('input[type="file"]')];
+    return inputs.find(input => String(input.accept || "") === "") || null;
+  }
+
+  function findAddFilesButton() {
+    const candidates = [...document.querySelectorAll("button,[role=button]")];
+    return candidates.find(element => {
+      if (!isVisible(element)) return false;
+      return String(element.getAttribute("aria-label") || "").includes("添加文件");
+    }) || null;
+  }
+
+  async function ensureGeneralFileInput() {
+    let input = findGeneralFileInput();
+    if (input) return input;
+    const button = findAddFilesButton();
+    if (button) {
+      button.click();
+      input = await waitFor(findGeneralFileInput, 5000);
+    }
+    return input;
+  }
+
+  async function uploadFileAttachments(attachments) {
+    const list = (Array.isArray(attachments) ? attachments : []).filter(item => item && item.text);
+    if (!list.length) return;
+    const input = await ensureGeneralFileInput();
+    if (!input) throw new Error("file_input_not_found");
+    const beforeCount = countOccurrences(readBodyText(), "添加到输入上下文");
+    const transfer = new DataTransfer();
+    for (const item of list) {
+      transfer.items.add(
+        new File([String(item.text)], String(item.name || "attachment.txt"), { type: "text/plain" })
+      );
+    }
+    input.files = transfer.files;
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+    const acknowledged = await waitFor(
+      () => countOccurrences(readBodyText(), "添加到输入上下文") > beforeCount,
+      20000
+    );
+    if (!acknowledged) throw new Error("file_upload_not_acknowledged");
+  }
+
   let bridgeState = { connected: false, phase: "disconnected", lastError: "" };
 
   function applyBridgeState(state) {
@@ -180,6 +236,8 @@
 
   async function waitForPlannerAnswer(beforeReply) {
     const deadline = Date.now() + PLAN_TIMEOUT_MS;
+    let pendingText = "";
+    let pendingSince = 0;
     while (Date.now() < deadline) {
       await sleep(PLAN_POLL_MS);
       const text = readBodyText();
@@ -188,6 +246,38 @@
       if (replyText && replyText !== beforeReply) {
         const candidate = pickPlannerJson(replyText);
         if (candidate) return { ok: true, text: candidate };
+        if (replyText !== pendingText) {
+          pendingText = replyText;
+          pendingSince = Date.now();
+        } else if (Date.now() - pendingSince >= 1500) {
+          // Invalid JSON still goes back to LocalMCP so it can return the
+          // validation feedback prompt for the next attempt.
+          return { ok: true, text: replyText.trim() };
+        }
+      }
+    }
+    return { ok: false, error: "timeout" };
+  }
+
+  async function waitForFileAnswer(beforeReply, beforeReadyCount = 0) {
+    const deadline = Date.now() + PLAN_TIMEOUT_MS;
+    let lastReply = "";
+    let changedAt = 0;
+    while (Date.now() < deadline) {
+      await sleep(PLAN_POLL_MS);
+      const body = readBodyText();
+      if (body.includes("似乎无法针对此搜索生成回答")) return { ok: false, error: "refused" };
+      const replyText = extractReplyFromBodyText(body);
+      if (replyText && replyText !== beforeReply) {
+        if (countOccurrences(body, "AI 模式回答已准备就绪") > beforeReadyCount) {
+          return { ok: true, text: replyText };
+        }
+        if (replyText !== lastReply) {
+          lastReply = replyText;
+          changedAt = Date.now();
+        } else if (Date.now() - changedAt >= 1500) {
+          return { ok: true, text: replyText };
+        }
       }
     }
     return { ok: false, error: "timeout" };
@@ -272,9 +362,107 @@
     return true;
   }
 
+  let activeFileTurn = null;
+  let queuedFilePrompt = null;
+  let deferredFilePrompt = null;
+
+  function filePromptKey(message) {
+    const attachments = Array.isArray(message?.attachments) ? message.attachments : [];
+    let total = 0;
+    for (const item of attachments) total += String(item?.text || "").length;
+    return `${String(message?.runId || "")}|${String(message?.prompt || "").length}|${total}`;
+  }
+
+  async function runFileTurn(message) {
+    activeFileTurn = { runId: String(message.runId || "") };
+    automation.runId = String(message.runId || "");
+    automation.round = 0;
+    automation.lastError = "";
+    try {
+      automation.phase = "locating";
+      let composer = findComposer();
+      if (!composer) {
+        const opener = findStartTemporaryChatButton();
+        if (opener) {
+          opener.click();
+          composer = await waitFor(findComposer, COMPOSER_TIMEOUT_MS);
+        }
+      }
+      if (!composer) throw new Error("composer_not_found");
+
+      const beforeReply = extractReplyFromBodyText(readBodyText());
+      const beforeReadyCount = countOccurrences(readBodyText(), "AI 模式回答已准备就绪");
+      automation.phase = "uploading";
+      await uploadFileAttachments(message.attachments);
+
+      automation.phase = "typing";
+      setComposerValue(composer, String(message.prompt || ""));
+      const sendButton = await waitFor(() => {
+        const button = findSendButton();
+        return button && !isDisabled(button) ? button : null;
+      }, COMPOSER_TIMEOUT_MS);
+      if (!sendButton) throw new Error("send_button_not_ready");
+      sendButton.click();
+
+      automation.phase = "waiting_answer";
+      const answer = await waitForFileAnswer(beforeReply, beforeReadyCount);
+      if (!answer.ok) throw new Error(answer.error || "answer_not_ready");
+
+      automation.lastReplyText = answer.text;
+      automation.phase = "sending_reply";
+      const sent = await sendRuntimeMessageAsync({
+        type: "web-planner:file-reply",
+        runId: String(message.runId || ""),
+        ok: true,
+        text: answer.text,
+      });
+      if (sent && sent.ok === false) throw new Error(sent.error || "relay_failed");
+      automation.turns += 1;
+      automation.phase = "idle";
+    } catch (error) {
+      automation.lastError = String(error?.message || error);
+      automation.phase = "idle";
+      await sendRuntimeMessageAsync({
+        type: "web-planner:file-reply",
+        runId: String(message.runId || ""),
+        ok: false,
+        error: automation.lastError,
+      });
+    } finally {
+      activeFileTurn = null;
+      if (queuedFilePrompt) {
+        const next = queuedFilePrompt;
+        queuedFilePrompt = null;
+        handleFilePrompt(next);
+      }
+    }
+  }
+
+  function handleFilePrompt(message) {
+    if (!message || typeof message !== "object") return false;
+    const runId = String(message.runId || "");
+    const prompt = typeof message.prompt === "string" ? message.prompt : "";
+    if (!runId || !prompt.trim()) return false;
+    if (document.visibilityState && document.visibilityState !== "visible") {
+      deferredFilePrompt = message;
+      return false;
+    }
+    const key = filePromptKey(message);
+    if (handledPrompts.has(key)) return false;
+    handledPrompts.add(key);
+    if (handledPrompts.size > 64) handledPrompts.delete(handledPrompts.values().next().value);
+    if (activeFileTurn) {
+      queuedFilePrompt = message;
+      return true;
+    }
+    void runFileTurn(message);
+    return true;
+  }
+
   function handleServerMessage(message) {
     if (!message || typeof message !== "object") return false;
     if (message.type === "web-planner:prompt") return handlePlannerPrompt(message);
+    if (message.type === "web-planner:file-prompt") return handleFilePrompt(message);
     return false;
   }
 
@@ -297,12 +485,34 @@
   };
   globalThis.__localMcpWebPlanner = api;
 
-  try {
-    const port = chrome.runtime.connect({ name: PORT_NAME });
+  let portReconnectTimer = null;
+
+  function connectContentPort() {
+    let port = null;
+    try {
+      port = chrome.runtime.connect({ name: PORT_NAME });
+    } catch {
+      return;
+    }
     port.onMessage.addListener(message => {
       handleIncomingMessage(message);
     });
-    port.postMessage({ type: "web-planner:content-ready", page: describePage() });
+    if (port.onDisconnect && typeof port.onDisconnect.addListener === "function") {
+      port.onDisconnect.addListener(() => {
+        if (portReconnectTimer) return;
+        portReconnectTimer = setTimeout(() => {
+          portReconnectTimer = null;
+          connectContentPort();
+        }, 1000);
+      });
+    }
+    try {
+      port.postMessage({ type: "web-planner:content-ready", page: describePage() });
+    } catch {}
+  }
+
+  try {
+    connectContentPort();
     chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       if (message?.type === "web-planner:ping") {
         sendResponse({ ok: true, page: describePage(), automation: api.getAutomationState() });
@@ -320,10 +530,17 @@
     });
     if (typeof document.addEventListener === "function") {
       document.addEventListener("visibilitychange", () => {
-        if (document.visibilityState !== "visible" || !deferredPrompt) return;
-        const pending = deferredPrompt;
-        deferredPrompt = null;
-        handlePlannerPrompt(pending);
+        if (document.visibilityState !== "visible") return;
+        if (deferredPrompt) {
+          const pending = deferredPrompt;
+          deferredPrompt = null;
+          handlePlannerPrompt(pending);
+        }
+        if (deferredFilePrompt) {
+          const pendingFile = deferredFilePrompt;
+          deferredFilePrompt = null;
+          handleFilePrompt(pendingFile);
+        }
       });
     }
   } catch {

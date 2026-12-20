@@ -1,5 +1,6 @@
 import "./core/require-node24.js";
 import { createServer } from "node:http";
+import { readFile, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import { acceptCutover, releasePreviousListener } from "./core/backend-cutover.js";
 import path from "node:path";
@@ -21,11 +22,13 @@ import { createToolRegistry } from "./tools/registry.js";
 import { createLanDiscovery } from "./peers/lan-discovery.js";
 import { createPeerStore } from "./peers/store.js";
 import {
+  broadcastWebPlannerMessage,
   broadcastWebPlannerRunResult,
   handleWebPlannerRequest,
   handleWebPlannerUpgrade,
 } from "./bridge/web-planner/http.js";
 import { createWebPlannerOrchestrator } from "./bridge/web-planner/orchestrator.js";
+import { createWebPlannerFileBridge } from "./bridge/web-planner/file-bridge.js";
 import { parseEngineAliasMap } from "./bridge/web-planner/executor.js";
 import { createWebPlannerToolBridge, WEB_PLANNER_TOOL_AUTH } from "./bridge/web-planner/tool-bridge.js";
 import { createWebPlannerE2EStub } from "./bridge/web-planner/e2e-stub.js";
@@ -368,6 +371,22 @@ webPlannerOrchestrator = createWebPlannerOrchestrator({
   onDelegateTask: webPlannerE2EStub ? null : task => webPlannerDelegateWatcher.watch(task),
   defaultEngineByAlias: webPlannerEngineByAlias,
 });
+const webPlannerFileBridge = createWebPlannerFileBridge({
+  readTextFile: async filePath => {
+    const resolved = await config.resolveAllowedPath(filePath, { mustExist: true, accessMode: "read" });
+    const info = await stat(resolved);
+    if (!info.isFile()) throw new Error("not a regular file");
+    if (info.size > 8 * 1024 * 1024) throw new Error(`file is too large (${info.size} bytes, max 8 MiB)`);
+    const text = await readFile(resolved, "utf8");
+    return { path: resolved, name: path.basename(resolved), size: info.size, text };
+  },
+  writeTextFile: async (filePath, text) => {
+    const resolved = await config.resolveAllowedPath(filePath, { mustExist: false, accessMode: "write" });
+    await writeFile(resolved, String(text), "utf8");
+    return { path: resolved };
+  },
+  broadcast: message => broadcastWebPlannerMessage(message),
+});
 
 const SERVER_SECURITY_HEADERS = {
   "Referrer-Policy": "no-referrer",
@@ -684,7 +703,7 @@ async function route(req, res) {
   }
 
   if (url.pathname.startsWith("/api/web-planner/")) {
-    if (await handleWebPlannerRequest(req, res, url, { auth, orchestrator: webPlannerOrchestrator })) return;
+    if (await handleWebPlannerRequest(req, res, url, { auth, orchestrator: webPlannerOrchestrator, fileBridge: webPlannerFileBridge })) return;
   }
 
   if (url.pathname.startsWith("/__local_admin/")) {
@@ -985,7 +1004,7 @@ httpServer.on("upgrade", (req, socket, head) => {
     return;
   }
   if (url.pathname === "/api/web-planner/ws") {
-    handleWebPlannerUpgrade(req, socket, head, url, { auth, orchestrator: webPlannerOrchestrator });
+    handleWebPlannerUpgrade(req, socket, head, url, { auth, orchestrator: webPlannerOrchestrator, fileBridge: webPlannerFileBridge });
     return;
   }
   if (url.pathname === "/api/ui/ws" || /^\/api\/peers\/[^/]+\/ui\/ws$/.test(url.pathname)) {

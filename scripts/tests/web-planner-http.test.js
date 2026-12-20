@@ -266,3 +266,81 @@ test("web planner http: prompt broadcasts persist for reconnects and clear after
   assert.equal(sent.at(-1).retry, true);
   assert.equal(bridge.pendingPrompts.get("wp-1").prompt, "请重新只输出一个合法的 JSON 对象");
 });
+
+test("web planner http: file-run routes bind to the file bridge", async () => {
+  resetWebPlannerBridgeForTests();
+  const calls = [];
+  const fileBridge = {
+    listRuns: () => [{ runId: "wpf-1", status: "awaiting_reply" }],
+    createRun: async body => {
+      calls.push(["createRun", body]);
+      return { ok: true, runId: "wpf-1", state: { runId: "wpf-1", status: "awaiting_reply" } };
+    },
+    getRun: runId => (runId === "wpf-1" ? { runId: "wpf-1", status: "awaiting_reply" } : null),
+    stop: (runId, reason) => {
+      calls.push(["stop", runId, reason]);
+      return { ok: true, state: { runId, status: "stopped" } };
+    },
+  };
+  const auth = loopbackAuth();
+
+  const createRes = makeResponse();
+  await handleWebPlannerRequest(
+    makeRequest({ method: "POST", body: { prompt: "总结", inputPath: "a.txt", outputPath: "out.md" } }),
+    createRes,
+    new URL("http://localhost/api/web-planner/file-runs"),
+    { auth, fileBridge }
+  );
+  assert.equal(createRes.out.statusCode, 200);
+  assert.deepEqual(calls[0], [
+    "createRun",
+    { prompt: "总结", inputPath: "a.txt", outputPath: "out.md" },
+  ]);
+
+  const listRes = makeResponse();
+  await handleWebPlannerRequest(
+    makeRequest({ method: "GET" }),
+    listRes,
+    new URL("http://localhost/api/web-planner/file-runs"),
+    { auth, fileBridge }
+  );
+  assert.equal(JSON.parse(listRes.out.body).runs.length, 1);
+
+  const getRes = makeResponse();
+  await handleWebPlannerRequest(
+    makeRequest({ method: "GET" }),
+    getRes,
+    new URL("http://localhost/api/web-planner/file-runs/wpf-1"),
+    { auth, fileBridge }
+  );
+  assert.equal(JSON.parse(getRes.out.body).state.status, "awaiting_reply");
+
+  const stopRes = makeResponse();
+  await handleWebPlannerRequest(
+    makeRequest({ method: "POST", body: {} }),
+    stopRes,
+    new URL("http://localhost/api/web-planner/file-runs/wpf-1/stop"),
+    { auth, fileBridge }
+  );
+  assert.equal(JSON.parse(stopRes.out.body).state.status, "stopped");
+  assert.deepEqual(calls[1], ["stop", "wpf-1", "user_stop"]);
+
+  const missingRes = makeResponse();
+  await handleWebPlannerRequest(
+    makeRequest({ method: "GET" }),
+    missingRes,
+    new URL("http://localhost/api/web-planner/file-runs/wpf-9"),
+    { auth, fileBridge }
+  );
+  assert.equal(missingRes.out.statusCode, 404);
+
+  const noBridge = makeResponse();
+  await handleWebPlannerRequest(
+    makeRequest({ method: "POST", body: { prompt: "x" } }),
+    noBridge,
+    new URL("http://localhost/api/web-planner/file-runs"),
+    { auth }
+  );
+  assert.equal(noBridge.out.statusCode, 503);
+  assert.equal(JSON.parse(noBridge.out.body).error, "file_bridge_unavailable");
+});

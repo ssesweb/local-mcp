@@ -20,6 +20,7 @@ let reconnectTimer = null;
 let manualDisconnect = false;
 const ports = new Set();
 const promptCache = new Map();
+const filePromptCache = new Map();
 
 function getStateSnapshot() {
   return { connected: phase === "connected", phase, lastError, reconnectAttempt };
@@ -55,6 +56,14 @@ function rememberPromptMessage(message) {
   if (!runId || typeof message.prompt !== "string" || !message.prompt) return;
   promptCache.set(runId, message);
   while (promptCache.size > 20) promptCache.delete(promptCache.keys().next().value);
+}
+
+function rememberFilePromptMessage(message) {
+  if (!message || message.type !== "web-planner:file-prompt") return;
+  const runId = String(message.runId || "");
+  if (!runId) return;
+  filePromptCache.set(runId, message);
+  while (filePromptCache.size > 5) filePromptCache.delete(filePromptCache.keys().next().value);
 }
 
 function relayPlannerReply(message) {
@@ -181,7 +190,9 @@ async function connect() {
       return;
     }
     rememberPromptMessage(message);
+    rememberFilePromptMessage(message);
     if (message?.type === "web-planner:run-state") promptCache.delete(String(message.runId || ""));
+    if (message?.type === "web-planner:file-state") filePromptCache.delete(String(message.runId || ""));
     broadcast({ type: "web-planner:server-message", message });
     if (message?.type === "web-planner:prompt") broadcast(message);
   });
@@ -278,6 +289,7 @@ chrome.runtime.onConnect.addListener(port => {
   try {
     port.postMessage(stateMessage());
     for (const promptMessage of promptCache.values()) port.postMessage(promptMessage);
+    for (const filePromptMessage of filePromptCache.values()) port.postMessage(filePromptMessage);
   } catch {}
 });
 
@@ -300,6 +312,23 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
   if (message?.type === "web-planner:planner-reply") {
     sendResponse(relayPlannerReply(message));
+    return false;
+  }
+  if (message?.type === "web-planner:file-reply") {
+    const runId = String(message.runId || "");
+    if (!runId) {
+      sendResponse({ ok: false, error: "invalid_reply" });
+      return false;
+    }
+    sendResponse(
+      sendWsMessage({
+        type: "web-planner:file-reply",
+        runId,
+        ok: message.ok !== false,
+        text: typeof message.text === "string" ? message.text : "",
+        error: typeof message.error === "string" ? message.error : "",
+      })
+    );
     return false;
   }
   if (message?.type === "web-planner:start-run") {

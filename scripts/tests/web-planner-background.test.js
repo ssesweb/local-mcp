@@ -304,3 +304,52 @@ test("web planner background start-run sends web-planner:create-run over the WS"
     goal: "确认 name",
   });
 });
+
+test("web planner background caches file prompts and relays file replies over the WS", async () => {
+  const h = createHarness({
+    storage: { webPlannerEndpoint: "http://127.0.0.1:20549", webPlannerToken: "tok-123" },
+  });
+  await flush();
+  const ws = FakeWebSocket.instances[0];
+  ws.emit("open");
+  ws.emit("message", {
+    data: JSON.stringify({
+      type: "web-planner:file-prompt",
+      runId: "wpf-1",
+      prompt: "总结文件",
+      attachments: [{ name: "notes.txt", text: "hello" }],
+    }),
+  });
+
+  const posted = [];
+  const port = {
+    name: "localmcp-web-planner",
+    onDisconnect: { addListener: () => {} },
+    onMessage: { addListener: () => {} },
+    postMessage: message => posted.push(message),
+  };
+  h.listeners.connect[0](port);
+  assert.ok(posted.some(message => message.type === "web-planner:file-prompt" && message.runId === "wpf-1"));
+
+  let reply = null;
+  h.listeners.message[0](
+    { type: "web-planner:file-reply", runId: "wpf-1", ok: true, text: "完整回复" },
+    {},
+    value => {
+      reply = value;
+    }
+  );
+  assert.equal(reply.ok, true);
+  assert.deepEqual(JSON.parse(ws.sent.at(-1)), {
+    type: "web-planner:file-reply",
+    runId: "wpf-1",
+    ok: true,
+    text: "完整回复",
+    error: "",
+  });
+
+  ws.emit("message", { data: JSON.stringify({ type: "web-planner:file-state", runId: "wpf-1", status: "done" }) });
+  const postedAfter = [];
+  h.listeners.connect[0]({ ...port, postMessage: message => postedAfter.push(message) });
+  assert.ok(!postedAfter.some(message => message.type === "web-planner:file-prompt"));
+});

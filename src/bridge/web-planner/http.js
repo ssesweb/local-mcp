@@ -13,6 +13,10 @@
  *   POST /api/web-planner/runs/:id/answer  -> answer an ask_user question
  *   POST /api/web-planner/runs/:id/result  -> report a delegate result
  *   POST /api/web-planner/runs/:id/stop    -> emergency stop
+ *   POST /api/web-planner/file-runs       -> create a local-file transfer run
+ *   GET  /api/web-planner/file-runs       -> list file run snapshots
+ *   GET  /api/web-planner/file-runs/:id   -> file run snapshot
+ *   POST /api/web-planner/file-runs/:id/stop -> stop a file run
  *   WS   /api/web-planner/ws?token=...
  */
 
@@ -142,6 +146,23 @@ function parseWebPlannerRunPath(pathname) {
   return { runId, action };
 }
 
+function parseWebPlannerFileRunPath(pathname) {
+  if (pathname === "/api/web-planner/file-runs") return { runId: "", action: "" };
+  const prefix = "/api/web-planner/file-runs/";
+  if (!pathname.startsWith(prefix)) return null;
+  const rest = pathname.slice(prefix.length);
+  const [rawId, action = ""] = rest.split("/");
+  if (!rawId) return null;
+  if (action && action !== "stop") return null;
+  let runId = "";
+  try {
+    runId = decodeURIComponent(rawId);
+  } catch {
+    return null;
+  }
+  return { runId, action };
+}
+
 function rejectUpgrade(socket, statusLine) {
   try {
     socket.write(`HTTP/1.1 ${statusLine}\r\nConnection: close\r\n\r\n`);
@@ -152,7 +173,7 @@ function rejectUpgrade(socket, statusLine) {
 /**
  * Handle /api/web-planner/* HTTP requests. Returns true when handled.
  */
-export async function handleWebPlannerRequest(req, res, url, { auth, orchestrator } = {}) {
+export async function handleWebPlannerRequest(req, res, url, { auth, orchestrator, fileBridge } = {}) {
   if (!url.pathname.startsWith(WEB_PLANNER_PREFIX)) return false;
 
   if (!isLoopbackOnly(req, auth)) {
@@ -221,6 +242,54 @@ export async function handleWebPlannerRequest(req, res, url, { auth, orchestrato
       bridgeState.pendingPrompts.delete(runId);
       broadcastWebPlannerMessage({ type: "web-planner:run-state", runId, status: "stopped", round: 0 });
     }
+    return true;
+  }
+
+  const fileRunPath = parseWebPlannerFileRunPath(url.pathname);
+  if (fileRunPath) {
+    if (!fileBridge) {
+      sendJson(res, 503, { ok: false, error: "file_bridge_unavailable" });
+      return true;
+    }
+
+    if (!fileRunPath.runId && req.method === "GET") {
+      sendJson(res, 200, { ok: true, runs: fileBridge.listRuns() });
+      return true;
+    }
+
+    if (!fileRunPath.runId && req.method === "POST") {
+      const body = await readJsonBody(req);
+      const result = await fileBridge.createRun({
+        prompt: body?.prompt,
+        inputPath: body?.inputPath,
+        outputPath: body?.outputPath,
+      });
+      sendJson(res, result.ok ? 200 : 400, result);
+      return true;
+    }
+
+    if (!fileRunPath.runId) {
+      sendJson(res, 405, { ok: false, error: "method_not_allowed" });
+      return true;
+    }
+
+    if (req.method === "GET" && !fileRunPath.action) {
+      const state = fileBridge.getRun(fileRunPath.runId);
+      if (!state) {
+        sendJson(res, 404, { ok: false, errorCode: "RUN_NOT_FOUND" });
+        return true;
+      }
+      sendJson(res, 200, { ok: true, state });
+      return true;
+    }
+
+    if (req.method === "POST" && fileRunPath.action === "stop") {
+      const result = fileBridge.stop(fileRunPath.runId, "user_stop");
+      sendJson(res, result.errorCode === "RUN_NOT_FOUND" ? 404 : 200, result);
+      return true;
+    }
+
+    sendJson(res, 405, { ok: false, error: "method_not_allowed" });
     return true;
   }
 
@@ -314,7 +383,7 @@ export async function handleWebPlannerRequest(req, res, url, { auth, orchestrato
 /**
  * Handle the /api/web-planner/ws upgrade. Returns true when the path matched.
  */
-export function handleWebPlannerUpgrade(req, socket, head, url, { auth, orchestrator } = {}) {
+export function handleWebPlannerUpgrade(req, socket, head, url, { auth, orchestrator, fileBridge } = {}) {
   if (url.pathname !== "/api/web-planner/ws") return false;
 
   if (!isLoopbackOnly(req, auth)) {
@@ -373,6 +442,35 @@ export function handleWebPlannerUpgrade(req, socket, head, url, { auth, orchestr
           });
         return;
       }
+      if (message?.type === "web-planner:file-reply") {
+        if (!fileBridge) {
+          api.sendJson({ type: "error", error: "file_bridge_unavailable" });
+          return;
+        }
+        const runId = String(message.runId || "");
+        if (!runId) {
+          api.sendJson({ type: "error", error: "invalid_file_reply" });
+          return;
+        }
+        void fileBridge
+          .handleReply(runId, {
+            ok: message.ok !== false,
+            text: typeof message.text === "string" ? message.text : "",
+            error: typeof message.error === "string" ? message.error : "",
+          })
+          .then(result => {
+            api.sendJson({
+              type: "web-planner:file-reply-ack",
+              runId,
+              ok: result?.ok === true,
+              errorCode: String(result?.errorCode || ""),
+            });
+          })
+          .catch(error => {
+            api.sendJson({ type: "error", error: String(error?.message || error) });
+          });
+        return;
+      }
       if (message?.type === "web-planner:create-run") {
         if (!orchestrator) {
           api.sendJson({ type: "error", error: "orchestrator_unavailable" });
@@ -420,6 +518,11 @@ export function handleWebPlannerUpgrade(req, socket, head, url, { auth, orchestr
   connection.sendJson({ type: "hello", protocol: PLANNER_PROTOCOL_VERSION });
   for (const [runId, pending] of bridgeState.pendingPrompts) {
     connection.sendJson(plannerPromptMessage(runId, pending.prompt, pending.round, false));
+  }
+  if (typeof fileBridge?.pendingPromptMessages === "function") {
+    for (const filePrompt of fileBridge.pendingPromptMessages()) {
+      connection.sendJson(filePrompt);
+    }
   }
   return true;
 }
