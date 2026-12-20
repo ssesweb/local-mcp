@@ -2,6 +2,10 @@
 
 > 状态：可运行骨架 v0.2（`feat/web-planner`）。本文记录经过 Google AI 模式
 > （Tabbit CLI）实测的协议，以及 LocalMCP 与浏览器扩展的模块边界。
+>
+> 方向校正（2026-12-20）：本桥的**主目标**是「Google AI 模式 ⇄ 本地文件」的文件通信——
+> 网页 AI 是文件的理解/生成端，本地文件是输入与产出；「网页当 planner 指挥本地 agent」
+> 只是保留下来的可选子场景（第 1–9 节）。文件通信能力基线见第 10 节。
 
 ## 1. 定位
 
@@ -163,6 +167,8 @@ executing --delegate_result--> awaiting_plan
 - ~~扩展 background 的 pair/redeem 请求与连接状态联动~~（已完成：background 兑换 + 状态广播）。
 - ~~`agent_dispatch` 真实调用、轮次预算与急停~~（已完成：orchestrator + tool-bridge）。
 - ~~Tabbit CLI 全链路 E2E~~（已完成：`scripts/web-planner-tabbit-e2e.mjs`，见第 7 节，不跑在 CI 中）。
+- 文件桥（方向校正后的主线）：本地文件 → 附件上传（DataTransfer 注入）→ 回复全文 → 本地落盘，
+  按第 10 节基线做切片、报错与重试。
 
 ## 7. Tabbit CLI 全链路 E2E
 
@@ -241,3 +247,41 @@ WebSocket 新增消息：服务器 → 扩展 `web-planner:prompt`（`{runId,pro
 实测（真实 claude 引擎）：`ok=true`、2 轮、约 14 秒，`delegateTaskId=tsk_…`、
 `run:auto-continued round=2 completed=1`、`status=done`；popup 状态「已完成：已确认
 package.json 的 name 字段为 local-mcp。」。`--stub` 模式同样通过（约 9 秒）。
+
+## 10. 网页 AI ⇄ 本地文件通信能力基线（2026-12-20 实测）
+
+用 Tabbit Browser（全新 profile）+ CDP 对 Google AI 模式（`google.com/search?udm=50`）
+逐项实测，作为「本地文件桥」设计的约束：输入、输出、报错与上下文边界。
+
+### 10.1 输入（本地文件 → 网页 AI）
+
+| 项 | 实测结果 |
+| --- | --- |
+| 文本 prompt | `textarea.maxlength=30000`：单条提示词硬上限 **30,000 字符** |
+| 文件入口 | 「添加文件、工具并选择模型」→「添加文件」：页面出现 `<input type=file accept="" multiple>`（另有图片专用 input） |
+| 数量上限 | **一次最多 10 个附件**；超过提示「无法上传部分文件，因为您一次最多只能上传 10 个附件。」并只挂前 10 个 |
+| 类型 | `.txt` / `.md` / `.json` / `.csv` / `.pdf` 均可挂入，chip 显示 `文件名，TXT` 等 |
+| 扩展注入 | content script 内 `new DataTransfer() → new File([text], name) → input.files = dt.files → dispatchEvent(new Event("change"))` 即可，页面照常受理（不依赖 CDP） |
+| 附件文本上限 | 约 **1.59M 字符**：2MB 文件（20,971 行 × 100 B）模型只看到 L000000–L015899，末尾被截断；5MB 文件同样截在 15,900 行。1MB 文件可完整读取 |
+| 发送后 | 页面提示「已从输入上下文中移除所有项目」——附件 chip 清空，但内容仍在会话记忆中（见 10.3） |
+
+### 10.2 输出（网页 AI → 本地文件）
+
+- 回答正文从 `document.body.innerText` 的「…的回复」切片读取（现有 `extractReplyFromBodyText`），
+  可拿到完整文本（含列表、代码块原样文本）。
+- 页面没有「下载文本结果」入口；落盘只能由扩展把全文经回环 WS 交回 LocalMCP，再由 LocalMCP
+  在允许根目录内写文件（待实现）。
+- 拒答句式：「似乎无法针对此搜索生成回答。试试问点别的吧。」（content script 已映射为 `refused`）。
+- 附件超限有显式提示（见 10.1）；内容被截断时没有报错，只有模型自己描述可见行号。
+
+### 10.3 上下文与记忆
+
+- 单条 prompt：**30,000 字符**；附件文本：**≈1.59M 字符**（更长静默截断）。
+- 会话记忆：同一线程内追问可引用前文与上传文件；实测首条给出口令，插入 2–3 条无关问答
+  仍能答出，插入第 4 条后模型退回网页搜索（「似乎无法针对此搜索生成回答」）→ 约 3 条追问内可靠。
+- 上传附件在发送后移出输入上下文，但后续 2–3 轮追问仍能引用其内容（Q2/Q3 实测答对）。
+- 结论：超过 30,000 字符的 prompt 与超过 ~1.59M 字符的附件要由 LocalMCP 切片；跨轮的重要
+  上下文每轮重传，不能依赖长记忆。
+
+复现要点：CDP `DOM.setFileInputFiles` 可上传真实文件；也可在页面内用 `DataTransfer` 造 `File`
+注入（扩展的可行路径）。附件挂载成功文案是「已将“<文件名>”添加到输入上下文。」。
