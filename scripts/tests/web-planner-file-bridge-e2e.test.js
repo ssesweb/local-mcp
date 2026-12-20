@@ -18,3 +18,14 @@ test("web planner file bridge e2e: parses its CLI flags", () => {
   assert.throws(() => parseCliArgs(["--timeout-ms", "1000"]), /at least 30000/);
   assert.throws(() => parseCliArgs(["--prompt", "  "]), /--prompt must not be empty/);
 });
+
+test("web planner file bridge e2e: parses the resilience flags", () => {
+  const options = parseCliArgs(["--inject-failures", "1", "--max-reply-chars=16", "--max-attempts", "3"]);
+  assert.equal(options.injectFailures, 1);
+  assert.equal(options.maxReplyChars, 16);
+  assert.equal(options.maxAttempts, 3);
+  assert.equal(parseCliArgs([]).injectFailures, 0);
+  assert.equal(parseCliArgs([]).maxReplyChars, 0);
+  assert.throws(() => parseCliArgs(["--inject-failures", "-1"]), /non-negative integer/);
+  assert.throws(() => parseCliArgs(["--max-reply-chars", "abc"]), /non-negative integer/);
+});

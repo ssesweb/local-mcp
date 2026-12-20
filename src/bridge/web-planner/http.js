@@ -153,7 +153,7 @@ function parseWebPlannerFileRunPath(pathname) {
   const rest = pathname.slice(prefix.length);
   const [rawId, action = ""] = rest.split("/");
   if (!rawId) return null;
-  if (action && action !== "stop") return null;
+  if (action && action !== "stop" && action !== "retry") return null;
   let runId = "";
   try {
     runId = decodeURIComponent(rawId);
@@ -286,6 +286,16 @@ export async function handleWebPlannerRequest(req, res, url, { auth, orchestrato
     if (req.method === "POST" && fileRunPath.action === "stop") {
       const result = fileBridge.stop(fileRunPath.runId, "user_stop");
       sendJson(res, result.errorCode === "RUN_NOT_FOUND" ? 404 : 200, result);
+      return true;
+    }
+
+    if (req.method === "POST" && fileRunPath.action === "retry") {
+      if (typeof fileBridge.retry !== "function") {
+        sendJson(res, 503, { ok: false, error: "file_bridge_unavailable" });
+        return true;
+      }
+      const result = fileBridge.retry(fileRunPath.runId);
+      sendJson(res, result.errorCode === "RUN_NOT_FOUND" ? 404 : result.ok ? 200 : 400, result);
       return true;
     }
 

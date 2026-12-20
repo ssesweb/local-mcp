@@ -355,6 +355,17 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     sendResponse(sendWsMessage({ type: "web-planner:create-file-run", prompt, inputPath, outputPath }));
     return false;
   }
+  if (message?.type === "web-planner:inject-file-failure") {
+    const count = Math.max(0, Math.floor(Number(message.count) || 0));
+    for (const port of ports) {
+      try {
+        port.postMessage({ type: "web-planner:inject-file-failure", count });
+      } catch {}
+    }
+    sendRuntimeMessage({ type: "web-planner:inject-file-failure", count });
+    sendResponse({ ok: true, count });
+    return false;
+  }
   return false;
 });
 

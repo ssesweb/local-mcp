@@ -15,6 +15,7 @@
   const host = location.hostname;
   const isGoogleAiMode = host === "www.google.com" || host === "veil.goog";
   if (!isGoogleAiMode) return;
+  try { document.documentElement.setAttribute("data-lmcp-content", "1"); } catch {}
 
   const PORT_NAME = "localmcp-web-planner";
   const PLAN_POLL_MS = 400;
@@ -365,12 +366,14 @@
   let activeFileTurn = null;
   let queuedFilePrompt = null;
   let deferredFilePrompt = null;
+  let injectedFileFailures = 0;
 
   function filePromptKey(message) {
     const attachments = Array.isArray(message?.attachments) ? message.attachments : [];
     let total = 0;
     for (const item of attachments) total += String(item?.text || "").length;
-    return `${String(message?.runId || "")}|${String(message?.prompt || "").length}|${total}`;
+    const attempt = Math.max(1, Math.floor(Number(message?.attempt) || 1));
+    return `${String(message?.runId || "")}|${attempt}|${String(message?.prompt || "").length}|${total}`;
   }
 
   async function runFileTurn(message) {
@@ -379,6 +382,10 @@
     automation.round = 0;
     automation.lastError = "";
     try {
+      if (injectedFileFailures > 0) {
+        injectedFileFailures -= 1;
+        throw new Error("injected_failure");
+      }
       automation.phase = "locating";
       let composer = findComposer();
       if (!composer) {
@@ -449,12 +456,12 @@
     }
     const key = filePromptKey(message);
     if (handledPrompts.has(key)) return false;
-    handledPrompts.add(key);
-    if (handledPrompts.size > 64) handledPrompts.delete(handledPrompts.values().next().value);
     if (activeFileTurn) {
       queuedFilePrompt = message;
       return true;
     }
+    handledPrompts.add(key);
+    if (handledPrompts.size > 64) handledPrompts.delete(handledPrompts.values().next().value);
     void runFileTurn(message);
     return true;
   }
@@ -471,6 +478,9 @@
     if (message.type === "web-planner:state") applyBridgeState(message);
     if (message.type === "web-planner:server-message") handleServerMessage(message.message);
     if (message.type === "web-planner:prompt") handleServerMessage(message);
+    if (message.type === "web-planner:inject-file-failure") {
+      injectedFileFailures = Math.max(0, Math.floor(Number(message.count) || 0));
+    }
   }
 
   const api = {
@@ -482,6 +492,10 @@
     getAutomationState: () => ({ ...automation, active: Boolean(activeTurn) }),
     handleServerMessage,
     extractReplyFromBodyText,
+    injectFileFailure: count => {
+      injectedFileFailures = Math.max(0, Math.floor(Number(count) || 0));
+      return injectedFileFailures;
+    },
   };
   globalThis.__localMcpWebPlanner = api;
 
@@ -525,6 +539,9 @@
       }
       if (message?.type === "web-planner:prompt") {
         handleServerMessage(message);
+      }
+      if (message?.type === "web-planner:inject-file-failure") {
+        injectedFileFailures = Math.max(0, Math.floor(Number(message.count) || 0));
       }
       return false;
     });

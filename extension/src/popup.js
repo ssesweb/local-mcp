@@ -191,7 +191,13 @@ function applyPlannerMessage(message) {
       setFileStatus("等待网页回答…");
     } else if (message.status === "done") {
       const suffix = message.outputPath ? `，已写入 ${message.outputPath}` : "";
-      setFileStatus(`已完成：回复 ${Number(message.replyChars) || 0} 字${suffix}`);
+      if (message.truncated) {
+        setFileStatus(
+          `已完成（已截断）：回复 ${Number(message.replyChars) || 0}/${Number(message.replyRawChars) || 0} 字${suffix}`
+        );
+      } else {
+        setFileStatus(`已完成：回复 ${Number(message.replyChars) || 0} 字${suffix}`);
+      }
     } else if (message.status === "failed") {
       setFileStatus(`失败：${message.error || "unknown"}`);
     } else if (message.status === "stopped") {

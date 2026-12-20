@@ -7,9 +7,10 @@ import {
   chunkFileName,
   createWebPlannerFileBridge,
   splitTextIntoChunks,
+  truncateReplyText,
 } from "../../src/bridge/web-planner/file-bridge.js";
 
-function createHarness({ text = "file text", readError = null, writeError = null } = {}) {
+function createHarness({ text = "file text", readError = null, writeError = null, limits = undefined } = {}) {
   const broadcasts = [];
   const writes = [];
   const bridge = createWebPlannerFileBridge({
@@ -25,6 +26,7 @@ function createHarness({ text = "file text", readError = null, writeError = null
     broadcast: message => broadcasts.push(message),
     now: () => 1000,
     idFactory: seq => `wpf-${seq}`,
+    limits,
   });
   return { bridge, broadcasts, writes };
 }
@@ -116,12 +118,77 @@ test("web planner file bridge: refuses files that exceed the chunk budget and re
   assert.equal(writeRes.errorCode, "OUTPUT_WRITE_FAILED");
   assert.equal(writeRes.state.status, "failed");
 
-  const refused = createHarness();
+  const refused = createHarness({ limits: { maxAttempts: 1 } });
   await refused.bridge.createRun({ prompt: "总结", inputPath: "notes.txt" });
   const refusedRes = await refused.bridge.handleReply("wpf-1", { ok: false, error: "refused" });
   assert.equal(refusedRes.ok, false);
   assert.equal(refusedRes.errorCode, "REPLY_FAILED");
   assert.equal(refused.bridge.getRun("wpf-1").status, "failed");
+});
+
+test("web planner file bridge: failed replies auto-retry up to maxAttempts then fail", async () => {
+  const { bridge, broadcasts } = createHarness();
+  await bridge.createRun({ prompt: "总结", inputPath: "notes.txt", outputPath: "out.md" });
+
+  const first = await bridge.handleReply("wpf-1", { ok: false, error: "timeout" });
+  assert.equal(first.ok, false);
+  assert.equal(first.errorCode, "REPLY_FAILED");
+  assert.equal(first.retryScheduled, true);
+  assert.equal(first.state.status, "awaiting_reply");
+  assert.equal(first.state.attempt, 2);
+  assert.equal(broadcasts.at(-1).type, "web-planner:file-prompt");
+  assert.equal(broadcasts.at(-1).attempt, 2);
+  assert.equal(broadcasts.at(-1).retry, true);
+  assert.equal(bridge.pendingPromptMessages().length, 1);
+
+  const second = await bridge.handleReply("wpf-1", { ok: false, error: "timeout" });
+  assert.equal(second.ok, false);
+  assert.equal(second.errorCode, "REPLY_FAILED");
+  assert.equal(second.state.status, "failed");
+  assert.equal(second.state.attempt, 2);
+  assert.equal(broadcasts.at(-1).type, "web-planner:file-state");
+  assert.equal(bridge.pendingPromptMessages().length, 0);
+});
+
+test("web planner file bridge: manual retry re-arms a failed run", async () => {
+  const { bridge, broadcasts } = createHarness({ limits: { maxAttempts: 1 } });
+  await bridge.createRun({ prompt: "总结", inputPath: "notes.txt" });
+  await bridge.handleReply("wpf-1", { ok: false, error: "timeout" });
+  assert.equal(bridge.getRun("wpf-1").status, "failed");
+
+  const retried = bridge.retry("wpf-1");
+  assert.equal(retried.ok, true);
+  assert.equal(retried.state.status, "awaiting_reply");
+  assert.equal(retried.state.attempt, 2);
+  assert.equal(broadcasts.at(-1).type, "web-planner:file-prompt");
+  assert.equal(bridge.pendingPromptMessages().length, 1);
+  assert.equal(bridge.retry("wpf-nope").errorCode, "RUN_NOT_FOUND");
+  assert.equal(bridge.retry("wpf-1").errorCode, "RUN_NOT_RETRYABLE");
+});
+
+test("web planner file bridge: truncates replies above maxReplyChars and reports it", async () => {
+  const { bridge, writes } = createHarness({ limits: { maxReplyChars: 10 } });
+  await bridge.createRun({ prompt: "总结", inputPath: "notes.txt", outputPath: "out.md" });
+  const res = await bridge.handleReply("wpf-1", { ok: true, text: "0123456789ABCDEF" });
+  assert.equal(res.ok, true);
+  assert.equal(res.state.truncated, true);
+  assert.equal(res.state.replyChars, 10);
+  assert.equal(res.state.replyRawChars, 16);
+  assert.deepEqual(writes, [{ path: "out.md", text: "0123456789" }]);
+
+  const clean = createHarness({ limits: { maxReplyChars: 10 } });
+  await clean.bridge.createRun({ prompt: "总结", inputPath: "notes.txt" });
+  const exact = await clean.bridge.handleReply("wpf-1", { ok: true, text: "0123456789" });
+  assert.equal(exact.state.truncated, false);
+  assert.equal(exact.state.replyRawChars, 10);
+});
+
+test("web planner file bridge: truncateReplyText never splits a surrogate pair", () => {
+  assert.deepEqual(truncateReplyText("abc", 10), { text: "abc", truncated: false, originalChars: 3 });
+  const cut = truncateReplyText("a😀b", 2);
+  assert.equal(cut.truncated, true);
+  assert.equal(cut.text, "a");
+  assert.equal(cut.originalChars, 4);
 });
 
 test("web planner file bridge: prompt length is capped at the textarea maxlength", async () => {

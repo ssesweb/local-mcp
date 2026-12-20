@@ -39,6 +39,9 @@ export function parseCliArgs(argv = []) {
     extensionDir: path.join(ROOT, "extension"),
     browserPath: "",
     keepProfile: false,
+    injectFailures: 0,
+    maxReplyChars: 0,
+    maxAttempts: 0,
     help: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -66,6 +69,15 @@ export function parseCliArgs(argv = []) {
       case "--keep-profile":
         options.keepProfile = true;
         break;
+      case "--inject-failures":
+        options.injectFailures = Number(takeValue());
+        break;
+      case "--max-reply-chars":
+        options.maxReplyChars = Number(takeValue());
+        break;
+      case "--max-attempts":
+        options.maxAttempts = Number(takeValue());
+        break;
       case "--help":
       case "-h":
         options.help = true;
@@ -78,6 +90,15 @@ export function parseCliArgs(argv = []) {
     throw new Error("--timeout-ms must be at least 30000");
   }
   if (!String(options.prompt || "").trim()) throw new Error("--prompt must not be empty");
+  if (!Number.isInteger(options.injectFailures) || options.injectFailures < 0) {
+    throw new Error("--inject-failures must be a non-negative integer");
+  }
+  if (!Number.isInteger(options.maxReplyChars) || options.maxReplyChars < 0) {
+    throw new Error("--max-reply-chars must be a non-negative integer");
+  }
+  if (!Number.isInteger(options.maxAttempts) || options.maxAttempts < 0) {
+    throw new Error("--max-attempts must be a non-negative integer");
+  }
   return options;
 }
 
@@ -94,6 +115,9 @@ export function helpText() {
     "  --report <path>         Write a JSON report to this path",
     "  --extension-dir <dir>   Unpacked extension directory (default: <repo>/extension)",
     "  --browser <path>        Chromium browser executable (default: Tabbit Browser)",
+    "  --inject-failures <n>   Make the first n file turns fail before touching the page (default: 0)",
+    "  --max-reply-chars <n>   Override LOCALMCP_WEB_PLANNER_FILE_MAX_REPLY_CHARS (default: 0)",
+    "  --max-attempts <n>      Override LOCALMCP_WEB_PLANNER_FILE_MAX_ATTEMPTS (default: 0)",
     "  --keep-profile          Keep the temporary browser profile",
     "  --help                  Show this help",
   ].join("\n");
@@ -126,7 +150,7 @@ async function requestJson(origin, method, pathname, body) {
   return { status: response.status, data, text };
 }
 
-function startLocalServer({ port, runtimeDir, secretKey }) {
+function startLocalServer({ port, runtimeDir, secretKey, maxReplyChars = 0, maxAttempts = 0 }) {
   const env = {
     ...process.env,
     PORT: String(port),
@@ -139,6 +163,8 @@ function startLocalServer({ port, runtimeDir, secretKey }) {
     LOCALMCP_RUNTIME_DIR: runtimeDir,
     LOCAL_CONTROL_ROOTS: runtimeDir,
   };
+  if (maxReplyChars > 0) env.LOCALMCP_WEB_PLANNER_FILE_MAX_REPLY_CHARS = String(maxReplyChars);
+  if (maxAttempts > 0) env.LOCALMCP_WEB_PLANNER_FILE_MAX_ATTEMPTS = String(maxAttempts);
   delete env.LOCALMCP_WEB_PLANNER_E2E_STUB;
   delete env.LOCALMCP_WEB_PLANNER_ENGINE_MAP;
 
@@ -262,6 +288,7 @@ async function openCdpSession(wsUrl) {
   });
   let nextId = 0;
   const pending = new Map();
+  const listeners = new Set();
   ws.addEventListener("message", event => {
     let message = null;
     try {
@@ -269,7 +296,14 @@ async function openCdpSession(wsUrl) {
     } catch {
       return;
     }
-    if (!message.id) return;
+    if (!message.id) {
+      for (const listener of listeners) {
+        try {
+          listener(message);
+        } catch {}
+      }
+      return;
+    }
     const entry = pending.get(message.id);
     if (!entry) return;
     pending.delete(message.id);
@@ -289,6 +323,10 @@ async function openCdpSession(wsUrl) {
       try {
         ws.close();
       } catch {}
+    },
+    onEvent(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
     },
   };
 }
@@ -368,7 +406,13 @@ export async function main(argv = process.argv.slice(2)) {
     const port = await findFreePort();
     origin = `http://127.0.0.1:${port}`;
     const secretKey = randomBytes(16).toString("hex");
-    server = startLocalServer({ port, runtimeDir, secretKey });
+    server = startLocalServer({
+      port,
+      runtimeDir,
+      secretKey,
+      maxReplyChars: options.maxReplyChars,
+      maxAttempts: options.maxAttempts,
+    });
     await waitForHealth(origin, server);
     step("server:healthy", { origin });
 
@@ -421,6 +465,30 @@ export async function main(argv = process.argv.slice(2)) {
     );
     ensure(composerReady, "Google AI 模式 composer did not appear");
     step("google:ready", {});
+    const contentScriptReady = await waitForCondition(
+      async () => cdpEval(google, "document.documentElement.getAttribute('data-lmcp-content') === '1'"),
+      30000
+    );
+    ensure(contentScriptReady, "extension content script did not mark the Google AI 模式 page");
+    const fileUiReady = await waitForCondition(
+      async () =>
+        cdpEval(
+          google,
+          "Array.from(document.querySelectorAll('button,[role=button]')).some(el => { const style = getComputedStyle(el); const visible = (el.offsetWidth > 0 || el.offsetHeight > 0) && style.visibility !== 'hidden'; return visible && String(el.getAttribute('aria-label') || '').includes('添加文件'); })"
+        ),
+      30000
+    );
+    ensure(fileUiReady, "Google AI 模式 file upload control did not appear");
+    await delay(500);
+
+    if (options.injectFailures > 0) {
+      const injected = await cdpEval(
+        popup,
+        `chrome.runtime.sendMessage({ type: "web-planner:inject-file-failure", count: ${Number(options.injectFailures)} }).then(r => Boolean(r && r.ok))`
+      );
+      ensure(injected === true, "could not inject the requested file failures");
+      step("extension:inject-failures", { count: options.injectFailures });
+    }
 
     const preStatus = await requestJson(origin, "GET", "/api/web-planner/status");
     step("server:status", { connections: Number(preStatus.data?.connections || 0) });
@@ -460,12 +528,37 @@ export async function main(argv = process.argv.slice(2)) {
     ensure(finished, "file run did not reach a terminal state");
     ensure(finished.status === "done", `file run ended with ${finished.status}: ${finished.error || "unknown"}`);
     report.finalState = finished;
-    step("file-run:done", { replyChars: finished.replyChars });
+    report.attempt = Number(finished.attempt) || 1;
+    report.truncated = Boolean(finished.truncated);
+    report.replyRawChars = Number(finished.replyRawChars) || 0;
+    step("file-run:done", {
+      replyChars: finished.replyChars,
+      attempt: report.attempt,
+      truncated: report.truncated,
+    });
+
+    if (options.injectFailures > 0) {
+      ensure(
+        report.attempt === options.injectFailures + 1,
+        `expected attempt ${options.injectFailures + 1}, got ${report.attempt}`
+      );
+    }
+    if (options.maxReplyChars > 0) {
+      ensure(finished.truncated === true, "expected the reply to be truncated by maxReplyChars");
+      ensure(report.replyRawChars > finished.replyChars, "truncated reply should report rawChars > replyChars");
+      ensure(finished.replyChars <= options.maxReplyChars, "replyChars should not exceed maxReplyChars");
+    } else {
+      ensure(finished.truncated !== true, "unexpected truncation on an unrestricted reply");
+    }
 
     const outputText = readFileSync(outputPath, "utf8");
     report.outputChars = outputText.length;
     report.outputPreview = outputText.slice(0, 200);
-    ensure(outputText.includes(NEEDLE_SECRET), "output file does not contain the expected answer");
+    if (finished.truncated) {
+      ensure(outputText.length === finished.replyChars, "truncated output length should equal replyChars");
+    } else {
+      ensure(outputText.includes(NEEDLE_SECRET), "output file does not contain the expected answer");
+    }
     step("output:verified", { chars: outputText.length });
 
     const popupSawDone = await waitForCondition(

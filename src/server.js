@@ -28,7 +28,7 @@ import {
   handleWebPlannerUpgrade,
 } from "./bridge/web-planner/http.js";
 import { createWebPlannerOrchestrator } from "./bridge/web-planner/orchestrator.js";
-import { createWebPlannerFileBridge } from "./bridge/web-planner/file-bridge.js";
+import { createWebPlannerFileBridge, FILE_BRIDGE_LIMITS } from "./bridge/web-planner/file-bridge.js";
 import { parseEngineAliasMap } from "./bridge/web-planner/executor.js";
 import { createWebPlannerToolBridge, WEB_PLANNER_TOOL_AUTH } from "./bridge/web-planner/tool-bridge.js";
 import { createWebPlannerE2EStub } from "./bridge/web-planner/e2e-stub.js";
@@ -371,6 +371,15 @@ webPlannerOrchestrator = createWebPlannerOrchestrator({
   onDelegateTask: webPlannerE2EStub ? null : task => webPlannerDelegateWatcher.watch(task),
   defaultEngineByAlias: webPlannerEngineByAlias,
 });
+const webPlannerFileLimitOverrides = {};
+const webPlannerFileMaxReplyChars = Number(process.env.LOCALMCP_WEB_PLANNER_FILE_MAX_REPLY_CHARS);
+if (Number.isFinite(webPlannerFileMaxReplyChars) && webPlannerFileMaxReplyChars > 0) {
+  webPlannerFileLimitOverrides.maxReplyChars = Math.floor(webPlannerFileMaxReplyChars);
+}
+const webPlannerFileMaxAttempts = Number(process.env.LOCALMCP_WEB_PLANNER_FILE_MAX_ATTEMPTS);
+if (Number.isFinite(webPlannerFileMaxAttempts) && webPlannerFileMaxAttempts > 0) {
+  webPlannerFileLimitOverrides.maxAttempts = Math.floor(webPlannerFileMaxAttempts);
+}
 const webPlannerFileBridge = createWebPlannerFileBridge({
   readTextFile: async filePath => {
     const resolved = await config.resolveAllowedPath(filePath, { mustExist: true, accessMode: "read" });
@@ -386,6 +395,7 @@ const webPlannerFileBridge = createWebPlannerFileBridge({
     return { path: resolved };
   },
   broadcast: message => broadcastWebPlannerMessage(message),
+  limits: { ...FILE_BRIDGE_LIMITS, ...webPlannerFileLimitOverrides },
 });
 
 const SERVER_SECURITY_HEADERS = {

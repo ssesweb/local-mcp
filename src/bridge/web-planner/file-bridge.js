@@ -12,6 +12,8 @@ export const FILE_BRIDGE_LIMITS = Object.freeze({
   chunkChars: 400_000,
   maxChunks: 3,
   maxPromptChars: 30_000,
+  maxReplyChars: 500_000,
+  maxAttempts: 2,
 });
 
 /**
@@ -56,6 +58,20 @@ export function buildFilePrompt({ prompt = "", inputName = "", chunkCount = 1 } 
   return base;
 }
 
+/**
+ * Cut a reply that exceeds maxReplyChars without splitting a UTF-16 surrogate
+ * pair. Returns { text, truncated, originalChars }.
+ */
+export function truncateReplyText(text, maxChars = FILE_BRIDGE_LIMITS.maxReplyChars) {
+  const source = String(text ?? "");
+  const limit = Math.max(1, Math.floor(Number(maxChars) || FILE_BRIDGE_LIMITS.maxReplyChars));
+  if (source.length <= limit) return { text: source, truncated: false, originalChars: source.length };
+  let end = limit;
+  const code = source.charCodeAt(end - 1);
+  if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  return { text: source.slice(0, end), truncated: true, originalChars: source.length };
+}
+
 function fail(errorCode, error, extra = {}) {
   return { ok: false, errorCode, error, ...extra };
 }
@@ -77,6 +93,8 @@ export function createWebPlannerFileBridge({
 
   const runs = new Map();
   let localSeq = 0;
+  const effectiveLimits = { ...FILE_BRIDGE_LIMITS, ...(limits || {}) };
+  const maxAttempts = Math.max(1, Math.floor(Number(effectiveLimits.maxAttempts) || 1));
 
   function nextId() {
     localSeq += 1;
@@ -95,6 +113,10 @@ export function createWebPlannerFileBridge({
       chunkCount: run.chunkCount || 0,
       outputPath: run.outputPath || "",
       replyChars: run.replyChars || 0,
+      replyRawChars: run.replyRawChars || 0,
+      truncated: Boolean(run.truncated),
+      attempt: run.attempt || 1,
+      maxAttempts: run.maxAttempts || maxAttempts,
       error: run.error || "",
       createdAt: run.createdAt,
       updatedAt: run.updatedAt,
@@ -107,6 +129,8 @@ export function createWebPlannerFileBridge({
       runId: run.id,
       prompt: run.modelPrompt,
       attachments: run.attachments,
+      attempt: run.attempt || 1,
+      retry: (run.attempt || 1) > 1,
     };
   }
 
@@ -118,6 +142,9 @@ export function createWebPlannerFileBridge({
       error: run.error || "",
       outputPath: run.outputPath || "",
       replyChars: run.replyChars || 0,
+      replyRawChars: run.replyRawChars || 0,
+      truncated: Boolean(run.truncated),
+      attempt: run.attempt || 1,
     };
   }
 
@@ -139,19 +166,19 @@ export function createWebPlannerFileBridge({
     const text = input ? String(input.text ?? "") : "";
     if (text.includes("\u0000")) return fail("INPUT_NOT_TEXT", "input file is not a text file");
 
-    const chunks = text ? splitTextIntoChunks(text, limits.chunkChars) : [];
-    if (chunks.length > limits.maxChunks) {
+    const chunks = text ? splitTextIntoChunks(text, effectiveLimits.chunkChars) : [];
+    if (chunks.length > effectiveLimits.maxChunks) {
       return fail(
         "FILE_TOO_LARGE",
-        `file needs ${chunks.length} chunks (max ${limits.maxChunks} chunks x ${limits.chunkChars} chars)`
+        `file needs ${chunks.length} chunks (max ${effectiveLimits.maxChunks} chunks x ${effectiveLimits.chunkChars} chars)`
       );
     }
 
     const inputName = String(input?.name || "");
     const chunkCount = chunks.length;
     const modelPrompt = buildFilePrompt({ prompt: cleanPrompt, inputName, chunkCount });
-    if (modelPrompt.length > limits.maxPromptChars) {
-      return fail("PROMPT_TOO_LONG", `prompt is ${modelPrompt.length} chars (max ${limits.maxPromptChars})`);
+    if (modelPrompt.length > effectiveLimits.maxPromptChars) {
+      return fail("PROMPT_TOO_LONG", `prompt is ${modelPrompt.length} chars (max ${effectiveLimits.maxPromptChars})`);
     }
 
     const createdAt = now();
@@ -170,6 +197,10 @@ export function createWebPlannerFileBridge({
       })),
       outputPath: cleanOutput,
       replyChars: 0,
+      replyRawChars: 0,
+      truncated: false,
+      attempt: 1,
+      maxAttempts,
       error: "",
       createdAt,
       updatedAt: createdAt,
@@ -188,21 +219,16 @@ export function createWebPlannerFileBridge({
 
     const ok = reply?.ok !== false;
     if (!ok) {
-      run.status = "failed";
-      run.error = String(reply?.error || "reply_failed");
-      run.updatedAt = now();
-      broadcast(fileStateMessage(run));
-      return fail("REPLY_FAILED", run.error, { state: snapshot(run) });
+      return failReply(run, "REPLY_FAILED", String(reply?.error || "reply_failed"));
     }
 
-    const text = String(reply?.text ?? "").trim();
-    if (!text) {
-      run.status = "failed";
-      run.error = "empty_reply";
-      run.updatedAt = now();
-      broadcast(fileStateMessage(run));
-      return fail("EMPTY_REPLY", "empty reply", { state: snapshot(run) });
+    const rawText = String(reply?.text ?? "").trim();
+    if (!rawText) {
+      return failReply(run, "EMPTY_REPLY", "empty_reply");
     }
+
+    const cut = truncateReplyText(rawText, effectiveLimits.maxReplyChars);
+    const text = cut.text;
 
     if (run.outputPath) {
       try {
@@ -218,10 +244,27 @@ export function createWebPlannerFileBridge({
 
     run.status = "done";
     run.replyChars = text.length;
+    run.replyRawChars = cut.originalChars;
+    run.truncated = cut.truncated;
     run.error = "";
     run.updatedAt = now();
     broadcast(fileStateMessage(run));
     return { ok: true, state: snapshot(run) };
+  }
+
+  function failReply(run, errorCode, error) {
+    const attempt = Number(run.attempt) || 1;
+    if (attempt < (Number(run.maxAttempts) || maxAttempts)) {
+      run.attempt = attempt + 1;
+      run.updatedAt = now();
+      broadcast(filePromptMessage(run));
+      return fail(errorCode, error, { retryScheduled: true, state: snapshot(run) });
+    }
+    run.status = "failed";
+    run.error = String(error || errorCode);
+    run.updatedAt = now();
+    broadcast(fileStateMessage(run));
+    return fail(errorCode, run.error, { state: snapshot(run) });
   }
 
   function stop(runId, reason = "user_stop") {
@@ -246,6 +289,21 @@ export function createWebPlannerFileBridge({
     return { ok: true, stopped };
   }
 
+  function retry(runId) {
+    const run = runs.get(String(runId || ""));
+    if (!run) return fail("RUN_NOT_FOUND", "run not found");
+    if (run.status !== "failed" && run.status !== "stopped") {
+      return fail("RUN_NOT_RETRYABLE", `run is ${run.status}`, { state: snapshot(run) });
+    }
+    run.status = "awaiting_reply";
+    run.error = "";
+    run.attempt = Math.max(1, Number(run.attempt) || 1) + 1;
+    run.maxAttempts = Math.max(Number(run.maxAttempts) || maxAttempts, run.attempt);
+    run.updatedAt = now();
+    broadcast(filePromptMessage(run));
+    return { ok: true, state: snapshot(run) };
+  }
+
   function listRuns() {
     return [...runs.values()].map(snapshot);
   }
@@ -264,6 +322,7 @@ export function createWebPlannerFileBridge({
     handleReply,
     stop,
     stopAll,
+    retry,
     listRuns,
     getRun,
     pendingPromptMessages,

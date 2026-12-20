@@ -281,3 +281,27 @@ test("web planner content automation: file prompt uploads attachments via DataTr
   assert.equal(h.sent[0].text, "这是完整的文件回答全文");
   delete globalThis.__localMcpWebPlanner;
 });
+
+test("web planner content automation: an injected file failure retries with a fresh attempt key", async () => {
+  const h = createFileHarness();
+  const message = {
+    type: "web-planner:file-prompt",
+    runId: "wpf-2",
+    prompt: "请总结这份文件",
+    attachments: [{ name: "notes.part1of2.txt", text: "file chunk text" }],
+  };
+
+  assert.equal(h.api.injectFileFailure(1), 1);
+  assert.equal(h.api.handleServerMessage(message), true);
+  await waitUntil(() => h.sent.length > 0, 10000);
+  assert.equal(h.sent[0].type, "web-planner:file-reply");
+  assert.equal(h.sent[0].ok, false);
+  assert.equal(h.sent[0].error, "injected_failure");
+
+  const retry = { ...message, attempt: 2, retry: true };
+  assert.equal(h.api.handleServerMessage(retry), true, "a retry prompt with the same text is not deduped");
+  await waitUntil(() => h.sent.length > 1, 10000);
+  assert.equal(h.sent[1].ok, true);
+  assert.equal(h.sent[1].text, "这是完整的文件回答全文");
+  delete globalThis.__localMcpWebPlanner;
+});

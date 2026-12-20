@@ -200,6 +200,53 @@ test("web planner file bridge loop: local file -> chunked file prompt -> full re
     assert.equal(wsRejected.type, "web-planner:file-run-ack");
     assert.equal(wsRejected.ok, false);
     assert.equal(wsRejected.errorCode, "PROMPT_REQUIRED");
+
+    ws.send(
+      JSON.stringify({
+        type: "web-planner:file-reply",
+        runId: wsAck.runId,
+        ok: false,
+        error: "injected_failure",
+      })
+    );
+    let retryPrompt = null;
+    let retryAck = null;
+    for (let i = 0; i < 4; i += 1) {
+      const message = await inbox.next();
+      if (message.type === "web-planner:file-prompt") retryPrompt = message;
+      if (message.type === "web-planner:file-reply-ack") retryAck = message;
+      if (retryPrompt && retryAck) break;
+    }
+    assert.equal(retryAck.ok, false);
+    assert.equal(retryAck.errorCode, "REPLY_FAILED");
+    assert.equal(retryPrompt.runId, wsAck.runId);
+    assert.equal(retryPrompt.attempt, 2);
+    assert.equal(retryPrompt.retry, true);
+
+    const midway = await fetch(`${origin}/api/web-planner/file-runs/${wsAck.runId}`).then(r => r.json());
+    assert.equal(midway.state.status, "awaiting_reply");
+    assert.equal(midway.state.attempt, 2);
+
+    ws.send(
+      JSON.stringify({
+        type: "web-planner:file-reply",
+        runId: wsAck.runId,
+        ok: true,
+        text: "重试后的完整回答",
+      })
+    );
+    let retryDone = null;
+    for (let i = 0; i < 4; i += 1) {
+      const message = await inbox.next();
+      if (message.type === "web-planner:file-state" && message.status === "done") retryDone = message;
+      if (retryDone) break;
+    }
+    assert.ok(retryDone);
+    assert.equal(retryDone.attempt, 2);
+    const settled = await fetch(`${origin}/api/web-planner/file-runs/${wsAck.runId}`).then(r => r.json());
+    assert.equal(settled.state.status, "done");
+    assert.equal(settled.state.attempt, 2);
+    assert.equal(readFileSync(outputPath, "utf8"), "重试后的完整回答");
   } finally {
     try {
       child.kill();

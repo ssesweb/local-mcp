@@ -172,6 +172,11 @@ function describeWebPlannerFileRun(state, copy) {
     return copy.wpFileStatusAwaiting.replace("{chunks}", String(Number(state.chunkCount) || 0));
   }
   if (state.status === "done") {
+    if (state.truncated) {
+      return copy.wpFileStatusTruncated
+        .replace("{chars}", String(Number(state.replyChars) || 0))
+        .replace("{raw}", String(Number(state.replyRawChars) || 0));
+    }
     return copy.wpFileStatusDone.replace("{chars}", String(Number(state.replyChars) || 0));
   }
   if (state.status === "failed") {

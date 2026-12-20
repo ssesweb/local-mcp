@@ -33,6 +33,7 @@ const WEB_PLANNER_COPY_KEYS = [
   "wpFileStatusEmpty",
   "wpFileStatusAwaiting",
   "wpFileStatusDone",
+  "wpFileStatusTruncated",
   "wpFileStatusFailed",
   "wpFileStatusStopped",
   "wpFileSendFailedToast",
@@ -50,6 +51,8 @@ test("web planner settings copy exists in all 9 locales", () => {
     assert.ok(settings.wpRemaining.includes("{time}"), `${locale}.wpRemaining`);
     assert.ok(settings.wpFileStatusAwaiting.includes("{chunks}"), `${locale}.wpFileStatusAwaiting`);
     assert.ok(settings.wpFileStatusDone.includes("{chars}"), `${locale}.wpFileStatusDone`);
+    assert.ok(settings.wpFileStatusTruncated.includes("{chars}"), `${locale}.wpFileStatusTruncated`);
+    assert.ok(settings.wpFileStatusTruncated.includes("{raw}"), `${locale}.wpFileStatusTruncated`);
     assert.ok(settings.wpFileStatusFailed.includes("{error}"), `${locale}.wpFileStatusFailed`);
   }
 });
@@ -102,6 +105,10 @@ test("web planner settings panel exposes the local file bridge entry", async () 
   assert.equal(
     describeRun({ status: "failed", error: "empty_reply" }, copy),
     copy.wpFileStatusFailed.replace("{error}", "empty_reply")
+  );
+  assert.equal(
+    describeRun({ status: "done", replyChars: 10, replyRawChars: 16, truncated: true }, copy),
+    copy.wpFileStatusTruncated.replace("{chars}", "10").replace("{raw}", "16")
   );
   assert.equal(describeRun({ status: "stopped" }, copy), copy.wpFileStatusStopped);
 

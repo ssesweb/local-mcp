@@ -298,6 +298,7 @@ package.json 的 name 字段为 local-mcp。」。`--stub` 模式同样通过（
 | `POST /api/web-planner/file-runs` | `{ prompt, inputPath?, outputPath? }`：读本地文本、切片、推 `web-planner:file-prompt`；返回 `{ ok, runId, state }` |
 | `GET /api/web-planner/file-runs` / `GET .../:id` | 文件 run 快照：`status` / `inputChars` / `chunkCount` / `replyChars` / `outputPath` / `error` |
 | `POST /api/web-planner/file-runs/:id/stop` | 置 `stopped` |
+| `POST /api/web-planner/file-runs/:id/retry` | 手动重跑 failed/stopped run：`attempt+1` 重发 `web-planner:file-prompt` |
 | WS 服务端 → 扩展 | `web-planner:file-prompt` `{ runId, prompt, attachments: [{ name, text }] }` |
 | WS 扩展 → 服务端 | `web-planner:file-reply` `{ runId, ok, text \\| error }` → 写 `outputPath`，置 `done`，广播 `web-planner:file-state` |
 | WS 扩展 → 服务端 | `web-planner:create-file-run` `{ prompt, inputPath, outputPath? }` → 回 `web-planner:file-run-ack` `{ ok, runId, state, errorCode }` |
@@ -310,6 +311,10 @@ package.json 的 name 字段为 local-mcp。」。`--stub` 模式同样通过（
   超限 `FILE_TOO_LARGE`；prompt 超 `30000` 字符（textarea maxlength）→ `PROMPT_TOO_LONG`；
   非文本 `INPUT_NOT_TEXT`；读写失败 `INPUT_READ_FAILED` / `OUTPUT_WRITE_FAILED`。
 - 读写路径均走 `config.resolveAllowedPath` 的 `LOCAL_CONTROL_ROOTS` 校验（不能越界）。
+- 回复预算与失败重试：`maxReplyChars=500000`，超过时按 UTF-16 边界截断并记
+  `truncated=true` / `replyRawChars`（原始字数）；`maxAttempts=2`，`REPLY_FAILED` / `EMPTY_REPLY`
+  时 `attempt+1` 重发 `web-planner:file-prompt`（带 `attempt` / `retry:true`），用完才 `failed`。
+  环境变量 `LOCALMCP_WEB_PLANNER_FILE_MAX_REPLY_CHARS` / `LOCALMCP_WEB_PLANNER_FILE_MAX_ATTEMPTS` 可覆盖。
 
 ### 11.3 扩展侧
 
@@ -352,3 +357,12 @@ package.json 的 name 字段为 local-mcp。」。`--stub` 模式同样通过（
 真实扩展 popup 配对并打开 Google AI 模式，再在设置页填输入/输出路径与文件指令并点「发送文件」。
 断言 `data-web-planner-file-state` 显示「已完成：回复 N 字」、输出文件含 `ZEBRA-FILE-BRIDGE-1`。
 实测 `ok=true`，约 48 秒，`chunkCount=2`，`replyChars=55`，consoleErrors=0。
+
+### 11.7 失败重试与超长回复截断 E2E
+
+`npm run e2e:web-planner:file-bridge-resilience`（`web-planner-file-bridge-e2e.mjs --inject-failures 1 --max-reply-chars 16`）：
+扩展 `web-planner:inject-file-failure` 测试钩子 → content script 第 1 次 turn 抛 `injected_failure`
+→ 服务端自动重试 `attempt=2` → 同一提示重发 `web-planner:file-prompt`（`retry:true`）
+→ 回复 19 字被截断为 16 字（`truncated=true`，`replyRawChars=19`）。
+实测 `ok=true`，约 16 秒，`attempt=2`，`chunkCount=2`，`replyChars=16`。
+content script 在页面打 `data-lmcp-content="1"` 就绪标记，E2E 等它出现后再注入失败。
