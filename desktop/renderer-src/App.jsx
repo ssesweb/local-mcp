@@ -166,6 +166,21 @@ function formatWebPlannerCountdown(ms) {
   return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
 }
 
+function describeWebPlannerFileRun(state, copy) {
+  if (!state) return copy.wpFileStatusEmpty;
+  if (state.status === "awaiting_reply") {
+    return copy.wpFileStatusAwaiting.replace("{chunks}", String(Number(state.chunkCount) || 0));
+  }
+  if (state.status === "done") {
+    return copy.wpFileStatusDone.replace("{chars}", String(Number(state.replyChars) || 0));
+  }
+  if (state.status === "failed") {
+    return copy.wpFileStatusFailed.replace("{error}", String(state.error || "unknown"));
+  }
+  if (state.status === "stopped") return copy.wpFileStatusStopped;
+  return copy.wpFileStatusEmpty;
+}
+
 function resolveFooterUpdateBadge(updateInfo, settings, navCopy) {
   const policy = settings?.updatePolicy || "auto_hot_notify_restart";
   if (policy === "disabled" || !updateInfo) return null;
@@ -2220,6 +2235,11 @@ export default function App() {
   const [webPlannerPairing, setWebPlannerPairing] = useState(null);
   const [webPlannerPairingBusy, setWebPlannerPairingBusy] = useState(false);
   const [webPlannerPairingNow, setWebPlannerPairingNow] = useState(0);
+  const [webPlannerFileInput, setWebPlannerFileInput] = useState("");
+  const [webPlannerFileOutput, setWebPlannerFileOutput] = useState("");
+  const [webPlannerFilePrompt, setWebPlannerFilePrompt] = useState("");
+  const [webPlannerFileSending, setWebPlannerFileSending] = useState(false);
+  const [webPlannerFileRun, setWebPlannerFileRun] = useState(null);
   const tsAutoConnectRef = useRef(false);
   const lastSyncedTsRef = useRef({ tailscaleHostname: "", tailscaleAuthKey: "" });
   const syncTsDraftsFromSettings = (settingsObj) => {
@@ -2291,6 +2311,41 @@ export default function App() {
     const timer = window.setInterval(() => setWebPlannerPairingNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, [webPlannerPairing]);
+
+  useEffect(() => {
+    if (!webPlannerFileRun || webPlannerFileRun.status !== "awaiting_reply" || !api) return undefined;
+    const timer = window.setInterval(async () => {
+      try {
+        const res = await api.invoke("workbenchApi", {
+          method: "GET",
+          pathname: "/api/web-planner/file-runs",
+        });
+        const next = Array.isArray(res?.runs)
+          ? res.runs.find(run => run.runId === webPlannerFileRun.runId)
+          : null;
+        if (next) setWebPlannerFileRun(next);
+      } catch {}
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [webPlannerFileRun]);
+
+  useEffect(() => {
+    if (view !== "settings" || !api) return undefined;
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await api.invoke("workbenchApi", {
+          method: "GET",
+          pathname: "/api/web-planner/file-runs",
+        });
+        if (cancelled || !res?.ok || !Array.isArray(res.runs) || !res.runs.length) return;
+        setWebPlannerFileRun(prev => prev || res.runs[res.runs.length - 1]);
+      } catch {}
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [view]);
 
   const [providerOpen, setProviderOpen] = useState(false);
   const [tempShelfPage, setTempShelfPage] = useState(0);
@@ -4783,6 +4838,34 @@ export default function App() {
       pushToast(err?.message || String(err), true);
     } finally {
       setWebPlannerPairingBusy(false);
+    }
+  };
+
+  const sendWebPlannerFileRun = async () => {
+    if (!api || webPlannerFileSending) return;
+    const inputPath = webPlannerFileInput.trim();
+    const prompt = webPlannerFilePrompt.trim();
+    if (!inputPath || !prompt) {
+      pushToast(dCopy.settings.wpFileFieldsRequiredToast, true);
+      return;
+    }
+    setWebPlannerFileSending(true);
+    try {
+      const res = await api.invoke("workbenchApi", {
+        method: "POST",
+        pathname: "/api/web-planner/file-runs",
+        body: { prompt, inputPath, outputPath: webPlannerFileOutput.trim() },
+      });
+      if (res?.ok) {
+        if (res.state) setWebPlannerFileRun(res.state);
+        setWebPlannerFilePrompt("");
+      } else {
+        pushToast(res?.error || res?.errorCode || dCopy.settings.wpFileSendFailedToast, true);
+      }
+    } catch (err) {
+      pushToast(err?.message || String(err), true);
+    } finally {
+      setWebPlannerFileSending(false);
     }
   };
 
@@ -8242,6 +8325,85 @@ export default function App() {
                           </span>
                         </div>
                       )}
+                      <div className="flex min-h-12 items-center justify-between gap-3 py-2">
+                        <div className="flex min-w-0 items-baseline gap-2.5">
+                          <span className="shrink-0 text-[14px] font-medium text-foreground">
+                            {dCopy.settings.wpFileLabel}
+                          </span>
+                          <span
+                            className="truncate text-[13px] text-muted-foreground"
+                            title={dCopy.settings.wpFileHint}
+                          >
+                            {dCopy.settings.wpFileHint}
+                          </span>
+                        </div>
+                        <Button
+                          type="button"
+                          size="xs"
+                          className="w-[128px] shrink-0 justify-center"
+                          disabled={webPlannerFileSending}
+                          onClick={() => void sendWebPlannerFileRun()}
+                          data-web-planner-file-send="true"
+                        >
+                          {webPlannerFileSending
+                            ? dCopy.settings.wpFileSendingBtn
+                            : dCopy.settings.wpFileSendBtn}
+                        </Button>
+                      </div>
+                      <div className="flex min-h-12 items-center justify-between gap-3 py-2">
+                        <span className="shrink-0 text-[14px] text-foreground">
+                          {dCopy.settings.wpFileInputLabel}
+                        </span>
+                        <Input
+                          type="text"
+                          className="h-8 w-[262px] font-mono text-[13.5px]"
+                          placeholder={dCopy.settings.wpFileInputPlaceholder}
+                          value={webPlannerFileInput}
+                          onChange={(e) => setWebPlannerFileInput(e.target.value)}
+                          data-web-planner-file-input="true"
+                        />
+                      </div>
+                      <div className="flex min-h-12 items-center justify-between gap-3 py-2">
+                        <span className="shrink-0 text-[14px] text-foreground">
+                          {dCopy.settings.wpFileOutputLabel}
+                        </span>
+                        <Input
+                          type="text"
+                          className="h-8 w-[262px] font-mono text-[13.5px]"
+                          placeholder={dCopy.settings.wpFileOutputPlaceholder}
+                          value={webPlannerFileOutput}
+                          onChange={(e) => setWebPlannerFileOutput(e.target.value)}
+                          data-web-planner-file-output="true"
+                        />
+                      </div>
+                      <div className="flex min-h-12 items-center justify-between gap-3 py-2">
+                        <span className="shrink-0 text-[14px] text-foreground">
+                          {dCopy.settings.wpFilePromptLabel}
+                        </span>
+                        <Input
+                          type="text"
+                          className="h-8 w-[262px] text-[13.5px]"
+                          placeholder={dCopy.settings.wpFilePromptPlaceholder}
+                          value={webPlannerFilePrompt}
+                          onChange={(e) => setWebPlannerFilePrompt(e.target.value)}
+                          data-web-planner-file-prompt="true"
+                        />
+                      </div>
+                      <div
+                        data-web-planner-file-status="true"
+                        className="flex min-h-12 items-center justify-between gap-3 py-2"
+                      >
+                        <span className="shrink-0 text-[14px] text-foreground">
+                          {dCopy.settings.wpFileStatusLabel}
+                        </span>
+                        <span
+                          data-web-planner-file-state="true"
+                          className="max-w-[262px] truncate text-[13px] text-muted-foreground"
+                          title={describeWebPlannerFileRun(webPlannerFileRun, dCopy.settings)}
+                        >
+                          {describeWebPlannerFileRun(webPlannerFileRun, dCopy.settings)}
+                        </span>
+                      </div>
                     </div>
                   </div>
 

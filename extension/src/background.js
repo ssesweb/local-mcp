@@ -340,6 +340,21 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     sendResponse(sendWsMessage({ type: "web-planner:create-run", goal, maxRounds: message.maxRounds }));
     return false;
   }
+  if (message?.type === "web-planner:start-file-run") {
+    const prompt = String(message.prompt || "").trim();
+    const inputPath = String(message.inputPath || "").trim();
+    const outputPath = String(message.outputPath || "").trim();
+    if (!prompt) {
+      sendResponse({ ok: false, error: "prompt_required" });
+      return false;
+    }
+    if (!inputPath) {
+      sendResponse({ ok: false, error: "input_path_required" });
+      return false;
+    }
+    sendResponse(sendWsMessage({ type: "web-planner:create-file-run", prompt, inputPath, outputPath }));
+    return false;
+  }
   return false;
 });
 

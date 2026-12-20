@@ -91,9 +91,9 @@ extension/
   manifest.json                     # MV3，仅 google search / veil.goog / loopback
   src/background.js                 # pair/redeem 兑换、token 存储、回环 WebSocket 与状态广播
   src/content/google-ai-mode.js     # DOM 助手（找输入框 / 发送按钮）
-  src/popup.html + src/popup.js     # 配对输入与连接状态
-desktop/renderer-src/App.jsx        # 设置页 [ 05 // WEB PLANNER ]：申请并显示 6 位配对码
-desktop/runtime-manager.cjs         # workbenchApi 放行 /api/web-planner/pair/issue 与 /status
+  src/popup.html + src/popup.js     # 配对输入、连接状态与文件桥入口
+desktop/renderer-src/App.jsx        # 设置页 [ 05 // WEB PLANNER ]：配对码 + 文件桥入口
+desktop/runtime-manager.cjs         # workbenchApi 放行 /api/web-planner/pair/issue、/status 与 /file-runs
 ```
 
 ### 已挂载的 LocalMCP 路由（`src/server.js` → `src/bridge/web-planner/http.js`）
@@ -168,6 +168,7 @@ executing --delegate_result--> awaiting_plan
 - ~~`agent_dispatch` 真实调用、轮次预算与急停~~（已完成：orchestrator + tool-bridge）。
 - ~~Tabbit CLI 全链路 E2E~~（已完成：`scripts/web-planner-tabbit-e2e.mjs`，见第 7 节，不跑在 CI 中）。
 - ~~文件桥 v1（本地文件切片上传 → 回复全文 → 本地落盘）~~（已完成：见第 11 节）。
+- ~~文件桥 popup / 设置页 UI 入口~~（已完成：见第 11.5 节）。
 
 ## 7. Tabbit CLI 全链路 E2E
 
@@ -298,6 +299,7 @@ package.json 的 name 字段为 local-mcp。」。`--stub` 模式同样通过（
 | `POST /api/web-planner/file-runs/:id/stop` | 置 `stopped` |
 | WS 服务端 → 扩展 | `web-planner:file-prompt` `{ runId, prompt, attachments: [{ name, text }] }` |
 | WS 扩展 → 服务端 | `web-planner:file-reply` `{ runId, ok, text \\| error }` → 写 `outputPath`，置 `done`，广播 `web-planner:file-state` |
+| WS 扩展 → 服务端 | `web-planner:create-file-run` `{ prompt, inputPath, outputPath? }` → 回 `web-planner:file-run-ack` `{ ok, runId, state, errorCode }` |
 
 ### 11.2 切片与校验
 
@@ -326,3 +328,16 @@ package.json 的 name 字段为 local-mcp。」。`--stub` 模式同样通过（
 `POST /api/web-planner/file-runs`（`chunkCount=2`）→ 等 `done` →
 断言 `bridge-answer.md` 含 `ZEBRA-FILE-BRIDGE-1`。
 实测 `ok=true`，约 41 秒，`replyChars=19`（`ZEBRA-FILE-BRIDGE-1`），连续两次通过。
+
+### 11.5 UI 入口（popup 与设置页）
+
+- popup 新增「本地文件桥」区：输入文件路径 `#fileInputPath`、输出文件路径 `#fileOutputPath`、
+  文件指令 `#filePrompt`、发送按钮 `#startFile`、状态 `#fileStatus`。发送走 background
+  `web-planner:start-file-run` → WS `web-planner:create-file-run`，由 `web-planner:file-run-ack`
+  与 `web-planner:file-state` 回显切片数与最终状态。
+- 设置页 `[ 05 // WEB PLANNER ]` 新增同一组输入（`data-web-planner-file-input` /
+  `-output` / `-prompt`）、`data-web-planner-file-send` 按钮与 `data-web-planner-file-state`
+  最近文件任务状态行；经 `workbenchApi` 调 `POST /api/web-planner/file-runs`，
+  `awaiting_reply` 期间每 2 秒 GET 列表刷新，`runtime-manager.cjs` 的 `workbenchApiRequest`
+  白名单放行 `/api/web-planner/file-runs`。
+- `src/ui/copy.js` 九语同步新增 18 个 `wpFile*` 词条（含 `{chunks}` / `{chars}` / `{error}` 占位符）。

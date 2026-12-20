@@ -305,6 +305,58 @@ test("web planner background start-run sends web-planner:create-run over the WS"
   });
 });
 
+test("web planner background start-file-run sends web-planner:create-file-run over the WS", async () => {
+  const h = createHarness({
+    storage: { webPlannerEndpoint: "http://127.0.0.1:20549", webPlannerToken: "tok-123" },
+  });
+  await flush();
+  const ws = FakeWebSocket.instances[0];
+  ws.emit("open");
+
+  let reply = null;
+  h.listeners.message[0](
+    {
+      type: "web-planner:start-file-run",
+      prompt: " 总结这份文件 ",
+      inputPath: " C:\\notes\\a.txt ",
+      outputPath: " C:\\notes\\out.md ",
+    },
+    {},
+    value => {
+      reply = value;
+    }
+  );
+  assert.equal(reply.ok, true);
+  assert.deepEqual(JSON.parse(ws.sent[0]), {
+    type: "web-planner:create-file-run",
+    prompt: "总结这份文件",
+    inputPath: "C:\\notes\\a.txt",
+    outputPath: "C:\\notes\\out.md",
+  });
+
+  let missingPrompt = null;
+  h.listeners.message[0](
+    { type: "web-planner:start-file-run", prompt: "  ", inputPath: "C:\\notes\\a.txt" },
+    {},
+    value => {
+      missingPrompt = value;
+    }
+  );
+  assert.equal(missingPrompt.ok, false);
+  assert.equal(missingPrompt.error, "prompt_required");
+
+  let missingInput = null;
+  h.listeners.message[0](
+    { type: "web-planner:start-file-run", prompt: "总结", inputPath: "  " },
+    {},
+    value => {
+      missingInput = value;
+    }
+  );
+  assert.equal(missingInput.ok, false);
+  assert.equal(missingInput.error, "input_path_required");
+});
+
 test("web planner background caches file prompts and relays file replies over the WS", async () => {
   const h = createHarness({
     storage: { webPlannerEndpoint: "http://127.0.0.1:20549", webPlannerToken: "tok-123" },

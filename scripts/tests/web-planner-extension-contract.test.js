@@ -73,3 +73,19 @@ test("web planner extension popup exposes the goal entry that starts a run", () 
   assert.match(popupSource, /web-planner:start-run/);
   assert.match(popupSource, /runStatus/);
 });
+
+test("web planner extension popup exposes the local file bridge entry", () => {
+  const popupHtml = readFileSync(path.join(extensionDir, "src", "popup.html"), "utf8");
+  const popupSource = readFileSync(path.join(extensionDir, "src", "popup.js"), "utf8");
+  const background = readFileSync(path.join(extensionDir, "src", "background.js"), "utf8");
+  assert.match(popupHtml, /id="fileInputPath"/);
+  assert.match(popupHtml, /id="fileOutputPath"/);
+  assert.match(popupHtml, /id="filePrompt"/);
+  assert.match(popupHtml, /id="startFile"/);
+  assert.match(popupHtml, /id="fileStatus"/);
+  assert.match(popupSource, /web-planner:start-file-run/);
+  assert.match(popupSource, /web-planner:file-state/);
+  assert.match(popupSource, /web-planner:file-run-ack/);
+  assert.match(background, /web-planner:start-file-run/);
+  assert.match(background, /web-planner:create-file-run/);
+});

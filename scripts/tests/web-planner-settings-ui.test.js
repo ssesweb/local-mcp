@@ -19,6 +19,24 @@ const WEB_PLANNER_COPY_KEYS = [
   "wpRemaining",
   "wpCodeExpired",
   "wpIssueFailedToast",
+  "wpFileLabel",
+  "wpFileHint",
+  "wpFileInputLabel",
+  "wpFileInputPlaceholder",
+  "wpFileOutputLabel",
+  "wpFileOutputPlaceholder",
+  "wpFilePromptLabel",
+  "wpFilePromptPlaceholder",
+  "wpFileSendBtn",
+  "wpFileSendingBtn",
+  "wpFileStatusLabel",
+  "wpFileStatusEmpty",
+  "wpFileStatusAwaiting",
+  "wpFileStatusDone",
+  "wpFileStatusFailed",
+  "wpFileStatusStopped",
+  "wpFileSendFailedToast",
+  "wpFileFieldsRequiredToast",
 ];
 
 test("web planner settings copy exists in all 9 locales", () => {
@@ -30,6 +48,9 @@ test("web planner settings copy exists in all 9 locales", () => {
       assert.ok(settings[key].trim().length > 0, `${locale}.${key}`);
     }
     assert.ok(settings.wpRemaining.includes("{time}"), `${locale}.wpRemaining`);
+    assert.ok(settings.wpFileStatusAwaiting.includes("{chunks}"), `${locale}.wpFileStatusAwaiting`);
+    assert.ok(settings.wpFileStatusDone.includes("{chars}"), `${locale}.wpFileStatusDone`);
+    assert.ok(settings.wpFileStatusFailed.includes("{error}"), `${locale}.wpFileStatusFailed`);
   }
 });
 
@@ -52,4 +73,38 @@ test("web planner settings panel shows the six-digit code and countdown", async 
   const runtimeSrc = await readFile(path.join(ROOT, "desktop", "runtime-manager.cjs"), "utf8");
   assert.match(runtimeSrc, /"\/api\/web-planner\/pair\/issue"/);
   assert.match(runtimeSrc, /"\/api\/web-planner\/status"/);
+});
+
+test("web planner settings panel exposes the local file bridge entry", async () => {
+  const appSrc = await readFile(path.join(ROOT, "desktop", "renderer-src", "App.jsx"), "utf8");
+  assert.match(appSrc, /data-web-planner-file-input="true"/);
+  assert.match(appSrc, /data-web-planner-file-output="true"/);
+  assert.match(appSrc, /data-web-planner-file-prompt="true"/);
+  assert.match(appSrc, /data-web-planner-file-send="true"/);
+  assert.match(appSrc, /data-web-planner-file-state="true"/);
+  assert.match(appSrc, /\/api\/web-planner\/file-runs/);
+  assert.match(appSrc, /sendWebPlannerFileRun/);
+  assert.match(appSrc, /wpFileStatusAwaiting\.replace\(/);
+
+  const fnMatch = appSrc.match(/function describeWebPlannerFileRun\(state, copy\) \{[\s\S]*?\n\}/);
+  assert.ok(fnMatch, "describeWebPlannerFileRun helper must exist");
+  const describeRun = new Function(`${fnMatch[0]}; return describeWebPlannerFileRun;`)();
+  const copy = getUiCopy("en").desktop.settings;
+  assert.equal(describeRun(null, copy), copy.wpFileStatusEmpty);
+  assert.equal(
+    describeRun({ status: "awaiting_reply", chunkCount: 2 }, copy),
+    copy.wpFileStatusAwaiting.replace("{chunks}", "2")
+  );
+  assert.equal(
+    describeRun({ status: "done", replyChars: 19 }, copy),
+    copy.wpFileStatusDone.replace("{chars}", "19")
+  );
+  assert.equal(
+    describeRun({ status: "failed", error: "empty_reply" }, copy),
+    copy.wpFileStatusFailed.replace("{error}", "empty_reply")
+  );
+  assert.equal(describeRun({ status: "stopped" }, copy), copy.wpFileStatusStopped);
+
+  const runtimeSrc = await readFile(path.join(ROOT, "desktop", "runtime-manager.cjs"), "utf8");
+  assert.match(runtimeSrc, /"\/api\/web-planner\/file-runs"/);
 });

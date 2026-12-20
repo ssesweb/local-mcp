@@ -24,6 +24,13 @@
     <label>规划目标 <textarea id="goal" rows="3" placeholder="例如：确认 package.json 的 name 字段"></textarea></label>
     <button id="start" type="button">开始规划</button>
     <div id="runStatus">尚未发起任务</div>
+    <hr />
+    <strong>本地文件桥</strong>
+    <label>输入文件路径 <input id="fileInputPath" type="text" placeholder="例如：D:\notes\report.txt" autocomplete="off" /></label>
+    <label>输出文件路径（可选） <input id="fileOutputPath" type="text" placeholder="留空则不写回本地文件" autocomplete="off" /></label>
+    <label>文件指令 <textarea id="filePrompt" rows="2" placeholder="例如：总结这份文件"></textarea></label>
+    <button id="startFile" type="button">发送文件</button>
+    <div id="fileStatus">尚未发送文件</div>
     <script src="popup.js"></script>
   </body>
 </html>

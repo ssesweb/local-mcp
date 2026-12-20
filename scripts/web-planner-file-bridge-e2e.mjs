@@ -425,15 +425,26 @@ export async function main(argv = process.argv.slice(2)) {
     const preStatus = await requestJson(origin, "GET", "/api/web-planner/status");
     step("server:status", { connections: Number(preStatus.data?.connections || 0) });
 
-    const created = await requestJson(origin, "POST", "/api/web-planner/file-runs", {
-      prompt: options.prompt,
-      inputPath,
-      outputPath,
-    });
-    ensure(created.data?.ok === true, `file run create failed: ${created.text}`);
-    const runId = String(created.data.runId || "");
+    await cdpEval(
+      popup,
+      `(() => {
+        document.getElementById("fileInputPath").value = ${JSON.stringify(inputPath)};
+        document.getElementById("fileOutputPath").value = ${JSON.stringify(outputPath)};
+        document.getElementById("filePrompt").value = ${JSON.stringify(options.prompt)};
+        document.getElementById("startFile").click();
+        return true;
+      })()`
+    );
+    const createdState = await waitForCondition(async () => {
+      const response = await requestJson(origin, "GET", "/api/web-planner/file-runs");
+      const runs = Array.isArray(response.data?.runs) ? response.data.runs : [];
+      const last = runs[runs.length - 1];
+      return last && last.prompt === options.prompt ? last : null;
+    }, 15000);
+    ensure(createdState, "file run was not created from the popup file bridge entry");
+    const runId = String(createdState.runId || "");
     report.runId = runId;
-    report.chunkCount = Number(created.data.state?.chunkCount || 0);
+    report.chunkCount = Number(createdState.chunkCount || 0);
     step("file-run:created", { runId, chunkCount: report.chunkCount });
     ensure(report.chunkCount >= 2, "expected the input file to be sliced into at least two chunks");
     await delay(1000);
@@ -456,6 +467,13 @@ export async function main(argv = process.argv.slice(2)) {
     report.outputPreview = outputText.slice(0, 200);
     ensure(outputText.includes(NEEDLE_SECRET), "output file does not contain the expected answer");
     step("output:verified", { chars: outputText.length });
+
+    const popupSawDone = await waitForCondition(
+      async () => cdpEval(popup, "document.getElementById('fileStatus').textContent.includes('已完成')"),
+      15000
+    );
+    ensure(popupSawDone, "popup fileStatus did not report completion");
+    step("popup:file-done", {});
 
     report.ok = true;
   } catch (error) {

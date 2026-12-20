@@ -15,7 +15,9 @@ MV3 浏览器扩展骨架：把 Google AI 模式（含临时对话 `veil.goog` i
 - `src/background.js`：配对码兑换（`web-planner:pair`）、token 存储、回环 WebSocket 与状态广播
 - `src/content/google-ai-mode.js`：自动规划循环（接收 `web-planner:prompt` → 写入 textarea →
   点击发送 → 读取「…的回复」JSON → 经 background 回传；支持「发起临时对话」入口与 `veil.goog` iframe）
-- `src/popup.html` + `src/popup.js`：配对输入与连接状态（只通过 background 消息，不直接持有 token）
+  与文件桥（`web-planner:file-prompt` → 上传附件 → 读取全文 → `web-planner:file-reply`）
+- `src/popup.html` + `src/popup.js`：配对输入、连接状态与规划入口，以及「本地文件桥」入口
+  （输入文件路径 / 输出文件路径 / 文件指令 → 发送文件，走 `web-planner:start-file-run`）
 
 ## 配对
 

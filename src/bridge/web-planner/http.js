@@ -471,6 +471,37 @@ export function handleWebPlannerUpgrade(req, socket, head, url, { auth, orchestr
           });
         return;
       }
+      if (message?.type === "web-planner:create-file-run") {
+        if (!fileBridge) {
+          api.sendJson({ type: "web-planner:file-run-ack", ok: false, errorCode: "file_bridge_unavailable" });
+          return;
+        }
+        void fileBridge
+          .createRun({
+            prompt: typeof message.prompt === "string" ? message.prompt : "",
+            inputPath: typeof message.inputPath === "string" ? message.inputPath : "",
+            outputPath: typeof message.outputPath === "string" ? message.outputPath : "",
+          })
+          .then(result => {
+            api.sendJson({
+              type: "web-planner:file-run-ack",
+              ok: result?.ok === true,
+              runId: String(result?.runId || ""),
+              errorCode: String(result?.errorCode || ""),
+              error: String(result?.error || ""),
+              state: result?.state || null,
+            });
+          })
+          .catch(error => {
+            api.sendJson({
+              type: "web-planner:file-run-ack",
+              ok: false,
+              errorCode: "create_failed",
+              error: String(error?.message || error),
+            });
+          });
+        return;
+      }
       if (message?.type === "web-planner:create-run") {
         if (!orchestrator) {
           api.sendJson({ type: "error", error: "orchestrator_unavailable" });

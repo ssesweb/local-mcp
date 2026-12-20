@@ -7,6 +7,11 @@ const disconnectButton = document.getElementById("disconnect");
 const goalInput = document.getElementById("goal");
 const startButton = document.getElementById("start");
 const runStatusNode = document.getElementById("runStatus");
+const fileInputPath = document.getElementById("fileInputPath");
+const fileOutputPath = document.getElementById("fileOutputPath");
+const filePromptInput = document.getElementById("filePrompt");
+const startFileButton = document.getElementById("startFile");
+const fileStatusNode = document.getElementById("fileStatus");
 
 const STORAGE_KEYS = { endpoint: "webPlannerEndpoint", token: "webPlannerToken" };
 
@@ -29,6 +34,10 @@ function setStatus(text) {
 
 function setRunStatus(text) {
   runStatusNode.textContent = text;
+}
+
+function setFileStatus(text) {
+  fileStatusNode.textContent = text;
 }
 
 function errorText(code) {
@@ -120,6 +129,35 @@ startButton.addEventListener("click", async () => {
   }
 });
 
+startFileButton.addEventListener("click", async () => {
+  const inputPath = fileInputPath.value.trim();
+  const prompt = filePromptInput.value.trim();
+  if (!inputPath) {
+    setFileStatus("请输入本地文件路径");
+    return;
+  }
+  if (!prompt) {
+    setFileStatus("请输入文件指令");
+    return;
+  }
+  setFileStatus("正在发送…");
+  try {
+    const result = await chrome.runtime.sendMessage({
+      type: "web-planner:start-file-run",
+      prompt,
+      inputPath,
+      outputPath: fileOutputPath.value.trim(),
+    });
+    if (!result?.ok) {
+      setFileStatus(`发送失败：${result?.error || "unknown"}`);
+      return;
+    }
+    setFileStatus("已发起，等待 Google AI 模式页面接手…");
+  } catch (error) {
+    setFileStatus(`发送失败：${error?.message || error}`);
+  }
+});
+
 function applyPlannerMessage(message) {
   if (!message || typeof message !== "object") return;
   if (message.type === "web-planner:prompt") {
@@ -136,6 +174,29 @@ function applyPlannerMessage(message) {
     };
     const label = labels[message.status] || message.status || "未知状态";
     setRunStatus(message.summary ? `${label}：${message.summary}` : label);
+    return;
+  }
+  if (message.type === "web-planner:file-run-ack") {
+    if (message.ok) {
+      setFileStatus(
+        `已创建文件任务：${Number(message.state?.chunkCount) || 0} 个切片，等待网页回答…`
+      );
+    } else {
+      setFileStatus(`发送失败：${message.errorCode || message.error || "unknown"}`);
+    }
+    return;
+  }
+  if (message.type === "web-planner:file-state") {
+    if (message.status === "awaiting_reply") {
+      setFileStatus("等待网页回答…");
+    } else if (message.status === "done") {
+      const suffix = message.outputPath ? `，已写入 ${message.outputPath}` : "";
+      setFileStatus(`已完成：回复 ${Number(message.replyChars) || 0} 字${suffix}`);
+    } else if (message.status === "failed") {
+      setFileStatus(`失败：${message.error || "unknown"}`);
+    } else if (message.status === "stopped") {
+      setFileStatus("已停止");
+    }
   }
 }
 

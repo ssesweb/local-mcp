@@ -174,6 +174,32 @@ test("web planner file bridge loop: local file -> chunked file prompt -> full re
     });
     assert.equal(rejected.status, 400);
     assert.equal(rejected.data.errorCode, "FILE_TOO_LARGE");
+
+    ws.send(
+      JSON.stringify({
+        type: "web-planner:create-file-run",
+        prompt: "请再总结一次",
+        inputPath,
+        outputPath,
+      })
+    );
+    let wsPrompt = null;
+    let wsAck = null;
+    for (let i = 0; i < 4; i += 1) {
+      const message = await inbox.next();
+      if (message.type === "web-planner:file-prompt") wsPrompt = message;
+      if (message.type === "web-planner:file-run-ack") wsAck = message;
+      if (wsPrompt && wsAck) break;
+    }
+    assert.equal(wsAck.ok, true);
+    assert.equal(wsAck.state.status, "awaiting_reply");
+    assert.equal(wsPrompt.runId, wsAck.runId);
+
+    ws.send(JSON.stringify({ type: "web-planner:create-file-run", prompt: "", inputPath }));
+    const wsRejected = await inbox.next();
+    assert.equal(wsRejected.type, "web-planner:file-run-ack");
+    assert.equal(wsRejected.ok, false);
+    assert.equal(wsRejected.errorCode, "PROMPT_REQUIRED");
   } finally {
     try {
       child.kill();
