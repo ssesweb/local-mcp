@@ -126,6 +126,9 @@ desktop/runtime-manager.cjs         # workbenchApi 放行 /api/web-planner/pair/
 - `createRun({ goal, maxRounds })` 立即占用第 1 轮并返回 `buildPlannerPrompt` 首轮 prompt；
   `handleReply(runId, text)` 走 `parsePlannerReply → resolvePlannerAction`，`delegate` 时通过
   `tool-bridge.js` 真实调用 registry 的 `agent_dispatch` 工具（`from_agent: "web-planner"`）。
+- 别名→引擎映射默认 `DEFAULT_ENGINE_BY_ALIAS`（A=codex、B=claude-code、C=gemini-cli），
+  可用 `LOCALMCP_WEB_PLANNER_ENGINE_MAP`（如 `A=claude,B=claude,C=claude`）覆盖，并作为
+  orchestrator 的 `defaultEngineByAlias` 供每次 `createRun` 使用。
 - 默认 `maxRounds = MAX_PLAN_ROUNDS = 8`；每发出一次 prompt `state.round++`，耗尽后
   `status=stopped`、`stopReason=round_budget_exhausted`，不再产出下一轮 prompt。
 - `completeDelegate(runId, { ok, summary, error })` 产生 `buildStateReinjection` 下一轮 prompt；
@@ -220,13 +223,21 @@ WebSocket 新增消息：服务器 → 扩展 `web-planner:prompt`（`{runId,pro
   `web-planner:create-run` 发到 WebSocket；`#runStatus` 随 `web-planner:prompt` /
   `web-planner:run-state` 更新「第 N 轮 / 本地 agent 执行中 / 已完成」。
 - 新增 `scripts/web-planner-extension-e2e.mjs`（`npm run e2e:web-planner:extension`）：
-  隔离 local server（E2E stub）→ 用全新用户目录启动 Tabbit Browser 并 `--load-extension`
-  加载真实扩展 → CDP 打开 `chrome-extension://<id>/src/popup.html` → 在 popup 填 endpoint
-  与配对码并点「兑换配对码并连接」→ 新开 `google.com/search?udm=50` → 在 popup 填 goal 点
-  「开始规划」→ content script 自动填表发送并回传 delegate → 脚本 POST `/result` → 等
-  `status=done`，并核对 popup `#runStatus` 显示「已完成」。
+  隔离 local server 默认走**真实本地引擎**（`--engine`，默认 `claude`，经
+  `LOCALMCP_WEB_PLANNER_ENGINE_MAP=A=<engine>,B=<engine>,C=<engine>` 覆盖别名映射）→
+  用全新用户目录启动 Tabbit Browser 并 `--load-extension` 加载真实扩展 → CDP 打开
+  `chrome-extension://<id>/src/popup.html` → 在 popup 填 endpoint 与配对码并点
+  「兑换配对码并连接」→ 新开 `google.com/search?udm=50` → 在 popup 填 goal 点
+  「开始规划」→ content script 自动填表发送并回传 delegate → 真实 `agent_dispatch`
+  生成任务后**不再手工 POST `/result`**，等 `delegate-watcher` 轮询 `agent_result`
+  自动 `completeDelegate` 并把状态回注 prompt 推给 content script（`run:auto-continued`）
+  → 等 `status=done`，并核对 popup `#runStatus` 显示「已完成」。
+- 临时目录写入 `package.json`（`{"name":"local-mcp"}`）并设 `LOCAL_CONTROL_ROOTS`，让
+  真实引擎在隔离目录内读取；`--stub` 可回退到确定性 E2E stub + 手工 POST `/result`
+  的旧快速模式。
 - CDP 通过 `Page.setWebLifecycleState(active)` + `Emulation.setFocusEmulationEnabled(true)`
   保持页面可见（content script 会跳过隐藏标签页）。
 
-实测：`ok=true`、2 轮、约 26 秒，`status=done`；popup 状态「已完成：已确认 package.json
-的 name 字段为 local-mcp。」。
+实测（真实 claude 引擎）：`ok=true`、2 轮、约 14 秒，`delegateTaskId=tsk_…`、
+`run:auto-continued round=2 completed=1`、`status=done`；popup 状态「已完成：已确认
+package.json 的 name 字段为 local-mcp。」。`--stub` 模式同样通过（约 9 秒）。

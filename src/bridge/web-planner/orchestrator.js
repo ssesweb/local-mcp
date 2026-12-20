@@ -35,6 +35,7 @@ export function createWebPlannerOrchestrator({
   dispatchAgent = null,
   cancelAgent = null,
   onDelegateTask = null,
+  defaultEngineByAlias = DEFAULT_ENGINE_BY_ALIAS,
   maxRounds = MAX_PLAN_ROUNDS,
   now = () => Date.now(),
   idFactory = null,
@@ -65,7 +66,7 @@ export function createWebPlannerOrchestrator({
     };
   }
 
-  function createRun({ goal, aliases, engineByAlias = DEFAULT_ENGINE_BY_ALIAS, maxRounds: runMaxRounds } = {}) {
+  function createRun({ goal, aliases, engineByAlias = defaultEngineByAlias, maxRounds: runMaxRounds } = {}) {
     const state = createPlanState({ goal, aliases });
     const createdAt = now();
     const run = {

@@ -196,6 +196,8 @@ test("web planner server wires the orchestrator to the real agent_dispatch tool 
   assert.match(server, /createWebPlannerToolBridge/);
   assert.match(server, /registry\.callTool\(\{ params: \{ name, arguments: args \} \}, WEB_PLANNER_TOOL_AUTH\)/);
   assert.match(server, /orchestrator: webPlannerOrchestrator/);
+  assert.match(server, /LOCALMCP_WEB_PLANNER_ENGINE_MAP/);
+  assert.match(server, /defaultEngineByAlias: webPlannerEngineByAlias/);
 });
 
 test("web planner orchestrator: onDelegateTask fires only after a successful dispatch", async () => {
@@ -209,4 +211,20 @@ test("web planner orchestrator: onDelegateTask fires only after a successful dis
   const reply = await orchestrator.handleReply(runId, '{"op":"delegate","agent":"A","task":"读文件"}');
   assert.equal(reply.kind, "delegate");
   assert.deepEqual(seen, [{ runId: "run-1", taskId: "task-1", round: 1, goal: "监听委派" }]);
+});
+
+test("web planner orchestrator: defaultEngineByAlias resolves aliases for every run", async () => {
+  const seen = [];
+  const orchestrator = createWebPlannerOrchestrator({
+    idFactory: () => "run-1",
+    defaultEngineByAlias: { A: "claude", B: "claude", C: "claude" },
+    dispatchAgent: async action => {
+      seen.push(action);
+      return { ok: true, taskId: "task-1" };
+    },
+  });
+  const { runId } = orchestrator.createRun({ goal: "默认引擎映射" });
+  const reply = await orchestrator.handleReply(runId, '{"op":"delegate","agent":"C","task":"读文件"}');
+  assert.equal(reply.kind, "delegate");
+  assert.equal(seen[0].engine, "claude");
 });

@@ -76,7 +76,7 @@ export function normalizeAgentTaskResult(toolResult) {
     ok: true,
     taskId: String(task.taskId || data.taskId || ""),
     status: String(task.status || ""),
-    summary: String(task.result?.summary || "").trim(),
+    summary: String(task.result?.summary || "").replace(/\s+/g, " ").trim(),
     statusMessage: String(task.statusMessage || "").trim(),
     error: String(task.error?.message || task.error || "").trim(),
   };

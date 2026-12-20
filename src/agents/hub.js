@@ -63,6 +63,7 @@ import { createQuotaService, DEFAULT_AGENT_LIST_QUOTA_WAIT_MS } from "../ui/engi
 
 const ENGINE_ALIASES = new Map([
   ...getAcpAgentAliasMap().entries(),
+  ["claude-code", "claude"],
   ["dsh", "dsh"],
   ["windsurf", "windsurf"],
   ["zcode", "zcode"],

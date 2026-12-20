@@ -168,6 +168,7 @@ test("ecosystem-discovery scans MSIX Factory, Accio multi-account, shortcuts, uv
   assert.equal(normalizeEngineName("clawdbot"), "openclaw");
   assert.equal(normalizeEngineName("moonsuite"), "moonclaw");
   assert.equal(normalizeEngineName("factory"), "factory-droid");
+  assert.equal(normalizeEngineName("claude-code"), "claude");
 
   // Isolation guard: disabling stops scanning
   const disabled = scanAgentEcosystem({ home, env: { LOCAL_MCP_DISABLE_ECOSYSTEM_DISCOVERY: "1" } });

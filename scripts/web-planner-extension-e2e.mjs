@@ -5,8 +5,10 @@
  * Loads the unpacked extension into a fresh Tabbit Browser (Chromium)
  * profile, drives the real popup entry (pair -> goal -> 开始规划), lets the
  * content script automate Google AI 模式, and verifies the round loop ends in
- * `done`. The local server runs with the deterministic E2E dispatch stub; the
- * script feeds /result manually after the delegate turn, same as the Tabbit E2E.
+ * `done`. By default the server dispatches the delegate turn to a REAL local
+ * engine (default: claude) and waits for the delegate-watcher to settle the
+ * task and re-inject the next planner prompt on its own. Pass --stub to use
+ * the deterministic E2E stub and feed /result manually instead.
  *
  * Not part of CI. Run on Windows with the Tabbit Browser + extension unpacked.
  */
@@ -34,7 +36,9 @@ function ensure(condition, message) {
 export function parseCliArgs(argv = []) {
   const options = {
     goal: DEFAULT_GOAL,
-    timeoutMs: 180000,
+    timeoutMs: 300000,
+    engine: "claude",
+    stub: false,
     reportPath: "",
     extensionDir: path.join(ROOT, "extension"),
     browserPath: "",
@@ -53,6 +57,12 @@ export function parseCliArgs(argv = []) {
         break;
       case "--timeout-ms":
         options.timeoutMs = Number(takeValue());
+        break;
+      case "--engine":
+        options.engine = String(takeValue()).trim();
+        break;
+      case "--stub":
+        options.stub = true;
         break;
       case "--report":
         options.reportPath = takeValue();
@@ -78,6 +88,7 @@ export function parseCliArgs(argv = []) {
     throw new Error("--timeout-ms must be at least 30000");
   }
   if (!String(options.goal || "").trim()) throw new Error("--goal must not be empty");
+  if (!String(options.engine || "").trim()) throw new Error("--engine must not be empty");
   return options;
 }
 
@@ -90,7 +101,9 @@ export function helpText() {
     "",
     "Options:",
     "  --goal <text>          Planner goal (default: 确认 package.json 的 name 字段)",
-    "  --timeout-ms <ms>      Per-stage wait budget (default: 180000)",
+    "  --timeout-ms <ms>      Per-stage wait budget (default: 300000)",
+    "  --engine <name>        Real local engine for aliases A/B/C (default: claude)",
+    "  --stub                 Use the deterministic E2E stub and POST /result manually",
     "  --report <path>        Write a JSON report to this path",
     "  --extension-dir <dir>  Unpacked extension directory (default: <repo>/extension)",
     "  --browser <path>       Chromium browser executable (default: Tabbit Browser)",
@@ -126,21 +139,27 @@ async function requestJson(origin, method, pathname, body) {
   return { status: response.status, data, text };
 }
 
-function startLocalServer({ port, runtimeDir }) {
+function startLocalServer({ port, runtimeDir, secretKey, engine, stub }) {
+  const env = {
+    ...process.env,
+    PORT: String(port),
+    HOST: "127.0.0.1",
+    CONNECTION_MODE: "local",
+    SECRET_KEY: secretKey,
+    ALLOW_AGENTS: "1",
+    ALLOW_WRITES: "0",
+    ALLOW_SHELL: "0",
+    LOCALMCP_RUNTIME_DIR: runtimeDir,
+    LOCAL_CONTROL_ROOTS: runtimeDir,
+  };
+  delete env.LOCALMCP_WEB_PLANNER_E2E_STUB;
+  delete env.LOCALMCP_WEB_PLANNER_ENGINE_MAP;
+  if (stub) env.LOCALMCP_WEB_PLANNER_E2E_STUB = "1";
+  else env.LOCALMCP_WEB_PLANNER_ENGINE_MAP = `A=${engine},B=${engine},C=${engine}`;
+
   const child = spawn(process.execPath, [path.join(ROOT, "src", "server.js")], {
     cwd: runtimeDir,
-    env: {
-      ...process.env,
-      PORT: String(port),
-      HOST: "127.0.0.1",
-      CONNECTION_MODE: "local",
-      SECRET_KEY: randomBytes(16).toString("hex"),
-      ALLOW_AGENTS: "1",
-      ALLOW_WRITES: "0",
-      ALLOW_SHELL: "0",
-      LOCALMCP_RUNTIME_DIR: runtimeDir,
-      LOCALMCP_WEB_PLANNER_E2E_STUB: "1",
-    },
+    env,
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
   });
@@ -152,6 +171,74 @@ function startLocalServer({ port, runtimeDir }) {
     log.stderr = (log.stderr + chunk).slice(-8000);
   });
   return { child, log };
+}
+
+function parseMcpResponseBody(text) {
+  const trimmed = String(text || "").trim();
+  if (!trimmed) return null;
+  try {
+    return JSON.parse(trimmed);
+  } catch {}
+  for (const line of trimmed.split(/\r?\n/)) {
+    if (!line.startsWith("data:")) continue;
+    try {
+      return JSON.parse(line.slice(5).trim());
+    } catch {}
+  }
+  return null;
+}
+
+async function mcpCallTool(origin, secretKey, name, args) {
+  const url = `${origin}/mcp?secret-key=${encodeURIComponent(secretKey)}`;
+  const headers = { "content-type": "application/json", accept: "application/json, text/event-stream" };
+  const initResponse = await fetch(url, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-03-26",
+        clientInfo: { name: "web-planner-extension-e2e", version: "1.0" },
+        capabilities: {},
+      },
+    }),
+    signal: AbortSignal.timeout(30000),
+  });
+  const sessionId = initResponse.headers.get("mcp-session-id") || "";
+  await initResponse.text();
+  const response = await fetch(url, {
+    method: "POST",
+    headers: { ...headers, ...(sessionId ? { "Mcp-Session-Id": sessionId } : {}) },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name, arguments: args } }),
+    signal: AbortSignal.timeout(60000),
+  });
+  const payload = parseMcpResponseBody(await response.text());
+  const result = payload?.result || {};
+  return {
+    isError: Boolean(result.isError),
+    structured: result.structuredContent || null,
+    text: String(result.content?.[0]?.text || ""),
+  };
+}
+
+async function assertLocalEngineAvailable(origin, secretKey, engine) {
+  const listed = await mcpCallTool(origin, secretKey, "agent_list", { limit: 30 });
+  const engines = Array.isArray(listed.structured?.engines) ? listed.structured.engines : [];
+  const wanted = String(engine || "").trim().toLowerCase();
+  const match = engines.find(item => String(item?.engine || "").toLowerCase() === wanted);
+  if (!match || match.available !== true) {
+    const available = engines
+      .filter(item => item?.available === true)
+      .map(item => String(item.engine || ""))
+      .filter(Boolean)
+      .join(", ");
+    throw new Error(
+      `local engine "${engine}" is not available (available: ${available || "none"}). Pass --engine <name>.`
+    );
+  }
+  return match;
 }
 
 async function waitForHealth(origin, server, timeoutMs = 30000) {
@@ -330,7 +417,13 @@ export async function main(argv = process.argv.slice(2)) {
   }
 
   const startedAt = Date.now();
-  const report = { ok: false, goal: options.goal, steps: [] };
+  const report = {
+    ok: false,
+    goal: options.goal,
+    mode: options.stub ? "stub" : "real",
+    engine: options.stub ? "" : options.engine,
+    steps: [],
+  };
   const step = (name, details = {}) => {
     report.steps.push({ name, at: new Date().toISOString(), ...details });
     console.error(`[web-planner-extension-e2e] ${name} ${JSON.stringify(details)}`);
@@ -338,6 +431,7 @@ export async function main(argv = process.argv.slice(2)) {
 
   const runtimeDir = mkdtempSync(path.join(os.tmpdir(), "localmcp-web-planner-extension-e2e-"));
   const profileDir = mkdtempSync(path.join(os.tmpdir(), "localmcp-web-planner-extension-profile-"));
+  writeFileSync(path.join(runtimeDir, "package.json"), JSON.stringify({ name: "local-mcp" }, null, 2), "utf8");
   let server = null;
   let browser = null;
   let sessions = [];
@@ -347,9 +441,15 @@ export async function main(argv = process.argv.slice(2)) {
   try {
     const port = await findFreePort();
     origin = `http://127.0.0.1:${port}`;
-    server = startLocalServer({ port, runtimeDir });
+    const secretKey = randomBytes(16).toString("hex");
+    server = startLocalServer({ port, runtimeDir, secretKey, engine: options.engine, stub: options.stub });
     await waitForHealth(origin, server);
     step("server:healthy", { origin });
+
+    if (!options.stub) {
+      const engineProbe = await assertLocalEngineAvailable(origin, secretKey, options.engine);
+      step("engine:available", { engine: options.engine, transport: String(engineProbe.transport || "") });
+    }
 
     const issued = await requestJson(origin, "POST", "/api/web-planner/pair/issue", {});
     ensure(/^\d{6}$/.test(String(issued.data?.code || "")), `pair issue failed: ${issued.text}`);
@@ -444,15 +544,29 @@ export async function main(argv = process.argv.slice(2)) {
     }, options.timeoutMs);
     ensure(reachedExecuting, "run never reached executing (content script did not submit a delegate reply)");
     step("run:executing", { round: reachedExecuting.round });
+    report.delegateTaskId = String(reachedExecuting.activeTaskId || "");
+    ensure(report.delegateTaskId, "run is executing without an activeTaskId (agent_dispatch returned no task)");
+    step("run:delegate", { taskId: report.delegateTaskId, round: reachedExecuting.round });
 
-    const resultResponse = await requestJson(
-      origin,
-      "POST",
-      `/api/web-planner/runs/${encodeURIComponent(runId)}/result`,
-      { ok: true, summary: DEFAULT_DELEGATE_SUMMARY }
-    );
-    ensure(resultResponse.data?.ok === true, `result call failed: ${resultResponse.text}`);
-    step("run:result", { round: resultResponse.data?.state?.round || 0 });
+    if (options.stub) {
+      const resultResponse = await requestJson(
+        origin,
+        "POST",
+        `/api/web-planner/runs/${encodeURIComponent(runId)}/result`,
+        { ok: true, summary: DEFAULT_DELEGATE_SUMMARY }
+      );
+      ensure(resultResponse.data?.ok === true, `result call failed: ${resultResponse.text}`);
+      step("run:result", { round: resultResponse.data?.state?.round || 0 });
+    } else {
+      const autoContinued = await waitForCondition(async () => {
+        const snapshot = await getSnapshot();
+        return snapshot?.status === "awaiting_plan" && snapshot.round >= 2 ? snapshot : null;
+      }, options.timeoutMs);
+      ensure(autoContinued, "delegate-watcher did not auto-continue the run to awaiting_plan round 2");
+      ensure(Number(autoContinued.completed || 0) >= 1, "delegate-watcher settled without a completed summary");
+      report.autoContinued = true;
+      step("run:auto-continued", { round: autoContinued.round, completed: autoContinued.completed });
+    }
 
     const finished = await waitForCondition(async () => {
       const snapshot = await getSnapshot();
@@ -475,6 +589,9 @@ export async function main(argv = process.argv.slice(2)) {
     if (keepVisibleTimer) clearInterval(keepVisibleTimer);
     for (const session of sessions) session.close();
     if (server) {
+      try {
+        await requestJson(origin, "POST", "/api/web-planner/runs/stop-all", {});
+      } catch {}
       try {
         server.child.kill();
       } catch {}

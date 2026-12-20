@@ -92,6 +92,14 @@ test("web planner tool bridge: normalizes agent_result views for the delegate wa
   assert.equal(completed.status, "completed");
   assert.equal(completed.summary, "读取完成");
 
+  const multiline = normalizeAgentTaskResult({
+    structuredContent: {
+      ok: true,
+      task: { taskId: "task-2", status: "completed", result: { summary: "我来读取\n\nlocal-mcp" } },
+    },
+  });
+  assert.equal(multiline.summary, "我来读取 local-mcp");
+
   const missing = normalizeAgentTaskResult({
     isError: true,
     content: [{ type: "text", text: "Task not found or expired: task-9" }],

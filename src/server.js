@@ -26,6 +26,7 @@ import {
   handleWebPlannerUpgrade,
 } from "./bridge/web-planner/http.js";
 import { createWebPlannerOrchestrator } from "./bridge/web-planner/orchestrator.js";
+import { parseEngineAliasMap } from "./bridge/web-planner/executor.js";
 import { createWebPlannerToolBridge, WEB_PLANNER_TOOL_AUTH } from "./bridge/web-planner/tool-bridge.js";
 import { createWebPlannerE2EStub } from "./bridge/web-planner/e2e-stub.js";
 import { createWebPlannerDelegateWatcher } from "./bridge/web-planner/delegate-watcher.js";
@@ -353,6 +354,7 @@ const webPlannerE2EStub =
   String(process.env.LOCALMCP_WEB_PLANNER_E2E_STUB || "").trim() === "1" && config.state.connectionMode === "local"
     ? createWebPlannerE2EStub()
     : null;
+const webPlannerEngineByAlias = parseEngineAliasMap(process.env.LOCALMCP_WEB_PLANNER_ENGINE_MAP);
 let webPlannerOrchestrator = null;
 const webPlannerDelegateWatcher = createWebPlannerDelegateWatcher({
   getAgentTask: taskId => webPlannerToolBridge.getAgentTask(taskId),
@@ -364,6 +366,7 @@ webPlannerOrchestrator = createWebPlannerOrchestrator({
   dispatchAgent: webPlannerE2EStub ? webPlannerE2EStub.dispatchAgent : webPlannerToolBridge.dispatchAgent,
   cancelAgent: webPlannerE2EStub ? webPlannerE2EStub.cancelAgent : webPlannerToolBridge.cancelAgent,
   onDelegateTask: webPlannerE2EStub ? null : task => webPlannerDelegateWatcher.watch(task),
+  defaultEngineByAlias: webPlannerEngineByAlias,
 });
 
 const SERVER_SECURITY_HEADERS = {

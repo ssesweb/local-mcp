@@ -18,7 +18,7 @@ import {
   createPlanState,
   transitionPlanState,
 } from "../../src/bridge/web-planner/state.js";
-import { resolvePlannerAction } from "../../src/bridge/web-planner/executor.js";
+import { parseEngineAliasMap, resolvePlannerAction } from "../../src/bridge/web-planner/executor.js";
 import {
   PAIR_CODE_TTL_MS,
   PAIR_TOKEN_TTL_MS,
@@ -141,6 +141,21 @@ test("web planner executor: alias maps to local engine, never the reverse", () =
   assert.equal(resolvePlannerAction({ op: "delegate", agent: "Z", task: "x" }).ok, false);
   assert.equal(resolvePlannerAction({ op: "ask_user", question: "?" }).action.kind, "ask_user");
   assert.equal(resolvePlannerAction({ op: "done", summary: "ok" }).action.kind, "done");
+});
+
+test("web planner executor: LOCALMCP_WEB_PLANNER_ENGINE_MAP overrides alias engines", () => {
+  const map = parseEngineAliasMap("A=claude,B=claude,C=grok");
+  assert.deepEqual(map, { A: "claude", B: "claude", C: "grok" });
+  assert.equal(
+    resolvePlannerAction({ op: "delegate", agent: "B", task: "x" }, { engineByAlias: map }).action.engine,
+    "claude"
+  );
+  assert.deepEqual(parseEngineAliasMap(""), { A: "codex", B: "claude-code", C: "gemini-cli" });
+  assert.deepEqual(parseEngineAliasMap("b=claude,bad-entry,=x,C="), {
+    A: "codex",
+    B: "claude",
+    C: "gemini-cli",
+  });
 });
 
 test("web planner pairing: one-time code, token expiry and revocation", () => {

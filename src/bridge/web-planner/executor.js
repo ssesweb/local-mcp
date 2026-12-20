@@ -12,6 +12,27 @@ export const DEFAULT_ENGINE_BY_ALIAS = Object.freeze({
   C: "gemini-cli",
 });
 
+/**
+ * Parse a LOCALMCP_WEB_PLANNER_ENGINE_MAP override such as
+ * "A=claude,B=claude,C=claude". Unknown entries are ignored and any alias not
+ * present in the override keeps its default mapping.
+ */
+export function parseEngineAliasMap(raw, fallback = DEFAULT_ENGINE_BY_ALIAS) {
+  const map = { ...fallback };
+  const text = String(raw || "").trim();
+  if (!text) return map;
+  for (const chunk of text.split(",")) {
+    const entry = chunk.trim();
+    const sep = entry.indexOf("=");
+    if (sep <= 0) continue;
+    const alias = entry.slice(0, sep).trim().toUpperCase();
+    const engine = entry.slice(sep + 1).trim();
+    if (!alias || !engine) continue;
+    map[alias] = engine;
+  }
+  return map;
+}
+
 export function resolvePlannerAction(plan, { engineByAlias = DEFAULT_ENGINE_BY_ALIAS } = {}) {
   if (!plan || typeof plan !== "object") {
     return { ok: false, errorCode: "INVALID_PLAN", error: "plan must be an object" };
