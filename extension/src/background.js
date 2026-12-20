@@ -319,6 +319,33 @@ function stopFileRun(runId) {
   return requestFileRunAction(runId, "stop");
 }
 
+async function stopAllFileRuns() {
+  const { endpoint } = await loadSettings();
+  const cleanEndpoint = normalizeEndpoint(endpoint);
+  if (!cleanEndpoint) return { ok: false, error: "endpoint_invalid" };
+
+  let response = null;
+  try {
+    response = await fetch(`${cleanEndpoint}/api/web-planner/file-runs/stop-all`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+      cache: "no-store",
+    });
+  } catch {
+    return { ok: false, error: "fetch_failed" };
+  }
+
+  let result = null;
+  try {
+    result = await response.json();
+  } catch {}
+  if (!response.ok || !result?.ok) {
+    return { ok: false, error: String(result?.errorCode || result?.error || "stop_all_failed") };
+  }
+  return { ok: true, stopped: Array.isArray(result?.stopped) ? result.stopped.map(String) : [] };
+}
+
 chrome.runtime.onConnect.addListener(port => {
   if (port.name !== PORT_NAME) return;
   ports.add(port);
@@ -405,6 +432,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
   if (message?.type === "web-planner:stop-file-run") {
     stopFileRun(message.runId).then(sendResponse);
+    return true;
+  }
+  if (message?.type === "web-planner:stop-all-file-runs") {
+    stopAllFileRuns().then(sendResponse);
     return true;
   }
   if (message?.type === "web-planner:inject-file-failure") {

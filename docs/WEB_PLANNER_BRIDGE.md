@@ -173,6 +173,7 @@ executing --delegate_result--> awaiting_plan
 - ~~文件桥失败重试与超长回复截断校验~~（已完成：见第 11.7 节）。
 - ~~文件桥失败任务的重试按钮接入设置页与弹窗~~（已完成：见第 11.8 节）。
 - ~~文件桥等待中任务的停止按钮接入设置页与弹窗~~（已完成：见第 11.9 节）。
+- ~~文件桥停止全部按钮接入设置页与弹窗~~（已完成：见第 11.10 节）。
 
 ## 7. Tabbit CLI 全链路 E2E
 
@@ -301,6 +302,7 @@ package.json 的 name 字段为 local-mcp。」。`--stub` 模式同样通过（
 | `POST /api/web-planner/file-runs` | `{ prompt, inputPath?, outputPath? }`：读本地文本、切片、推 `web-planner:file-prompt`；返回 `{ ok, runId, state }` |
 | `GET /api/web-planner/file-runs` / `GET .../:id` | 文件 run 快照：`status` / `inputChars` / `chunkCount` / `replyChars` / `outputPath` / `error` |
 | `POST /api/web-planner/file-runs/:id/stop` | 置 `stopped` |
+| `POST /api/web-planner/file-runs/stop-all` | 停止所有 `awaiting_reply` 的文件 run，回 `{ ok, stopped }` |
 | `POST /api/web-planner/file-runs/:id/retry` | 手动重跑 failed/stopped run：`attempt+1` 重发 `web-planner:file-prompt` |
 | WS 服务端 → 扩展 | `web-planner:file-prompt` `{ runId, prompt, attachments: [{ name, text }] }` |
 | WS 扩展 → 服务端 | `web-planner:file-reply` `{ runId, ok, text \\| error }` → 写 `outputPath`，置 `done`，广播 `web-planner:file-state` |
@@ -352,11 +354,15 @@ package.json 的 name 字段为 local-mcp。」。`--stub` 模式同样通过（
 - 等待网页回答的最近文件任务在 popup 与设置页显示「停止」按钮：popup `#stopFile` 经 background
   `web-planner:stop-file-run` 调 `POST /api/web-planner/file-runs/:id/stop`；设置页
   `data-web-planner-file-stop` 经 `workbenchApi` 调同一路由。停止后进入 `stopped`，可再点「重试」。
+- 设置页 `[ 05 // WEB PLANNER ]` 标题栏与 popup 新增「停止全部」按钮（设置页
+  `data-web-planner-file-stop-all`，popup `#stopAllFile`）：分别经 workbenchApi / background
+  `web-planner:stop-all-file-runs` 调 `POST /api/web-planner/file-runs/stop-all`，返回 `stopped`
+  列表并逐个广播 `file-state`（`stopped`）。popup 仅在有 `awaiting_reply` 任务时显示该按钮。
 - 失败或停止的最近文件任务在 popup 与设置页显示「重试」按钮：popup `#retryFile` 经 background
   `web-planner:retry-file-run` 调 `POST /api/web-planner/file-runs/:id/retry`；设置页
   `data-web-planner-file-retry` 经 `workbenchApi` 调同一路由。`workbenchApiRequest` 按
   `^/api/web-planner/file-runs/<id>/(?:retry|stop)$` 正则放行。成功后 `attempt+1` 并重发 `web-planner:file-prompt`。
-- `src/ui/copy.js` 九语同步 25 个 `wpFile*` 词条（含 `{chunks}` / `{chars}` / `{error}` 占位符）。
+- `src/ui/copy.js` 九语同步 30 个 `wpFile*` 词条（含 `{chunks}` / `{chars}` / `{error}` / `{count}` 占位符）。
 
 ### 11.6 设置页发起的真实扩展 E2E
 
@@ -397,3 +403,13 @@ popup 发起文件任务 → 第 1 次失败后 `#retryFile` 出现并点击 →
 `data-web-planner-file-stop` 出现并点击 → `workbenchApi` 走 stop 路由 → 状态 `stopped`。
 实测 popup 停止 E2E `ok=true`，约 9 秒，`attempt=1`，`status=stopped`；
 设置页停止 E2E `ok=true`，约 7 秒，`attempt=1`，`status=stopped`。
+
+### 11.10 停止全部按钮 E2E（popup 与设置页）
+
+`npm run e2e:web-planner:file-bridge-stop-all`（`--popup-stop-all`）：popup 发起文件任务 → 等待
+`#stopAllFile` 出现并点击 → `web-planner:stop-all-file-runs` → `POST /api/web-planner/file-runs/stop-all`
+→ 状态 `stopped`。
+`npm run e2e:web-planner:file-bridge-settings-stop-all`（`--settings-stop-all`）：设置页发起 → 等待
+`data-web-planner-file-stop-all` 出现并点击 → `workbenchApi` 走 stop-all 路由 → 状态 `stopped`。
+实测 popup 停止全部 E2E `ok=true`，约 8 秒，`attempt=1`，`status=stopped`；
+设置页停止全部 E2E `ok=true`，约 9 秒，`attempt=1`，`status=stopped`。

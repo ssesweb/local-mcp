@@ -206,3 +206,19 @@ test("web planner file bridge: stop marks an awaiting run as stopped", async () 
   assert.equal(broadcasts.at(-1).type, "web-planner:file-state");
   assert.equal(bridge.pendingPromptMessages().length, 0);
 });
+
+test("web planner file bridge: stopAll stops only awaiting runs", async () => {
+  const { bridge } = createHarness();
+  await bridge.createRun({ prompt: "总结", inputPath: "notes.txt" });
+  await bridge.createRun({ prompt: "总结", inputPath: "notes.txt" });
+  await bridge.handleReply("wpf-1", { ok: true, text: "done" });
+  await bridge.createRun({ prompt: "总结", inputPath: "notes.txt" });
+
+  const result = bridge.stopAll("user_stop");
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.stopped.slice().sort(), ["wpf-2", "wpf-3"]);
+  assert.equal(bridge.getRun("wpf-1").status, "done");
+  assert.equal(bridge.getRun("wpf-2").status, "stopped");
+  assert.equal(bridge.getRun("wpf-3").status, "stopped");
+  assert.equal(bridge.pendingPromptMessages().length, 0);
+});

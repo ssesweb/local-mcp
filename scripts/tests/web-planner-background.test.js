@@ -446,6 +446,34 @@ test("web planner background stop-file-run posts to the file run stop endpoint",
   assert.equal(reply.state.status, "stopped");
 });
 
+test("web planner background stop-all-file-runs posts to the file run stop-all endpoint", async () => {
+  const calls = [];
+  const h = createHarness({
+    storage: { webPlannerEndpoint: "http://127.0.0.1:20549", webPlannerToken: "tok-123" },
+    fetchImpl: async (url, init) => {
+      calls.push({ url: String(url), init });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, stopped: ["wpf-1", "wpf-2"] }),
+      };
+    },
+  });
+  await flush();
+
+  let reply = null;
+  h.listeners.message[0]({ type: "web-planner:stop-all-file-runs" }, {}, value => {
+    reply = value;
+  });
+  await flush();
+
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "http://127.0.0.1:20549/api/web-planner/file-runs/stop-all");
+  assert.equal(calls[0].init.method, "POST");
+  assert.equal(reply.ok, true);
+  assert.deepEqual(reply.stopped, ["wpf-1", "wpf-2"]);
+});
+
 test("web planner background caches file prompts and relays file replies over the WS", async () => {
   const h = createHarness({
     storage: { webPlannerEndpoint: "http://127.0.0.1:20549", webPlannerToken: "tok-123" },

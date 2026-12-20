@@ -14,8 +14,10 @@ const startFileButton = document.getElementById("startFile");
 const fileStatusNode = document.getElementById("fileStatus");
 const stopFileButton = document.getElementById("stopFile");
 const retryFileButton = document.getElementById("retryFile");
+const stopAllFileButton = document.getElementById("stopAllFile");
 let currentFileRunId = "";
 let currentFileRunStatus = "";
+const awaitingFileRunIds = new Set();
 
 const STORAGE_KEYS = { endpoint: "webPlannerEndpoint", token: "webPlannerToken" };
 
@@ -46,10 +48,16 @@ function setFileStatus(text) {
 
 function applyFileRunState(state) {
   if (!state || typeof state !== "object") return;
-  if (state.runId) currentFileRunId = String(state.runId);
+  const stateRunId = String(state.runId || "");
+  if (stateRunId) currentFileRunId = stateRunId;
   currentFileRunStatus = String(state.status || "");
+  if (stateRunId) {
+    if (currentFileRunStatus === "awaiting_reply") awaitingFileRunIds.add(stateRunId);
+    else awaitingFileRunIds.delete(stateRunId);
+  }
   stopFileButton.hidden = currentFileRunStatus !== "awaiting_reply";
   retryFileButton.hidden = !(currentFileRunStatus === "failed" || currentFileRunStatus === "stopped");
+  stopAllFileButton.hidden = awaitingFileRunIds.size === 0;
 }
 
 function errorText(code) {
@@ -217,6 +225,24 @@ stopFileButton.addEventListener("click", async () => {
     setFileStatus(`停止失败：${error?.message || error}`);
   } finally {
     stopFileButton.disabled = false;
+  }
+});
+
+stopAllFileButton.addEventListener("click", async () => {
+  stopAllFileButton.disabled = true;
+  setFileStatus("正在停止全部…");
+  try {
+    const result = await chrome.runtime.sendMessage({ type: "web-planner:stop-all-file-runs" });
+    if (!result?.ok) {
+      setFileStatus(`停止全部失败：${result?.error || "unknown"}`);
+      return;
+    }
+    const count = Array.isArray(result.stopped) ? result.stopped.length : 0;
+    setFileStatus(count ? `已停止 ${count} 个文件任务` : "没有正在等待的文件任务");
+  } catch (error) {
+    setFileStatus(`停止全部失败：${error?.message || error}`);
+  } finally {
+    stopAllFileButton.disabled = false;
   }
 });
 

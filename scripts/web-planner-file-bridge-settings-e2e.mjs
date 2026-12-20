@@ -44,6 +44,7 @@ export function parseCliArgs(argv = []) {
     keepProfile: false,
     settingsRetry: false,
     settingsStop: false,
+    settingsStopAll: false,
     help: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -77,6 +78,9 @@ export function parseCliArgs(argv = []) {
       case "--settings-stop":
         options.settingsStop = true;
         break;
+      case "--settings-stop-all":
+        options.settingsStopAll = true;
+        break;
       case "--help":
       case "-h":
         options.help = true;
@@ -91,6 +95,9 @@ export function parseCliArgs(argv = []) {
   if (!String(options.prompt || "").trim()) throw new Error("--prompt must not be empty");
   if (options.settingsRetry && options.settingsStop) {
     throw new Error("--settings-stop cannot be combined with --settings-retry");
+  }
+  if (options.settingsStopAll && (options.settingsStop || options.settingsRetry)) {
+    throw new Error("--settings-stop-all cannot be combined with other settings action flags");
   }
   return options;
 }
@@ -110,6 +117,7 @@ export function helpText() {
     "  --browser <path>        Chromium browser executable (default: Tabbit Browser)",
     "  --settings-retry        Force one file failure, then click the settings page Retry button",
     "  --settings-stop         Click the settings page Stop button while awaiting the reply",
+    "  --settings-stop-all     Click the settings page Stop all button while awaiting the reply",
     "  --keep-profile          Keep the temporary browser profile",
     "  --help                  Show this help",
   ].join("\n");
@@ -350,6 +358,7 @@ export function buildSettingsHarness({
   timeoutMs,
   settingsRetry = false,
   settingsStop = false,
+  settingsStopAll = false,
 }) {
   return `"use strict";
 const fs = require("node:fs");
@@ -364,6 +373,7 @@ const promptText = ${JSON.stringify(prompt)};
 const timeoutMs = ${Number(timeoutMs) || 300000};
 const settingsRetry = ${settingsRetry ? "true" : "false"};
 const settingsStop = ${settingsStop ? "true" : "false"};
+const settingsStopAll = ${settingsStopAll ? "true" : "false"};
 
 app.setPath("userData", paths.electronUserData);
 
@@ -514,7 +524,7 @@ app.whenReady().then(async () => {
     }
 
     const pairClicked = await evalJs(
-      "(() => { const panel = document.querySelector('[data-settings-sec=\\"web-planner\\"]'); if (!panel) return false; const btn = panel.querySelector('button'); if (!btn) return false; btn.click(); return true; })()"
+      "(() => { const panel = document.querySelector('[data-settings-sec=\\"web-planner\\"]'); if (!panel) return false; const btn = panel.querySelector('[data-web-planner-pair-issue=\\"true\\"]'); if (!btn) return false; btn.click(); return true; })()"
     );
     if (!pairClicked) throw new Error("pair issue button not found in web planner panel");
 
@@ -571,7 +581,32 @@ app.whenReady().then(async () => {
     }
 
     let stateText = "";
-    if (settingsStop) {
+    if (settingsStopAll) {
+      const awaitingReady = await waitUntil(
+        () => evalJs("Boolean(document.querySelector('[data-web-planner-file-stop=\\"true\\"]'))"),
+        15000,
+        200
+      );
+      if (!awaitingReady) throw new Error("settings page did not reach awaiting_reply before stop-all");
+      const stopAllReady = await waitUntil(
+        () => evalJs("Boolean(document.querySelector('[data-web-planner-file-stop-all=\\"true\\"]'))"),
+        15000,
+        200
+      );
+      if (!stopAllReady) throw new Error("settings page stop-all button did not appear");
+      const stopAllClicked = await clickSelector("[data-web-planner-file-stop-all=\\"true\\"]");
+      if (!stopAllClicked) throw new Error("settings page stop-all button did not work");
+      stateText = await waitUntil(
+        () =>
+          evalJs(
+            "(() => { const t = (document.querySelector('[data-web-planner-file-state=\\"true\\"]')?.textContent || '').trim(); return t.includes('\\u5df2\\u505c\\u6b62') ? t : ''; })()"
+          ),
+        timeoutMs,
+        500
+      );
+      if (!stateText) throw new Error("settings page file state did not reach stopped");
+      probe.stoppedStateText = String(stateText);
+    } else if (settingsStop) {
       const stopReady = await waitUntil(
         () => evalJs("Boolean(document.querySelector('[data-web-planner-file-stop=\\"true\\"]'))"),
         15000,
@@ -726,6 +761,7 @@ export async function main(argv = process.argv.slice(2)) {
         timeoutMs: options.timeoutMs,
         settingsRetry: options.settingsRetry,
         settingsStop: options.settingsStop,
+        settingsStopAll: options.settingsStopAll,
       }),
       "utf8"
     );
@@ -858,11 +894,12 @@ export async function main(argv = process.argv.slice(2)) {
     }
     step("settings:done", { stateText: probe.stateText || "" });
 
-    if (options.settingsStop) {
+    if (options.settingsStop || options.settingsStopAll) {
       ensure(report.finalStatus === "stopped", `expected a stopped run, got ${report.finalStatus}`);
       ensure(!existsSync(outputPath), "stopped run should not write the output file");
       report.stopped = true;
-      report.settingsStop = true;
+      report.settingsStop = Boolean(options.settingsStop);
+      report.settingsStopAll = Boolean(options.settingsStopAll);
       step("file-run:stopped", { attempt: report.attempt });
       report.ok = true;
     } else {

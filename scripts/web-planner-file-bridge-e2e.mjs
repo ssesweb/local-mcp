@@ -44,6 +44,7 @@ export function parseCliArgs(argv = []) {
     maxAttempts: 0,
     popupRetry: false,
     popupStop: false,
+    popupStopAll: false,
     help: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -86,6 +87,9 @@ export function parseCliArgs(argv = []) {
       case "--popup-stop":
         options.popupStop = true;
         break;
+      case "--popup-stop-all":
+        options.popupStopAll = true;
+        break;
       case "--help":
       case "-h":
         options.help = true;
@@ -116,6 +120,9 @@ export function parseCliArgs(argv = []) {
   if (options.popupStop && options.popupRetry) {
     throw new Error("--popup-stop cannot be combined with --popup-retry");
   }
+  if (options.popupStopAll && (options.popupStop || options.popupRetry)) {
+    throw new Error("--popup-stop-all cannot be combined with other popup action flags");
+  }
   return options;
 }
 
@@ -137,6 +144,7 @@ export function helpText() {
     "  --max-attempts <n>      Override LOCALMCP_WEB_PLANNER_FILE_MAX_ATTEMPTS (default: 0)",
     "  --popup-retry           After a failed run, click the popup Retry button and expect completion",
     "  --popup-stop            Click the popup Stop button while awaiting the reply and expect stopped",
+    "  --popup-stop-all        Click the popup Stop all button while awaiting the reply and expect stopped",
     "  --keep-profile          Keep the temporary browser profile",
     "  --help                  Show this help",
   ].join("\n");
@@ -538,15 +546,17 @@ export async function main(argv = process.argv.slice(2)) {
     const postStatus = await requestJson(origin, "GET", "/api/web-planner/status");
     step("server:status-after", { connections: Number(postStatus.data?.connections || 0) });
 
-    if (options.popupStop) {
+    if (options.popupStop || options.popupStopAll) {
+      const stopButtonId = options.popupStopAll ? "stopAllFile" : "stopFile";
+      const stopStepPrefix = options.popupStopAll ? "popup:stop-all" : "popup:stop";
       const stopVisible = await waitForCondition(
-        async () => cdpEval(popup, "!document.getElementById('stopFile').hidden"),
+        async () => cdpEval(popup, `!document.getElementById('${stopButtonId}').hidden`),
         15000
       );
       ensure(stopVisible, "popup stop button did not appear while awaiting the reply");
-      step("popup:stop-visible", {});
-      await cdpEval(popup, "document.getElementById('stopFile').click()");
-      step("popup:stop-clicked", {});
+      step(`${stopStepPrefix}-visible`, {});
+      await cdpEval(popup, `document.getElementById('${stopButtonId}').click()`);
+      step(`${stopStepPrefix}-clicked`, {});
       const stopped = await waitForCondition(async () => {
         const response = await requestJson(origin, "GET", `/api/web-planner/file-runs/${encodeURIComponent(runId)}`);
         const state = response.data?.state || null;
@@ -570,7 +580,7 @@ export async function main(argv = process.argv.slice(2)) {
       ensure(retryAfterStop, "popup retry button did not appear after stopping");
     }
 
-    if (!options.popupStop) {
+    if (!options.popupStop && !options.popupStopAll) {
     const terminalRun = async () => {
       const response = await requestJson(origin, "GET", `/api/web-planner/file-runs/${encodeURIComponent(runId)}`);
       const state = response.data?.state || null;

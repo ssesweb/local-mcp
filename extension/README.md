@@ -18,7 +18,8 @@ MV3 浏览器扩展骨架：把 Google AI 模式（含临时对话 `veil.goog` i
   与文件桥（`web-planner:file-prompt` → 上传附件 → 读取全文 → `web-planner:file-reply`）
 - `src/popup.html` + `src/popup.js`：配对输入、连接状态与规划入口，以及「本地文件桥」入口
   （输入文件路径 / 输出文件路径 / 文件指令 → 发送文件，走 `web-planner:start-file-run`；
-  等待中 `#stopFile` 停止走 `web-planner:stop-file-run`，失败后 `#retryFile` 重试走 `web-planner:retry-file-run`）
+  等待中 `#stopFile` 停止走 `web-planner:stop-file-run`，`#stopAllFile` 停止全部走
+  `web-planner:stop-all-file-runs`，失败后 `#retryFile` 重试走 `web-planner:retry-file-run`）
 
 ## 配对
 

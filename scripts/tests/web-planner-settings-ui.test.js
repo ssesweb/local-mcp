@@ -35,6 +35,11 @@ const WEB_PLANNER_COPY_KEYS = [
   "wpFileStopBtn",
   "wpFileStoppingBtn",
   "wpFileStopFailedToast",
+  "wpFileStopAllBtn",
+  "wpFileStoppingAllBtn",
+  "wpFileStopAllFailedToast",
+  "wpFileStopAllDoneToast",
+  "wpFileStopAllNoneToast",
   "wpFileStatusLabel",
   "wpFileStatusEmpty",
   "wpFileStatusAwaiting",
@@ -60,6 +65,7 @@ test("web planner settings copy exists in all 9 locales", () => {
     assert.ok(settings.wpFileStatusTruncated.includes("{chars}"), `${locale}.wpFileStatusTruncated`);
     assert.ok(settings.wpFileStatusTruncated.includes("{raw}"), `${locale}.wpFileStatusTruncated`);
     assert.ok(settings.wpFileStatusFailed.includes("{error}"), `${locale}.wpFileStatusFailed`);
+    assert.ok(settings.wpFileStopAllDoneToast.includes("{count}"), `${locale}.wpFileStopAllDoneToast`);
   }
 });
 
@@ -67,6 +73,7 @@ test("web planner settings panel shows the six-digit code and countdown", async 
   const appSrc = await readFile(path.join(ROOT, "desktop", "renderer-src", "App.jsx"), "utf8");
   assert.match(appSrc, /data-settings-sec="web-planner"/);
   assert.match(appSrc, /data-web-planner-code="true"/);
+  assert.match(appSrc, /data-web-planner-pair-issue="true"/);
   assert.match(appSrc, /\/api\/web-planner\/pair\/issue/);
   assert.match(appSrc, /dCopy\.settings\.wpRemaining\.replace\(/);
 
@@ -93,12 +100,15 @@ test("web planner settings panel exposes the local file bridge entry", async () 
   assert.match(appSrc, /data-web-planner-file-state="true"/);
   assert.match(appSrc, /data-web-planner-file-retry="true"/);
   assert.match(appSrc, /data-web-planner-file-stop="true"/);
+  assert.match(appSrc, /data-web-planner-file-stop-all="true"/);
   assert.match(appSrc, /\/api\/web-planner\/file-runs/);
   assert.match(appSrc, /\/api\/web-planner\/file-runs\/\$\{encodeURIComponent\(runId\)\}\/retry/);
   assert.match(appSrc, /\/api\/web-planner\/file-runs\/\$\{encodeURIComponent\(runId\)\}\/stop/);
+  assert.match(appSrc, /\/api\/web-planner\/file-runs\/stop-all/);
   assert.match(appSrc, /sendWebPlannerFileRun/);
   assert.match(appSrc, /retryWebPlannerFileRun/);
   assert.match(appSrc, /stopWebPlannerFileRun/);
+  assert.match(appSrc, /stopAllWebPlannerFileRuns/);
   assert.match(appSrc, /wpFileStatusAwaiting\.replace\(/);
 
   const fnMatch = appSrc.match(/function describeWebPlannerFileRun\(state, copy\) \{[\s\S]*?\n\}/);
@@ -147,5 +157,9 @@ test("web planner settings panel exposes the local file bridge entry", async () 
   assert.ok(
     runtimeSrc.includes("^\\/api\\/web-planner\\/file-runs\\/[A-Za-z0-9_-]+\\/(?:retry|stop)$"),
     "workbenchApiRequest should allow the file-run retry and stop paths"
+  );
+  assert.ok(
+    runtimeSrc.includes('"/api/web-planner/file-runs/stop-all"'),
+    "workbenchApiRequest should allow the file-run stop-all path"
   );
 });

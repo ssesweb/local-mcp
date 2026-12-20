@@ -48,9 +48,11 @@
     "e2e:web-planner:file-bridge-resilience": "node scripts/web-planner-file-bridge-e2e.mjs --inject-failures 1 --max-reply-chars 16",
     "e2e:web-planner:file-bridge-retry": "node scripts/web-planner-file-bridge-e2e.mjs --inject-failures 1 --max-attempts 1 --popup-retry",
     "e2e:web-planner:file-bridge-stop": "node scripts/web-planner-file-bridge-e2e.mjs --popup-stop",
+    "e2e:web-planner:file-bridge-stop-all": "node scripts/web-planner-file-bridge-e2e.mjs --popup-stop-all",
     "e2e:web-planner:file-bridge-settings": "node scripts/web-planner-file-bridge-settings-e2e.mjs",
     "e2e:web-planner:file-bridge-settings-retry": "node scripts/web-planner-file-bridge-settings-e2e.mjs --settings-retry",
     "e2e:web-planner:file-bridge-settings-stop": "node scripts/web-planner-file-bridge-settings-e2e.mjs --settings-stop",
+    "e2e:web-planner:file-bridge-settings-stop-all": "node scripts/web-planner-file-bridge-settings-e2e.mjs --settings-stop-all",
     "mcp:validate": "node scripts/mcp-registry.mjs validate",
     "prepare": "node -e \"import('node:fs').then(({existsSync})=>existsSync('scripts/git-hook.mjs')&&import('./scripts/git-hook.mjs').then(m=>m.ensureGitHooksConfigured()))\"",
     "version:sync": "node scripts/sync-version.js"

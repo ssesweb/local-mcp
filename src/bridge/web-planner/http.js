@@ -16,7 +16,9 @@
  *   POST /api/web-planner/file-runs       -> create a local-file transfer run
  *   GET  /api/web-planner/file-runs       -> list file run snapshots
  *   GET  /api/web-planner/file-runs/:id   -> file run snapshot
+ *   POST /api/web-planner/file-runs/:id/retry -> retry a failed file run
  *   POST /api/web-planner/file-runs/:id/stop -> stop a file run
+ *   POST /api/web-planner/file-runs/stop-all -> stop all awaiting file runs
  *   WS   /api/web-planner/ws?token=...
  */
 
@@ -242,6 +244,17 @@ export async function handleWebPlannerRequest(req, res, url, { auth, orchestrato
       bridgeState.pendingPrompts.delete(runId);
       broadcastWebPlannerMessage({ type: "web-planner:run-state", runId, status: "stopped", round: 0 });
     }
+    return true;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/web-planner/file-runs/stop-all") {
+    if (!fileBridge) {
+      sendJson(res, 503, { ok: false, error: "file_bridge_unavailable" });
+      return true;
+    }
+    const body = await readJsonBody(req);
+    const result = fileBridge.stopAll(body?.reason || "user_stop");
+    sendJson(res, 200, result);
     return true;
   }
 

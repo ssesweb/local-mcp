@@ -50,3 +50,13 @@ test("web planner file bridge e2e: popup stop flag is mutually exclusive with po
     /--popup-stop cannot be combined with --popup-retry/
   );
 });
+
+test("web planner file bridge e2e: popup stop-all flag is mutually exclusive with other popup actions", () => {
+  const options = parseCliArgs(["--popup-stop-all"]);
+  assert.equal(options.popupStopAll, true);
+  assert.equal(parseCliArgs([]).popupStopAll, false);
+  assert.throws(
+    () => parseCliArgs(["--popup-stop-all", "--popup-stop"]),
+    /--popup-stop-all cannot be combined with other popup action flags/
+  );
+});

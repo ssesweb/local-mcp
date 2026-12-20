@@ -2254,6 +2254,7 @@ export default function App() {
   const [webPlannerFileSending, setWebPlannerFileSending] = useState(false);
   const [webPlannerFileRetrying, setWebPlannerFileRetrying] = useState(false);
   const [webPlannerFileStopping, setWebPlannerFileStopping] = useState(false);
+  const [webPlannerFileStoppingAll, setWebPlannerFileStoppingAll] = useState(false);
   const [webPlannerFileRun, setWebPlannerFileRun] = useState(null);
   const tsAutoConnectRef = useRef(false);
   const lastSyncedTsRef = useRef({ tailscaleHostname: "", tailscaleAuthKey: "" });
@@ -4925,6 +4926,37 @@ export default function App() {
       pushToast(err?.message || String(err), true);
     } finally {
       setWebPlannerFileStopping(false);
+    }
+  };
+
+  const stopAllWebPlannerFileRuns = async () => {
+    if (!api || webPlannerFileStoppingAll) return;
+    setWebPlannerFileStoppingAll(true);
+    try {
+      const res = await api.invoke("workbenchApi", {
+        method: "POST",
+        pathname: "/api/web-planner/file-runs/stop-all",
+        body: { reason: "user_stop" },
+      });
+      if (!res?.ok) {
+        pushToast(res?.error || res?.errorCode || dCopy.settings.wpFileStopAllFailedToast, true);
+        return;
+      }
+      const stopped = Array.isArray(res?.stopped) ? res.stopped.map(String) : [];
+      if (!stopped.length) {
+        pushToast(dCopy.settings.wpFileStopAllNoneToast);
+        return;
+      }
+      setWebPlannerFileRun(prev =>
+        prev && stopped.includes(String(prev.runId))
+          ? { ...prev, status: "stopped", error: "user_stop" }
+          : prev
+      );
+      pushToast(dCopy.settings.wpFileStopAllDoneToast.replace("{count}", String(stopped.length)));
+    } catch (err) {
+      pushToast(err?.message || String(err), true);
+    } finally {
+      setWebPlannerFileStoppingAll(false);
     }
   };
 
@@ -8326,6 +8358,19 @@ export default function App() {
                           {dCopy.settings.secWebPlanner}
                         </span>
                       </div>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        className="w-[128px] shrink-0 justify-center"
+                        disabled={webPlannerFileStoppingAll}
+                        onClick={() => void stopAllWebPlannerFileRuns()}
+                        data-web-planner-file-stop-all="true"
+                      >
+                        {webPlannerFileStoppingAll
+                          ? dCopy.settings.wpFileStoppingAllBtn
+                          : dCopy.settings.wpFileStopAllBtn}
+                      </Button>
                     </div>
                     <div className="flex flex-col divide-y divide-border px-4">
                       <div className="flex min-h-12 items-center justify-between gap-3 py-2">
@@ -8346,6 +8391,7 @@ export default function App() {
                           className="w-[128px] shrink-0 justify-center"
                           disabled={webPlannerPairingBusy}
                           onClick={() => void issueWebPlannerPairingCode()}
+                          data-web-planner-pair-issue="true"
                         >
                           {webPlannerPairingBusy
                             ? dCopy.settings.wpIssuingBtn

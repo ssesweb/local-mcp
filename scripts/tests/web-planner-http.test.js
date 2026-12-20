@@ -285,6 +285,10 @@ test("web planner http: file-run routes bind to the file bridge", async () => {
       calls.push(["retry", runId]);
       return { ok: true, state: { runId, status: "awaiting_reply", attempt: 2 } };
     },
+    stopAll: reason => {
+      calls.push(["stopAll", reason]);
+      return { ok: true, stopped: ["wpf-1"] };
+    },
   };
   const auth = loopbackAuth();
 
@@ -339,6 +343,17 @@ test("web planner http: file-run routes bind to the file bridge", async () => {
   assert.equal(retryRes.out.statusCode, 200);
   assert.equal(JSON.parse(retryRes.out.body).state.attempt, 2);
   assert.deepEqual(calls.at(-1), ["retry", "wpf-1"]);
+
+  const stopAllRes = makeResponse();
+  await handleWebPlannerRequest(
+    makeRequest({ method: "POST", body: { reason: "user_stop" } }),
+    stopAllRes,
+    new URL("http://localhost/api/web-planner/file-runs/stop-all"),
+    { auth, fileBridge }
+  );
+  assert.equal(stopAllRes.out.statusCode, 200);
+  assert.deepEqual(JSON.parse(stopAllRes.out.body).stopped, ["wpf-1"]);
+  assert.deepEqual(calls.at(-1), ["stopAll", "user_stop"]);
 
   const missingRes = makeResponse();
   await handleWebPlannerRequest(
