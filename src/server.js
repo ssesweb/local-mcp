@@ -29,6 +29,7 @@ import {
 } from "./bridge/web-planner/http.js";
 import { createWebPlannerOrchestrator } from "./bridge/web-planner/orchestrator.js";
 import { createWebPlannerFileBridge, FILE_BRIDGE_LIMITS } from "./bridge/web-planner/file-bridge.js";
+import { createWebPlannerMcpBridge } from "./bridge/web-planner/mcp-bridge.js";
 import { parseEngineAliasMap } from "./bridge/web-planner/executor.js";
 import { createWebPlannerToolBridge, WEB_PLANNER_TOOL_AUTH } from "./bridge/web-planner/tool-bridge.js";
 import { createWebPlannerE2EStub } from "./bridge/web-planner/e2e-stub.js";
@@ -397,6 +398,12 @@ const webPlannerFileBridge = createWebPlannerFileBridge({
   broadcast: message => broadcastWebPlannerMessage(message),
   limits: { ...FILE_BRIDGE_LIMITS, ...webPlannerFileLimitOverrides },
 });
+const webPlannerMcpBridge = createWebPlannerMcpBridge({
+  descriptorsFor: () => registry.descriptorsFor(WEB_PLANNER_TOOL_AUTH),
+  callTool: (name, args) =>
+    registry.callTool({ params: { name, arguments: args } }, WEB_PLANNER_TOOL_AUTH),
+  spillDir: path.join(config.state.artifactDir, "web-planner-mcp"),
+});
 
 const SERVER_SECURITY_HEADERS = {
   "Referrer-Policy": "no-referrer",
@@ -713,7 +720,15 @@ async function route(req, res) {
   }
 
   if (url.pathname.startsWith("/api/web-planner/")) {
-    if (await handleWebPlannerRequest(req, res, url, { auth, orchestrator: webPlannerOrchestrator, fileBridge: webPlannerFileBridge })) return;
+    if (
+      await handleWebPlannerRequest(req, res, url, {
+        auth,
+        orchestrator: webPlannerOrchestrator,
+        fileBridge: webPlannerFileBridge,
+        mcpBridge: webPlannerMcpBridge,
+      })
+    )
+      return;
   }
 
   if (url.pathname.startsWith("/__local_admin/")) {

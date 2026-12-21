@@ -346,6 +346,61 @@ async function stopAllFileRuns() {
   return { ok: true, stopped: Array.isArray(result?.stopped) ? result.stopped.map(String) : [] };
 }
 
+async function requestWebPlannerJson(pathname, init = {}) {
+  const { endpoint } = await loadSettings();
+  const cleanEndpoint = normalizeEndpoint(endpoint);
+  if (!cleanEndpoint) return { ok: false, error: "endpoint_invalid" };
+
+  let response = null;
+  try {
+    response = await fetch(`${cleanEndpoint}${pathname}`, { cache: "no-store", ...init });
+  } catch {
+    return { ok: false, error: "fetch_failed" };
+  }
+
+  let result = null;
+  try {
+    result = await response.json();
+  } catch {}
+  if (!response.ok || !result?.ok) {
+    return { ok: false, error: String(result?.error || "mcp_request_failed"), status: response.status };
+  }
+  return result;
+}
+
+async function readMcpWritePolicy() {
+  try {
+    const stored = await chrome.storage.local.get({ webPlannerMcpWrites: false });
+    return Boolean(stored.webPlannerMcpWrites);
+  } catch {
+    return false;
+  }
+}
+
+async function getMcpTools() {
+  const allowWrites = await readMcpWritePolicy();
+  return requestWebPlannerJson(`/api/web-planner/mcp/tools${allowWrites ? "?writes=1" : ""}`);
+}
+
+async function callMcpTool(name, args) {
+  const cleanName = String(name || "").trim();
+  if (!cleanName) return { ok: false, error: "tool_name_required" };
+  const cleanArgs = args === undefined || args === null ? {} : args;
+  if (typeof cleanArgs !== "object" || Array.isArray(cleanArgs)) {
+    return { ok: false, error: "arguments_must_be_object" };
+  }
+  const allowWrites = await readMcpWritePolicy();
+  return requestWebPlannerJson("/api/web-planner/mcp/call", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ name: cleanName, arguments: cleanArgs, allowWrites }),
+  });
+}
+
+async function getMcpStatus() {
+  return requestWebPlannerJson("/api/web-planner/mcp/status");
+}
+
 chrome.runtime.onConnect.addListener(port => {
   if (port.name !== PORT_NAME) return;
   ports.add(port);
@@ -436,6 +491,18 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
   if (message?.type === "web-planner:stop-all-file-runs") {
     stopAllFileRuns().then(sendResponse);
+    return true;
+  }
+  if (message?.type === "web-planner:mcp-tools") {
+    getMcpTools().then(sendResponse);
+    return true;
+  }
+  if (message?.type === "web-planner:mcp-call") {
+    callMcpTool(message.name, message.arguments).then(sendResponse);
+    return true;
+  }
+  if (message?.type === "web-planner:mcp-status") {
+    getMcpStatus().then(sendResponse);
     return true;
   }
   if (message?.type === "web-planner:inject-file-failure") {

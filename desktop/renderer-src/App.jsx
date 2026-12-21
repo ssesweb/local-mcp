@@ -2256,6 +2256,7 @@ export default function App() {
   const [webPlannerFileStopping, setWebPlannerFileStopping] = useState(false);
   const [webPlannerFileStoppingAll, setWebPlannerFileStoppingAll] = useState(false);
   const [webPlannerFileRun, setWebPlannerFileRun] = useState(null);
+  const [webPlannerMcpStatus, setWebPlannerMcpStatus] = useState(null);
   const tsAutoConnectRef = useRef(false);
   const lastSyncedTsRef = useRef({ tailscaleHostname: "", tailscaleAuthKey: "" });
   const syncTsDraftsFromSettings = (settingsObj) => {
@@ -2360,6 +2361,26 @@ export default function App() {
     })();
     return () => {
       cancelled = true;
+    };
+  }, [view]);
+
+  useEffect(() => {
+    if (view !== "settings" || !api) return undefined;
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const res = await api.invoke("workbenchApi", {
+          method: "GET",
+          pathname: "/api/web-planner/mcp/status",
+        });
+        if (!cancelled && res?.ok) setWebPlannerMcpStatus(res);
+      } catch {}
+    };
+    void load();
+    const timer = window.setInterval(load, 5000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
     };
   }, [view]);
 
@@ -8430,6 +8451,30 @@ export default function App() {
                           </span>
                         </div>
                       )}
+                      <div className="flex min-h-12 items-center justify-between gap-3 py-2">
+                        <div className="flex min-w-0 items-baseline gap-2.5">
+                          <span className="shrink-0 text-[14px] font-medium text-foreground">
+                            {dCopy.settings.wpMcpLabel}
+                          </span>
+                          <span
+                            className="truncate text-[13px] text-muted-foreground"
+                            title={dCopy.settings.wpMcpHint}
+                          >
+                            {dCopy.settings.wpMcpHint}
+                          </span>
+                        </div>
+                        <span
+                          data-web-planner-mcp-state="true"
+                          className="w-[262px] shrink-0 truncate text-right text-[13px] text-muted-foreground"
+                          title={dCopy.settings.wpMcpHint}
+                        >
+                          {webPlannerMcpStatus?.ok
+                            ? dCopy.settings.wpMcpStatusOn
+                                .replace("{tools}", String(Number(webPlannerMcpStatus.readOnlyToolCount) || 0))
+                                .replace("{total}", String(Number(webPlannerMcpStatus.totalToolCount) || 0))
+                            : dCopy.settings.wpMcpStatusOff}
+                        </span>
+                      </div>
                       <div className="flex min-h-12 items-center justify-between gap-3 py-2">
                         <div className="flex min-w-0 items-baseline gap-2.5">
                           <span className="shrink-0 text-[14px] font-medium text-foreground">

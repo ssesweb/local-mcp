@@ -11139,6 +11139,7 @@ class RuntimeManager extends EventEmitter {
       "/api/ui/rooms",
       "/api/web-planner/pair/issue",
       "/api/web-planner/status",
+      "/api/web-planner/mcp/status",
       "/api/web-planner/file-runs",
       "/api/web-planner/file-runs/stop-all",
     ]);

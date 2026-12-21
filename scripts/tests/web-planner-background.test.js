@@ -522,3 +522,120 @@ test("web planner background caches file prompts and relays file replies over th
   h.listeners.connect[0]({ ...port, postMessage: message => postedAfter.push(message) });
   assert.ok(!postedAfter.some(message => message.type === "web-planner:file-prompt"));
 });
+
+test("web planner background mcp-tools fetches the loopback catalog without writes by default", async () => {
+  const calls = [];
+  const h = createHarness({
+    storage: { webPlannerEndpoint: "http://127.0.0.1:20549", webPlannerToken: "tok-123" },
+    fetchImpl: async (url, init) => {
+      calls.push({ url: String(url), init });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, count: 1, tools: [{ name: "read_file", readOnly: true }], toolsHash: "h" }),
+      };
+    },
+  });
+  await flush();
+
+  let reply = null;
+  h.listeners.message[0]({ type: "web-planner:mcp-tools" }, {}, value => {
+    reply = value;
+  });
+  await flush();
+
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "http://127.0.0.1:20549/api/web-planner/mcp/tools");
+  assert.equal(reply.ok, true);
+  assert.equal(reply.count, 1);
+  assert.equal(reply.tools[0].name, "read_file");
+});
+
+test("web planner background mcp-tools honours the write-tool opt-in and mcp-call posts arguments", async () => {
+  const calls = [];
+  const h = createHarness({
+    storage: {
+      webPlannerEndpoint: "http://127.0.0.1:20549",
+      webPlannerToken: "tok-123",
+      webPlannerMcpWrites: true,
+    },
+    fetchImpl: async (url, init) => {
+      calls.push({ url: String(url), init });
+      return { ok: true, status: 200, json: async () => ({ ok: true, count: 2, tools: [] }) };
+    },
+  });
+  await flush();
+
+  h.listeners.message[0]({ type: "web-planner:mcp-tools" }, {}, () => {});
+  await flush();
+  assert.equal(calls[0].url, "http://127.0.0.1:20549/api/web-planner/mcp/tools?writes=1");
+
+  let reply = null;
+  h.listeners.message[0](
+    { type: "web-planner:mcp-call", name: "read_file", arguments: { path: "a.txt" } },
+    {},
+    value => {
+      reply = value;
+    }
+  );
+  await flush();
+
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].url, "http://127.0.0.1:20549/api/web-planner/mcp/call");
+  assert.equal(calls[1].init.method, "POST");
+  assert.deepEqual(JSON.parse(calls[1].init.body), {
+    name: "read_file",
+    arguments: { path: "a.txt" },
+    allowWrites: true,
+  });
+  assert.equal(reply.ok, true);
+});
+
+test("web planner background mcp-call validates input and reports HTTP errors", async () => {
+  let calls = 0;
+  const h = createHarness({
+    storage: { webPlannerEndpoint: "http://127.0.0.1:20549", webPlannerToken: "tok-123" },
+    fetchImpl: async () => {
+      calls += 1;
+      return { ok: false, status: 403, json: async () => ({ ok: false, error: "write_tool_blocked" }) };
+    },
+  });
+  await flush();
+
+  let missing = null;
+  h.listeners.message[0]({ type: "web-planner:mcp-call", name: " ", arguments: {} }, {}, value => {
+    missing = value;
+  });
+  await flush();
+  assert.equal(missing.ok, false);
+  assert.equal(missing.error, "tool_name_required");
+  assert.equal(calls, 0);
+
+  let blocked = null;
+  h.listeners.message[0]({ type: "web-planner:mcp-call", name: "write_file", arguments: {} }, {}, value => {
+    blocked = value;
+  });
+  await flush();
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.error, "write_tool_blocked");
+  assert.equal(calls, 1);
+});
+
+test("web planner background mcp-status fetches the status endpoint", async () => {
+  const calls = [];
+  const h = createHarness({
+    storage: { webPlannerEndpoint: "http://127.0.0.1:20549", webPlannerToken: "tok-123" },
+    fetchImpl: async url => {
+      calls.push(String(url));
+      return { ok: true, status: 200, json: async () => ({ ok: true, readOnlyToolCount: 9, totalToolCount: 29 }) };
+    },
+  });
+  await flush();
+  let reply = null;
+  h.listeners.message[0]({ type: "web-planner:mcp-status" }, {}, value => {
+    reply = value;
+  });
+  await flush();
+  assert.equal(calls[0], "http://127.0.0.1:20549/api/web-planner/mcp/status");
+  assert.equal(reply.readOnlyToolCount, 9);
+});

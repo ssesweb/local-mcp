@@ -1,11 +1,15 @@
-# LocalMCP Web Planner Bridge（Web AI 规划层桥接）
+# LocalMCP Web Planner Bridge（Google 搜索 AI 模式 MCP 外挂）
 
-> 状态：可运行骨架 v0.2（`feat/web-planner`）。本文记录经过 Google AI 模式
-> （Tabbit CLI）实测的协议，以及 LocalMCP 与浏览器扩展的模块边界。
+> 状态：v0.3（`feat/web-planner`）。本文记录经过 Google AI 模式（Tabbit CLI）实测的
+> 协议，以及 LocalMCP 与浏览器扩展的模块边界。
 >
-> 方向校正（2026-12-20）：本桥的**主目标**是「Google AI 模式 ⇄ 本地文件」的文件通信——
-> 网页 AI 是文件的理解/生成端，本地文件是输入与产出；「网页当 planner 指挥本地 agent」
-> 只是保留下来的可选子场景（第 1–9 节）。文件通信能力基线见第 10 节。
+> 方向校正（2026-12-20 第二轮，当前主线）：**Google 搜索 AI 模式的「MCP 外挂」**。
+> Gemini web 可以通过添加 MCP 与 LocalMCP 通信，但 Google 搜索页的 AI 模式没有 MCP
+> 入口——扩展当跳板：把 LocalMCP 现有 `tools/list` 的紧凑目录注入页面，模型输出
+> `localmcp_call` JSON → 扩展经回环 HTTP 调 LocalMCP `tools/call` → 结果回注 →
+> 最终回答；顺带处理页面输入（30,000 字 textarea / 10 个附件）与输出（工具结果
+> 截断后落盘）限制。LocalMCP 是唯一能力源，不再另建文件上下文引擎（第 12 节）。
+> 第 1–9 节 planner orchestrator 与第 10–11 节文件桥保留为可选/手动批量能力。
 
 ## 1. 定位
 
@@ -87,10 +91,11 @@ src/bridge/web-planner/
   tool-bridge.js  # delegate 动作 → 真实 agent_dispatch / agent_result 工具调用
   delegate-watcher.js # 轮询 agent_result → completeDelegate → 下一轮 prompt
   e2e-stub.js     # 仅 LOCALMCP_WEB_PLANNER_E2E_STUB=1 的确定性 agent_dispatch 桩
+  mcp-bridge.js   # MCP 外挂：tools/list 紧凑目录 + callTool 归一化 + 截断落盘
 extension/
   manifest.json                     # MV3，仅 google search / veil.goog / loopback
   src/background.js                 # pair/redeem 兑换、token 存储、回环 WebSocket 与状态广播
-  src/content/google-ai-mode.js     # DOM 助手（找输入框 / 发送按钮）
+  src/content/google-ai-mode.js     # DOM 助手 + MCP 外挂拦截 / 轮次循环
   src/popup.html + src/popup.js     # 配对输入、连接状态与文件桥入口
 desktop/renderer-src/App.jsx        # 设置页 [ 05 // WEB PLANNER ]：配对码 + 文件桥入口
 desktop/runtime-manager.cjs         # workbenchApi 放行 /api/web-planner/pair/issue、/status 与 /file-runs
@@ -104,6 +109,9 @@ desktop/runtime-manager.cjs         # workbenchApi 放行 /api/web-planner/pair/
 | `POST /api/web-planner/pair/redeem` | 扩展 popup 用 `{ code }` 换 256-bit token |
 | `GET /api/web-planner/pair/verify?token=…` | 校验 token 是否有效 |
 | `GET /api/web-planner/status` | `{ protocol, connections }` 状态 |
+| `GET /api/web-planner/mcp/tools` | MCP 外挂的紧凑工具目录（默认只读，`?writes=1` 含写） |
+| `POST /api/web-planner/mcp/call` | `{ name, arguments }` → `registry.callTool` 结果（截断/落盘） |
+| `GET /api/web-planner/mcp/status` | MCP 外挂工具计数与调用统计 |
 | `WS /api/web-planner/ws?token=…` | 扩展回环 WebSocket（hello / ping-pong） |
 | `POST /api/web-planner/runs` | 新建运行并返回首轮 prompt（`{ goal, maxRounds? }`） |
 | `GET /api/web-planner/runs` / `GET …/runs/:id` | 运行快照（含 `roundBudget` / `activeTaskId`） |
@@ -174,6 +182,9 @@ executing --delegate_result--> awaiting_plan
 - ~~文件桥失败任务的重试按钮接入设置页与弹窗~~（已完成：见第 11.8 节）。
 - ~~文件桥等待中任务的停止按钮接入设置页与弹窗~~（已完成：见第 11.9 节）。
 - ~~文件桥停止全部按钮接入设置页与弹窗~~（已完成：见第 11.10 节）。
+- ~~Google 搜索 AI 模式 MCP 外挂：tools/list 目录注入 → localmcp_call → tools/call → 结果回注~~（已完成：见第 12 节）。
+- ~~MCP 外挂输入/输出限制处理（30,000 字、轮次预算、截断落盘）~~（已完成：见第 12.3 节）。
+- ~~MCP 外挂 popup 开关/状态与 background 消息~~（已完成：见第 12.4 节）。
 
 ## 7. Tabbit CLI 全链路 E2E
 
@@ -413,3 +424,82 @@ popup 发起文件任务 → 第 1 次失败后 `#retryFile` 出现并点击 →
 `data-web-planner-file-stop-all` 出现并点击 → `workbenchApi` 走 stop-all 路由 → 状态 `stopped`。
 实测 popup 停止全部 E2E `ok=true`，约 8 秒，`attempt=1`，`status=stopped`；
 设置页停止全部 E2E `ok=true`，约 9 秒，`attempt=1`，`status=stopped`。
+
+## 12. Google 搜索 AI 模式 MCP 外挂（v0.3，当前主线）
+
+### 12.1 定位与闭环
+
+Gemini web 有原生 MCP 入口，Google 搜索页的 AI 模式没有。扩展作为「外挂」补齐这一层：
+
+1. 用户在 Google 搜索 AI 模式页面正常输入问题并点「发送」/ 回车；
+2. content script 拦截（只在 `webPlannerMcpEnabled=true` 且 WebSocket 已连接时），
+   经 background 调 `GET /api/web-planner/mcp/tools` 拿到 LocalMCP 的**紧凑工具目录**；
+3. 把目录 + 调用约定 + 用户问题拼成首轮提示词写入 textarea 发送；
+4. 若页面回答是 `{"localmcp_call":{"name":"…","arguments":{…}}}`（也接受
+   `method:"tools/call"` 的 JSON-RPC 形态），扩展调 `POST /api/web-planner/mcp/call`
+   ——服务端直接走 `registry.callTool(..., WEB_PLANNER_TOOL_AUTH)`，与 `/mcp`
+   共用同一套 AJV schema 校验、能力门禁与审计；
+5. 把工具结果回注为下一条提示词，循环直到模型给出普通文本回答（或轮次预算耗尽）。
+
+能力全部来自 LocalMCP 既有 29 个工具（`read_file` / `search_files` /
+`list_directory` / `computer_status` …）；本桥不实现任何文件搜索或文件上下文逻辑。
+
+### 12.2 HTTP 路由（仅回环 + `chrome-extension://` Origin）
+
+| 路由 | 说明 |
+| --- | --- |
+| `GET /api/web-planner/mcp/tools?writes=1` | 紧凑目录：`{ ok, protocol:"web-planner-mcp/1", count, totalCount, readOnlyCount, toolsHash, tools:[{name,description,readOnly,params:[{name,type,required}]}] }`。默认只返回 `annotations.readOnlyHint===true` 的只读工具，`writes=1` 才含写工具 |
+| `POST /api/web-planner/mcp/call` | body `{ name, arguments, allowWrites? }` → `{ ok, result:{ name, isError, text, chars, shownChars, truncated, spillPath, durationMs } }`。`write_tool_blocked` 403，`unknown_tool` 404 |
+| `GET /api/web-planner/mcp/status` | `{ protocol, totalToolCount, readOnlyToolCount, maxResultChars, stats:{calls,errors,blocked,lastCall}, connections }` |
+
+- 目录为每个工具裁到 `description <=160` 字、参数为 `name:type`（`*` 必填），
+  29 个工具约 3–4k 字（完整 JSON Schema 是 15.4k）。
+- `POST /api/web-planner/mcp/call` 的 body 上限放宽到 2 MiB（写工具参数需要）。
+- 策略：默认只挂只读工具（实测 9/29）；popup 勾选「允许写操作工具」
+  （`webPlannerMcpWrites=true`）才放开写/执行类工具，否则 403 `write_tool_blocked`。
+
+### 12.3 输入 / 输出限制处理（第 10 节基线）
+
+| 限制 | 处理 |
+| --- | --- |
+| textarea 30,000 字硬上限 | 首轮 prompt 拼目录 + 约定 + 问题，超过 30,000 字时把问题全文用 `DataTransfer + File` 作 `localmcp-question.txt` 附件，正文留 800 字摘要；还超时把工具目录也放进 `localmcp-tools.txt` 附件（附件 ≤10 个、≈1.59M 字） |
+| 会话记忆约 3 条追问 | `MCP_MAX_TOOL_ROUNDS=3`（最多 3 次工具调用、4 次发送）；最后一条结果提示「直接最终回答，不要再调用工具」；每条提示词都带用户原问题摘要，不依赖长记忆 |
+| 工具结果过大 | `maxResultChars=12000`：截断文本附 `[LocalMCP] 工具结果共 N 字…`；全文写 `artifactDir/web-planner-mcp/wp-mcp-*.txt` 并给出 `spillPath`，模型可 `read_file` 分段读 |
+| 页面拒答 / 超时 | `waitForMcpAnswer` 识别「似乎无法针对此搜索生成回答」→ `refused`；超时 → `timeout` |
+| 页面状态条 | 右下 `data-lmcp-mcp-bar` 显示工具数与轮次，`data-lmcp-mcp-stop` 停止（设置 `aborted`，不再续轮） |
+
+### 12.4 扩展侧
+
+- popup：`#mcpEnabled`（`chrome.storage.local.webPlannerMcpEnabled`，默认 false）、
+  `#mcpWrites`（`webPlannerMcpWrites`）、`#mcpStatus`（经 background
+  `web-planner:mcp-status` 显示 `已挂载 N 个只读工具（共 29 个）`）、`#mcpRefresh`。
+- background：新增 `web-planner:mcp-tools` / `web-planner:mcp-call` /
+  `web-planner:mcp-status` 三个消息，内部 fetch 上述回环路由；
+  `webPlannerMcpWrites` 决定 `?writes=1` 与 `allowWrites`。
+- content script：`chrome.storage.onChanged` 联动开关；`document` capture 阶段
+  拦截「发送」按钮 click 与 textarea Enter（`isTrusted===false` 与
+  `internalSendDepth>0` 的合成事件放行）；未开启或 WS 未连接时完全不拦截页面原始行为。
+- 解析：`parseMcpToolCall` 扫描文本中平衡花括号 JSON 候选，接受
+  `localmcp_call` / `mcp_call` / `localmcp_calls[0]` / JSON-RPC `tools/call` /
+  目录内工具的裸 `{name,arguments}`，其余一律当普通回答；Windows 路径里的单反斜杠
+  会先修复为合法 JSON 转义再解析。
+- 设置页 `[ 05 // WEB PLANNER ]` 新增 `data-web-planner-mcp-state` 只读状态行，
+  每 5 秒 GET `/api/web-planner/mcp/status`（`desktop/runtime-manager.cjs` 白名单放行）。
+
+### 12.5 与旧能力的关系
+
+第 1–9 节 orchestrator 与第 10–11 节文件桥仍可用（手动批量场景：文件切片上传 →
+回复全文落盘），但不再作为 MCP 外挂主链路的一部分。
+
+### 12.6 测试
+
+- `scripts/tests/web-planner-mcp-bridge.test.js`：目录压缩、只读/写策略、
+  `callTool` 归一化、截断落盘、HTTP 路由（403/404/503）。
+- `scripts/tests/web-planner-content-mcp.test.js`：prompt 预算/附件、
+  `localmcp_call` 解析、`runMcpTurn` 两轮闭环、轮次预算、点击拦截、
+  `stopMcpTurn`。
+- `scripts/web-planner-mcp-e2e.mjs`（`npm run e2e:web-planner:mcp`）：真 Tabbit Browser
+  临时 profile → 加载扩展 → popup 配对 → 勾选 MCP 外挂 → 打开 Google AI 模式 →
+  CDP `Input.dispatchMouseEvent` 做**真实点击** → 拦截 → 注入目录 → `read_file` 工具调用
+  → 结果回注 → 回答包含 `MCP-NEEDLE-7788`。实测 `ok=true`、约 14 秒、1 轮工具调用、
+  `stats.calls=1`。

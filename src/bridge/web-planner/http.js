@@ -6,6 +6,9 @@
  *   POST /api/web-planner/pair/redeem   -> { ok, token, expiresInMs }   body: { code }
  *   GET  /api/web-planner/pair/verify?token=... -> { ok, valid }
  *   GET  /api/web-planner/status        -> { ok, protocol, connections }
+ *   GET  /api/web-planner/mcp/tools     -> compact LocalMCP tool catalog for page injection
+ *   POST /api/web-planner/mcp/call      -> { name, arguments } -> registry.callTool(...)
+ *   GET  /api/web-planner/mcp/status    -> tool counts + bridge stats
  *   POST /api/web-planner/runs          -> create a run + first planner prompt
  *   GET  /api/web-planner/runs          -> list run snapshots
  *   GET  /api/web-planner/runs/:id      -> run snapshot
@@ -29,6 +32,7 @@ import { createPairingStore, PAIR_CODE_TTL_MS, PAIR_TOKEN_TTL_MS } from "./pairi
 
 const WEB_PLANNER_PREFIX = "/api/web-planner/";
 const MAX_JSON_BODY_BYTES = 8 * 1024;
+const MAX_MCP_CALL_BODY_BYTES = 2 * 1024 * 1024;
 
 let bridgeState = createBridgeState();
 
@@ -96,7 +100,7 @@ function isLoopbackOnly(req, auth) {
   return !auth?.hasCrossSiteWebOrigin?.(req);
 }
 
-function readJsonBody(req) {
+function readJsonBody(req, maxBytes = MAX_JSON_BODY_BYTES) {
   return new Promise(resolve => {
     const chunks = [];
     let size = 0;
@@ -105,7 +109,7 @@ function readJsonBody(req) {
     req.on("data", chunk => {
       if (finished) return;
       size += chunk.length;
-      if (size > MAX_JSON_BODY_BYTES) {
+      if (size > maxBytes) {
         finished = true;
         resolve(null);
         return;
@@ -175,7 +179,7 @@ function rejectUpgrade(socket, statusLine) {
 /**
  * Handle /api/web-planner/* HTTP requests. Returns true when handled.
  */
-export async function handleWebPlannerRequest(req, res, url, { auth, orchestrator, fileBridge } = {}) {
+export async function handleWebPlannerRequest(req, res, url, { auth, orchestrator, fileBridge, mcpBridge } = {}) {
   if (!url.pathname.startsWith(WEB_PLANNER_PREFIX)) return false;
 
   if (!isLoopbackOnly(req, auth)) {
@@ -227,6 +231,57 @@ export async function handleWebPlannerRequest(req, res, url, { auth, orchestrato
       protocol: PLANNER_PROTOCOL_VERSION,
       connections: bridgeState.sockets.size,
     });
+    return true;
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/web-planner/mcp/tools") {
+    if (!mcpBridge) {
+      sendJson(res, 503, { ok: false, error: "mcp_bridge_unavailable" });
+      return true;
+    }
+    const includeWrites = url.searchParams.get("writes") === "1";
+    sendJson(res, 200, mcpBridge.listTools({ includeWrites }));
+    return true;
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/web-planner/mcp/status") {
+    if (!mcpBridge) {
+      sendJson(res, 503, { ok: false, error: "mcp_bridge_unavailable" });
+      return true;
+    }
+    sendJson(res, 200, { ...mcpBridge.status(), connections: bridgeState.sockets.size });
+    return true;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/web-planner/mcp/call") {
+    if (!mcpBridge) {
+      sendJson(res, 503, { ok: false, error: "mcp_bridge_unavailable" });
+      return true;
+    }
+    const body = await readJsonBody(req, MAX_MCP_CALL_BODY_BYTES);
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      sendJson(res, 400, { ok: false, error: "invalid_json" });
+      return true;
+    }
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    if (!name) {
+      sendJson(res, 400, { ok: false, error: "tool_name_required" });
+      return true;
+    }
+    const args = body.arguments !== undefined ? body.arguments : body.args !== undefined ? body.args : {};
+    if (args === null || typeof args !== "object" || Array.isArray(args)) {
+      sendJson(res, 400, { ok: false, error: "arguments_must_be_object" });
+      return true;
+    }
+    const allowWrites = body.allowWrites === true || url.searchParams.get("writes") === "1";
+    const result = await mcpBridge.callTool(name, args, { allowWrites });
+    if (result?.error === "write_tool_blocked") {
+      sendJson(res, 403, result);
+    } else if (result?.error === "unknown_tool") {
+      sendJson(res, 404, result);
+    } else {
+      sendJson(res, result?.ok ? 200 : 400, result);
+    }
     return true;
   }
 

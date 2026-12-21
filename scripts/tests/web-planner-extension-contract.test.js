@@ -100,3 +100,31 @@ test("web planner extension popup exposes the local file bridge entry", () => {
   assert.match(background, /\/api\/web-planner\/file-runs\/\$\{encodeURIComponent\(cleanRunId\)\}\/\$\{action\}/);
   assert.match(background, /\/api\/web-planner\/file-runs\/stop-all/);
 });
+
+test("web planner extension popup exposes the Google AI Mode MCP plug-in toggle", () => {
+  const popupHtml = readFileSync(path.join(extensionDir, "src", "popup.html"), "utf8");
+  const popupSource = readFileSync(path.join(extensionDir, "src", "popup.js"), "utf8");
+  const background = readFileSync(path.join(extensionDir, "src", "background.js"), "utf8");
+  const content = readFileSync(path.join(extensionDir, "src", "content", "google-ai-mode.js"), "utf8");
+
+  assert.match(popupHtml, /id="mcpEnabled"/);
+  assert.match(popupHtml, /id="mcpWrites"/);
+  assert.match(popupHtml, /id="mcpStatus"/);
+  assert.match(popupHtml, /id="mcpRefresh"/);
+  assert.match(popupSource, /webPlannerMcpEnabled/);
+  assert.match(popupSource, /webPlannerMcpWrites/);
+  assert.match(popupSource, /web-planner:mcp-status/);
+
+  assert.match(background, /\/api\/web-planner\/mcp\/tools/);
+  assert.match(background, /\/api\/web-planner\/mcp\/call/);
+  assert.match(background, /\/api\/web-planner\/mcp\/status/);
+  assert.match(background, /web-planner:mcp-tools/);
+  assert.match(background, /web-planner:mcp-call/);
+
+  assert.match(content, /localmcp_call/);
+  assert.match(content, /web-planner:mcp-tools/);
+  assert.match(content, /web-planner:mcp-call/);
+  assert.match(content, /MCP_MAX_TOOL_ROUNDS/);
+  assert.match(content, /MCP_MAX_PROMPT_CHARS/);
+  assert.match(content, /data-lmcp-mcp-bar/);
+});

@@ -23,11 +23,11 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DEFAULT_PROMPT = "请阅读附件并回答：包含 NEEDLE 的那一行里 secret 的值是什么？只输出该值。";
 const NEEDLE_SECRET = "ZEBRA-FILE-BRIDGE-1";
 
-function delay(ms) {
+export function delay(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-function ensure(condition, message) {
+export function ensure(condition, message) {
   if (!condition) throw new Error(message);
 }
 
@@ -150,7 +150,7 @@ export function helpText() {
   ].join("\n");
 }
 
-async function findFreePort() {
+export async function findFreePort() {
   return new Promise((resolve, reject) => {
     const server = net.createServer();
     server.once("error", reject);
@@ -162,7 +162,7 @@ async function findFreePort() {
   });
 }
 
-async function requestJson(origin, method, pathname, body) {
+export async function requestJson(origin, method, pathname, body) {
   const init = { method, signal: AbortSignal.timeout(30000) };
   if (body !== undefined) {
     init.headers = { "content-type": "application/json" };
@@ -177,7 +177,7 @@ async function requestJson(origin, method, pathname, body) {
   return { status: response.status, data, text };
 }
 
-function startLocalServer({ port, runtimeDir, secretKey, maxReplyChars = 0, maxAttempts = 0 }) {
+export function startLocalServer({ port, runtimeDir, secretKey, maxReplyChars = 0, maxAttempts = 0 }) {
   const env = {
     ...process.env,
     PORT: String(port),
@@ -211,7 +211,7 @@ function startLocalServer({ port, runtimeDir, secretKey, maxReplyChars = 0, maxA
   return { child, log };
 }
 
-async function waitForHealth(origin, server, timeoutMs = 30000) {
+export async function waitForHealth(origin, server, timeoutMs = 30000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (server.child.exitCode !== null) {
@@ -226,7 +226,7 @@ async function waitForHealth(origin, server, timeoutMs = 30000) {
   throw new Error(`server did not become healthy: ${server.log.stderr.slice(-1000)}`);
 }
 
-function resolveBrowserPath(explicitPath) {
+export function resolveBrowserPath(explicitPath) {
   const candidates = [];
   if (explicitPath) candidates.push(explicitPath);
   if (process.env.TABBIT_BROWSER_PATH) candidates.push(process.env.TABBIT_BROWSER_PATH);
@@ -248,7 +248,7 @@ function resolveBrowserPath(explicitPath) {
   throw new Error("Tabbit Browser not found. Pass --browser <path> or set TABBIT_BROWSER_PATH.");
 }
 
-function launchBrowser({ browserPath, profileDir, cdpPort, extensionDir }) {
+export function launchBrowser({ browserPath, profileDir, cdpPort, extensionDir }) {
   const child = spawn(
     browserPath,
     [
@@ -265,7 +265,7 @@ function launchBrowser({ browserPath, profileDir, cdpPort, extensionDir }) {
   return child;
 }
 
-async function waitForCdp(cdpPort, child, timeoutMs = 30000) {
+export async function waitForCdp(cdpPort, child, timeoutMs = 30000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (child && child.exitCode !== null) throw new Error(`browser exited early (${child.exitCode})`);
@@ -278,12 +278,12 @@ async function waitForCdp(cdpPort, child, timeoutMs = 30000) {
   throw new Error("browser CDP endpoint did not become ready");
 }
 
-async function listTargets(cdpPort) {
+export async function listTargets(cdpPort) {
   const response = await fetch(`http://127.0.0.1:${cdpPort}/json`, { signal: AbortSignal.timeout(3000) });
   return response.json();
 }
 
-async function waitForExtensionId(cdpPort, timeoutMs = 30000) {
+export async function waitForExtensionId(cdpPort, timeoutMs = 30000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
@@ -298,7 +298,7 @@ async function waitForExtensionId(cdpPort, timeoutMs = 30000) {
   throw new Error("extension service worker target not found");
 }
 
-async function newPageTarget(cdpPort, url) {
+export async function newPageTarget(cdpPort, url) {
   const response = await fetch(`http://127.0.0.1:${cdpPort}/json/new?${encodeURIComponent(url)}`, {
     method: "PUT",
     signal: AbortSignal.timeout(10000),
@@ -307,7 +307,7 @@ async function newPageTarget(cdpPort, url) {
   return response.json();
 }
 
-async function openCdpSession(wsUrl) {
+export async function openCdpSession(wsUrl) {
   const ws = new WebSocket(wsUrl);
   await new Promise((resolve, reject) => {
     ws.addEventListener("open", resolve, { once: true });
@@ -358,7 +358,7 @@ async function openCdpSession(wsUrl) {
   };
 }
 
-async function cdpEval(session, expression) {
+export async function cdpEval(session, expression) {
   const result = await session.send("Runtime.evaluate", {
     expression,
     awaitPromise: true,
@@ -370,7 +370,7 @@ async function cdpEval(session, expression) {
   return result.result ? result.result.value : undefined;
 }
 
-async function waitForCondition(check, timeoutMs, intervalMs = 300) {
+export async function waitForCondition(check, timeoutMs, intervalMs = 300) {
   const deadline = Date.now() + timeoutMs;
   let last = null;
   while (Date.now() < deadline) {

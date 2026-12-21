@@ -3298,6 +3298,14 @@ const ZH_COPY = Object.freeze({
       secFrp: "自定义 FRP 通道",
       secExtensions: "Tailscale 固定域名",
       secWebPlanner: "网页 AI 规划桥接",
+
+      wpMcpLabel: "Google AI 模式 MCP 外挂",
+
+      wpMcpHint: "在浏览器扩展弹窗开启后，Google 搜索 AI 模式可直接调用 LocalMCP 工具。",
+
+      wpMcpStatusOn: "已挂载 {tools} 个只读工具（共 {total} 个）",
+
+      wpMcpStatusOff: "请在扩展弹窗中开启",
       wpPairLabel: "浏览器扩展配对",
       wpPairHint: "在浏览器扩展中填入 6 位配对码，5 分钟内有效。",
       wpIssueBtn: "生成配对码",
@@ -5711,6 +5719,14 @@ const ZH_HANT_COPY = Object.freeze({
       secFrp: "自訂 FRP 通道",
       secExtensions: "Tailscale 固定網域",
       secWebPlanner: "網頁 AI 規劃橋接",
+
+      wpMcpLabel: "Google AI 模式 MCP 外掛",
+
+      wpMcpHint: "在瀏覽器擴充功能彈窗開啟後，Google 搜尋 AI 模式可直接呼叫 LocalMCP 工具。",
+
+      wpMcpStatusOn: "已掛載 {tools} 個唯讀工具（共 {total} 個）",
+
+      wpMcpStatusOff: "請在擴充功能彈窗中開啟",
       wpPairLabel: "瀏覽器擴充功能配對",
       wpPairHint: "在瀏覽器擴充功能中填入 6 位數配對碼，5 分鐘內有效。",
       wpIssueBtn: "產生配對碼",
@@ -8124,6 +8140,14 @@ const EN_COPY = Object.freeze({
       secFrp: "Custom FRP Tunnel",
       secExtensions: "Tailscale Fixed URL",
       secWebPlanner: "Web AI Planner Bridge",
+
+      wpMcpLabel: "Google AI Mode MCP plug-in",
+
+      wpMcpHint: "After enabling it in the extension popup, Google Search AI Mode can call LocalMCP tools directly.",
+
+      wpMcpStatusOn: "{tools} read-only tools mounted ({total} total)",
+
+      wpMcpStatusOff: "Enable it in the extension popup",
       wpPairLabel: "Browser extension pairing",
       wpPairHint: "Enter this 6-digit code in the browser extension. Valid for 5 minutes.",
       wpIssueBtn: "Generate code",
@@ -10542,6 +10566,14 @@ const JA_COPY = Object.freeze({
       secFrp: "カスタム FRP トンネル",
       secExtensions: "Tailscale 固定URL",
       secWebPlanner: "Web AI プランナーブリッジ",
+
+      wpMcpLabel: "Google AI モード MCP プラグイン",
+
+      wpMcpHint: "拡張機能のポップアップで有効にすると、Google 検索 AI モードから LocalMCP ツールを直接呼び出せます。",
+
+      wpMcpStatusOn: "読み取り専用ツール {tools} 個をマウント中（全 {total} 個）",
+
+      wpMcpStatusOff: "拡張機能のポップアップで有効にしてください",
       wpPairLabel: "ブラウザ拡張機能のペアリング",
       wpPairHint: "ブラウザ拡張機能にこの 6 桁コードを入力してください。有効期限は 5 分です。",
       wpIssueBtn: "コードを発行",
@@ -12955,6 +12987,14 @@ const ES_COPY = Object.freeze({
       secFrp: "Túnel FRP propio",
       secExtensions: "URL fija Tailscale",
       secWebPlanner: "Puente de planificación Web AI",
+
+      wpMcpLabel: "Complemento MCP de Google AI Mode",
+
+      wpMcpHint: "Al activarlo en el popup de la extensión, la Búsqueda de Google con IA puede llamar directamente a las herramientas de LocalMCP.",
+
+      wpMcpStatusOn: "{tools} herramientas de solo lectura montadas (de {total})",
+
+      wpMcpStatusOff: "Actívalo en el popup de la extensión",
       wpPairLabel: "Emparejar la extensión del navegador",
       wpPairHint: "Escribe este código de 6 dígitos en la extensión del navegador. Válido durante 5 minutos.",
       wpIssueBtn: "Generar código",
@@ -15368,6 +15408,14 @@ const KO_COPY = Object.freeze({
       secFrp: "사용자 FRP 터널",
       secExtensions: "Tailscale 고정 URL",
       secWebPlanner: "웹 AI 플래너 브리지",
+
+      wpMcpLabel: "Google AI 모드 MCP 플러그인",
+
+      wpMcpHint: "확장 프로그램 팝업에서 활성화하면 Google 검색 AI 모드가 LocalMCP 도구를 직접 호출할 수 있습니다.",
+
+      wpMcpStatusOn: "읽기 전용 도구 {tools}개 마운트됨(전체 {total}개)",
+
+      wpMcpStatusOff: "확장 프로그램 팝업에서 활성화하세요",
       wpPairLabel: "브라우저 확장 프로그램 페어링",
       wpPairHint: "브라우저 확장 프로그램에 이 6자리 코드를 입력하세요. 5분간 유효합니다.",
       wpIssueBtn: "코드 생성",
@@ -17781,6 +17829,14 @@ const FR_COPY = Object.freeze({
       secFrp: "Tunnel FRP perso",
       secExtensions: "URL fixe Tailscale",
       secWebPlanner: "Pont planificateur Web AI",
+
+      wpMcpLabel: "Module MCP Google AI Mode",
+
+      wpMcpHint: "Après l'activer dans le popup de l'extension, le mode IA de Google Search peut appeler directement les outils LocalMCP.",
+
+      wpMcpStatusOn: "{tools} outils en lecture seule montés (sur {total})",
+
+      wpMcpStatusOff: "Activez-le dans le popup de l'extension",
       wpPairLabel: "Association de l’extension navigateur",
       wpPairHint: "Saisissez ce code à 6 chiffres dans l’extension du navigateur. Valable 5 minutes.",
       wpIssueBtn: "Générer un code",
@@ -20194,6 +20250,14 @@ const DE_COPY = Object.freeze({
       secFrp: "Eigenes FRP",
       secExtensions: "Tailscale-URL",
       secWebPlanner: "Web-AI-Planer-Brücke",
+
+      wpMcpLabel: "Google AI Mode MCP-Erweiterung",
+
+      wpMcpHint: "Nach dem Aktivieren im Erweiterungs-Popup kann die Google Suche im AI-Modus LocalMCP-Tools direkt aufrufen.",
+
+      wpMcpStatusOn: "{tools} schreibgeschützte Tools eingebunden (von {total})",
+
+      wpMcpStatusOff: "Im Erweiterungs-Popup aktivieren",
       wpPairLabel: "Browser-Erweiterung koppeln",
       wpPairHint: "Gib diesen 6-stelligen Code in der Browser-Erweiterung ein. 5 Minuten gültig.",
       wpIssueBtn: "Code erzeugen",
@@ -22607,6 +22671,14 @@ const PT_COPY = Object.freeze({
       secFrp: "Túnel FRP próprio",
       secExtensions: "URL fixa Tailscale",
       secWebPlanner: "Ponte de planejamento Web AI",
+
+      wpMcpLabel: "Plug-in MCP do Google AI Mode",
+
+      wpMcpHint: "Depois de ativá-lo no popup da extensão, o Modo IA da Pesquisa Google pode chamar diretamente as ferramentas do LocalMCP.",
+
+      wpMcpStatusOn: "{tools} ferramentas somente leitura montadas (de {total})",
+
+      wpMcpStatusOff: "Ative no popup da extensão",
       wpPairLabel: "Emparelhar extensão do navegador",
       wpPairHint: "Digite este código de 6 dígitos na extensão do navegador. Válido por 5 minutos.",
       wpIssueBtn: "Gerar código",

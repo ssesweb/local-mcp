@@ -15,6 +15,10 @@ const fileStatusNode = document.getElementById("fileStatus");
 const stopFileButton = document.getElementById("stopFile");
 const retryFileButton = document.getElementById("retryFile");
 const stopAllFileButton = document.getElementById("stopAllFile");
+const mcpEnabledInput = document.getElementById("mcpEnabled");
+const mcpWritesInput = document.getElementById("mcpWrites");
+const mcpStatusNode = document.getElementById("mcpStatus");
+const mcpRefreshButton = document.getElementById("mcpRefresh");
 let currentFileRunId = "";
 let currentFileRunStatus = "";
 const awaitingFileRunIds = new Set();
@@ -44,6 +48,58 @@ function setRunStatus(text) {
 
 function setFileStatus(text) {
   fileStatusNode.textContent = text;
+}
+
+function setMcpStatus(text) {
+  if (mcpStatusNode) mcpStatusNode.textContent = text;
+}
+
+async function refreshMcpStatus() {
+  if (!mcpEnabledInput?.checked) {
+    setMcpStatus("未开启");
+    return;
+  }
+  try {
+    const result = await chrome.runtime.sendMessage({ type: "web-planner:mcp-status" });
+    if (!result?.ok) {
+      setMcpStatus(`未连接 LocalMCP：${result?.error || "unknown"}`);
+      return;
+    }
+    setMcpStatus(
+      `已挂载 ${Number(result.readOnlyToolCount) || 0} 个只读工具（共 ${Number(result.totalToolCount) || 0} 个）`
+    );
+  } catch (error) {
+    setMcpStatus(`读取状态失败：${error?.message || error}`);
+  }
+}
+
+async function loadMcpSettings() {
+  try {
+    const stored = await chrome.storage.local.get({
+      webPlannerMcpEnabled: false,
+      webPlannerMcpWrites: false,
+    });
+    if (mcpEnabledInput) mcpEnabledInput.checked = Boolean(stored.webPlannerMcpEnabled);
+    if (mcpWritesInput) mcpWritesInput.checked = Boolean(stored.webPlannerMcpWrites);
+    await refreshMcpStatus();
+  } catch {}
+}
+
+if (mcpEnabledInput) {
+  mcpEnabledInput.addEventListener("change", async () => {
+    await chrome.storage.local.set({ webPlannerMcpEnabled: Boolean(mcpEnabledInput.checked) });
+    setMcpStatus(mcpEnabledInput.checked ? "已开启，正在读取工具清单…" : "未开启");
+    await refreshMcpStatus();
+  });
+}
+if (mcpWritesInput) {
+  mcpWritesInput.addEventListener("change", async () => {
+    await chrome.storage.local.set({ webPlannerMcpWrites: Boolean(mcpWritesInput.checked) });
+    await refreshMcpStatus();
+  });
+}
+if (mcpRefreshButton) {
+  mcpRefreshButton.addEventListener("click", () => void refreshMcpStatus());
 }
 
 function applyFileRunState(state) {
@@ -309,3 +365,4 @@ loadSettings().then(async () => {
     if (state) applyState(state);
   } catch {}
 });
+void loadMcpSettings();

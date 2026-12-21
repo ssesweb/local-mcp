@@ -49,6 +49,10 @@ const WEB_PLANNER_COPY_KEYS = [
   "wpFileStatusStopped",
   "wpFileSendFailedToast",
   "wpFileFieldsRequiredToast",
+  "wpMcpLabel",
+  "wpMcpHint",
+  "wpMcpStatusOn",
+  "wpMcpStatusOff",
 ];
 
 test("web planner settings copy exists in all 9 locales", () => {
@@ -66,6 +70,8 @@ test("web planner settings copy exists in all 9 locales", () => {
     assert.ok(settings.wpFileStatusTruncated.includes("{raw}"), `${locale}.wpFileStatusTruncated`);
     assert.ok(settings.wpFileStatusFailed.includes("{error}"), `${locale}.wpFileStatusFailed`);
     assert.ok(settings.wpFileStopAllDoneToast.includes("{count}"), `${locale}.wpFileStopAllDoneToast`);
+    assert.ok(settings.wpMcpStatusOn.includes("{tools}"), `${locale}.wpMcpStatusOn`);
+    assert.ok(settings.wpMcpStatusOn.includes("{total}"), `${locale}.wpMcpStatusOn`);
   }
 });
 
@@ -162,4 +168,15 @@ test("web planner settings panel exposes the local file bridge entry", async () 
     runtimeSrc.includes('"/api/web-planner/file-runs/stop-all"'),
     "workbenchApiRequest should allow the file-run stop-all path"
   );
+});
+
+test("web planner settings panel exposes the Google AI Mode MCP plug-in status row", async () => {
+  const appSrc = await readFile(path.join(ROOT, "desktop", "renderer-src", "App.jsx"), "utf8");
+  assert.match(appSrc, /data-web-planner-mcp-state="true"/);
+  assert.match(appSrc, /\/api\/web-planner\/mcp\/status/);
+  assert.match(appSrc, /dCopy\.settings\.wpMcpStatusOn/);
+  assert.match(appSrc, /dCopy\.settings\.wpMcpStatusOff/);
+
+  const runtimeSrc = await readFile(path.join(ROOT, "desktop", "runtime-manager.cjs"), "utf8");
+  assert.match(runtimeSrc, /"\/api\/web-planner\/mcp\/status"/);
 });
