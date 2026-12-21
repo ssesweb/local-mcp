@@ -332,6 +332,7 @@ ${MESH_MANAGED_MARKER}
 1. **动态探测引擎、项目、会话与实时能力 / 全文检索历史会话**：
    - 列出与筛选：\`${cmd} list [--query "<关键词>"] [--engine <name>] [--project <name|path>] [--limit <n>]\` 或 \`${cmd} projects\`
    - 快捷全文搜历史会话（返回命中片段 \`matchSnippet\` 与轮次 \`matchSeq\`）：\`${cmd} search "<关键词>" [--engine <name>] [--project <name|path>] [--limit <n>]\`
+   - 快速读取单条会话干净历史（支持 \`<engine>:<sessionId>\`、UUID/前缀或 \`localmcp://\` / \`/remote/chat/...\` 深链；不建议手翻磁盘原始 \`.jsonl\`）：\`${cmd} read <SESSION_OR_URL> [--engine <name>] [--limit <n>] [--before <seq>]\`
 2. **新建/纳管项目并写入各智能体侧边栏**：
    - 新建项目（自动 \`git init\` 并跨引擎注册）：\`${cmd} projects create <name-or-path> [--parent <dir>] [--engines all|a,b] [--no-git]\`
    - 纳管已有项目：\`${cmd} projects register <path> [--engines all|a,b]\`
@@ -412,6 +413,7 @@ ${MESH_MANAGED_MARKER}
 1. **Introspect engines, projects, sessions, and capabilities / full-text search session history**:
    - List & filter: \`${cmd} list [--query "<keyword>"] [--engine <name>] [--project <name|path>] [--limit <n>]\` or \`${cmd} projects\`
    - Full-text search past sessions (returns \`matchSnippet\` & \`matchSeq\`): \`${cmd} search "<keyword>" [--engine <name>] [--project <name|path>] [--limit <n>]\`
+   - Read clean recent turns of a session (accepts \`<engine>:<sessionId>\`, UUID/prefix, or \`localmcp://\` / \`/remote/chat/...\` deep link; manually scanning raw \`.jsonl\` files on disk is not recommended): \`${cmd} read <SESSION_OR_URL> [--engine <name>] [--limit <n>] [--before <seq>]\`
 2. **Create or register a project across local agent sidebars**:
    - Create (with \`git init\` + multi-engine sync): \`${cmd} projects create <name-or-path> [--parent <dir>] [--engines all|a,b] [--no-git]\`
    - Register existing path: \`${cmd} projects register <path> [--engines all|a,b]\`
@@ -490,6 +492,7 @@ ${MESH_MANAGED_MARKER}
 1. **エンジン・プロジェクト・セッション・能力を動的検出 / 過去セッションを全文検索**：
    - 一覧・絞り込み：\`${cmd} list [--query "<キーワード>"] [--engine <name>] [--project <name|path>] [--limit <n>]\` または \`${cmd} projects\`
    - 過去セッション全文検索（\`matchSnippet\` と \`matchSeq\` を返却）：\`${cmd} search "<キーワード>" [--engine <name>] [--project <name|path>] [--limit <n>]\`
+   - 指定セッションの直近のクリーンな会話履歴を取得（\`<engine>:<sessionId>\`・UUID/前方一致・\`localmcp://\` / \`/remote/chat/...\` リンク対応。ディスク上の生 \`.jsonl\` を手作業で探して解析することは非推奨）：\`${cmd} read <SESSION_OR_URL> [--engine <name>] [--limit <n>] [--before <seq>]\`
 2. **プロジェクトを新規作成・各エージェントへ一括登録**：
    - 新規作成（\`git init\` ＆全エンジン登録）：\`${cmd} projects create <name-or-path> [--parent <dir>] [--engines all|a,b] [--no-git]\`
    - 既存フォルダを登録：\`${cmd} projects register <path> [--engines all|a,b]\`
@@ -657,7 +660,12 @@ function collectLocalMcpCandidates() {
     );
   } else {
     const linuxDir = path.join(process.env.XDG_CONFIG_HOME || path.join(home, ".config"), "local-mcp");
+    const portableDir = path.join(home, ".local", "opt", "LocalMCP", "data");
+    if (process.env.LOCAL_MCP_DATA_DIR) {
+      envFiles.push(path.join(process.env.LOCAL_MCP_DATA_DIR, ".mcp-artifacts", "quick-session.env"));
+    }
     envFiles.push(
+      path.join(portableDir, ".mcp-artifacts", "quick-session.env"),
       path.join(linuxDir, ".mcp-artifacts", "quick-session.env"),
       path.join(linuxDir, "session.env")
     );
@@ -1059,6 +1067,17 @@ function buildToolRequest(argv) {
       if (flags.from) args.from_agent = String(flags.from);
       return { mode: "legacy_tool", toolName: "agent_list", toolArgs: args, flags };
     }
+    case "read": {
+      if (!p1) {
+        throw new Error("Usage: node mesh.mjs read <SESSION_OR_URL> [--engine <name>] [--limit <n>] [--before <seq>] [--from <agent>]");
+      }
+      const args = { action: "session_read", to_agent: String(p1) };
+      if (flags.engine) args.engine = String(flags.engine);
+      if (flags.limit !== undefined) args.limit = parseIntOpt(flags.limit, "limit");
+      if (flags.before || flags.anchor) args.anchor = String(flags.before || flags.anchor);
+      if (flags.from) args.from_agent = String(flags.from);
+      return { mode: "legacy_tool", toolName: "agent_notify", toolArgs: args, flags };
+    }
     case "send": {
       if (!p1 || !p2) {
         throw new Error("Usage: node mesh.mjs send <SESSION_OR_TARGET> <MSG> [--steer|--interrupt|--queue|--delivery-mode <m>] [--title <t>] [--cwd <dir>] [--from <agent>] [--session <sid>] [--reply-to <target>] [--no-as-user] [--engine <e>]");
@@ -1263,7 +1282,7 @@ function buildToolRequest(argv) {
       return { mode: "legacy_tool", toolName: "agent_notify", toolArgs: { action: "room_read", anchor: ref }, flags };
     }
     default:
-      throw new Error("Use: status | tools | schema | call | projects | list | search | send | steer | interrupt | dispatch | result | cancel | register | notify | inbox | room | ask | handoff");
+      throw new Error("Use: status | tools | schema | call | projects | list | search | read | send | steer | interrupt | dispatch | result | cancel | register | notify | inbox | room | ask | handoff");
   }
 }
 

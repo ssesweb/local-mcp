@@ -11,10 +11,16 @@ const BROWSER_TEST_RE =
 // so slow stragglers start at t=0 and never drag the tail of either test pool.
 const LPT_WEIGHT_SEC = new Map([
   // Browser & real Electron E2E pool
-  ["scripts/tests/ui-desktop-governance.test.js", 85],
+  ["scripts/tests/ui-desktop-governance-shift.test.js", 45],
+  ["scripts/tests/ui-desktop-governance-shelf.test.js", 35],
+  ["scripts/tests/ui-desktop-governance-pin.test.js", 30],
   ["scripts/tests/group-mesh-phase1.test.js", 43],
   ["scripts/tests/mobile-weak-network-resilience.test.js", 43],
   ["scripts/ui-layout-gate.test.js", 42],
+  ["scripts/ui-layout-gate-shift.test.js", 30],
+  ["scripts/ui-layout-gate-steer.test.js", 15],
+  ["scripts/ui-workbench-files-snap.test.js", 30],
+  ["scripts/ui-workbench-perf-sse-stop-model.test.js", 25],
   ["scripts/tests/multidevice-ui.test.js", 41],
   ["scripts/tests/mobile-ux-bugs-regression.test.js", 40],
   ["scripts/tests/i18n-coverage.test.js", 38],
@@ -37,10 +43,21 @@ const LPT_WEIGHT_SEC = new Map([
   ["scripts/tests/ui-windowed-file-preview.test.js", 8],
   ["scripts/tests/boot-recovery-guard.test.js", 8],
   // Fast Node pool
-  ["scripts/tests/tunnel-lease.test.js", 85],
-  ["scripts/tests/hot-updater.test.js", 75],
-  ["scripts/backend.test.js", 50],
-  ["scripts/tests/agents-orchestration.test.js", 48],
+  ["scripts/tests/ui-desktop-governance.test.js", 45],
+  ["scripts/tests/tunnel-lease.test.js", 30],
+  ["scripts/tests/tunnel-lease-part2.test.js", 35],
+  ["scripts/tests/tunnel-lease-part3.test.js", 35],
+  ["scripts/tests/tunnel-lease-part4.test.js", 35],
+  ["scripts/tests/tunnel-lease-part5.test.js", 25],
+  ["scripts/tests/hot-updater.test.js", 30],
+  ["scripts/tests/hot-updater-part2.test.js", 35],
+  ["scripts/tests/hot-updater-part3.test.js", 30],
+  ["scripts/backend.test.js", 20],
+  ["scripts/backend-part2.test.js", 25],
+  ["scripts/backend-part3.test.js", 25],
+  ["scripts/tests/agents-orchestration.test.js", 25],
+  ["scripts/tests/agents-orchestration-part2.test.js", 25],
+  ["scripts/tests/agents-orchestration-part3.test.js", 25],
   ["scripts/tests/shell-lifecycle.test.js", 43],
   ["scripts/tests/pre-push-gate.test.js", 42],
   ["scripts/tests/auth-oauth-security.test.js", 42],
@@ -228,10 +245,8 @@ async function main() {
   const isCi = Boolean(process.env.CI);
   const defaultFast = isCi
     ? Math.max(2, Math.min(4, cpuCount))
-    : Math.max(2, Math.min(8, Math.floor(cpuCount / 2)));
-  const defaultBrowser = isCi
-    ? 2
-    : Math.max(2, Math.min(4, Math.floor(cpuCount / 5)));
+    : Math.max(2, Math.min(10, Math.floor(cpuCount / 2)));
+  const defaultBrowser = isCi ? 2 : 3;
 
   const fastConcurrency = resolvePositiveInt(process.env.LOCALMCP_TEST_FAST_CONCURRENCY, defaultFast);
   const browserConcurrency = resolvePositiveInt(process.env.LOCALMCP_TEST_BROWSER_CONCURRENCY, defaultBrowser);

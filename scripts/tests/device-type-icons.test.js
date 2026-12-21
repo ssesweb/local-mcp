@@ -1,3 +1,4 @@
+import { skipOrFailPlaywright } from "./helpers/playwright-gate.js";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -20,6 +21,7 @@ registerHooks({
 });
 
 const {
+  buildOwnDeviceList,
   renderDeviceAvatarMarkup,
   renderDeviceTypeIconSvg,
   renderMobileConnectLanListMarkup,
@@ -27,6 +29,19 @@ const {
   renderMobileContactsTabMarkup,
   resolveDeviceIconKind,
 } = await import("../../src/ui/public/mobile-tabs-module.js");
+
+test("connect exposes only the current device connection details", () => {
+  const html = renderMobileConnectTabMarkup({
+    isAndroid: true, activeDeviceId: "one",
+    savedDevices: [
+      { deviceId: "one", alias: "First", origin: "https://one.example", token: "secret-session-token" },
+      { deviceId: "two", alias: "Second", origin: "https://two.example" },
+    ],
+  });
+  assert.match(html, /data-action="connect-copy-device-url" data-device-id="one"/);
+  assert.match(html, /data-action="connect-copy-device-key" data-device-id="one"/);
+  assert.doesNotMatch(html, /connect-show-device-details|connect-switch-saved-device|select-peer-device|secret-session-token|Second/);
+});
 
 import { createAgentHub } from "../../src/agents/hub.js";
 import { createAuditLogger } from "../../src/core/audit.js";
@@ -167,11 +182,8 @@ test("device list markup renders Lucide linear SVG icons instead of two-letter a
     ],
     icons: customIcons,
   });
-  assert.match(connectWebHtml, /data-device-icon-kind="monitor"/);
-  assert.match(connectWebHtml, /data-device-icon-kind="laptop"/);
-  assert.match(connectWebHtml, /data-device-icon-kind="server"/);
-  assert.doesNotMatch(connectWebHtml, /mobile-contact-avatar is-device-avatar[^"]*is-gold/);
-  assert.doesNotMatch(connectWebHtml, /<span class="mobile-contact-avatar[^"]*">(?:OF|MA|UB|LO)<\/span>/);
+  assert.doesNotMatch(connectWebHtml, /data-device-icon-kind|data-action="select-peer-device"|MacBook Air|Ubuntu Lab/);
+  assert.match(connectWebHtml, /data-action="connect-copy-device-key" data-device-id="win_office"/);
 
   const connectAndroidHtml = renderMobileConnectTabMarkup({
     isAndroid: true,
@@ -183,10 +195,8 @@ test("device list markup renders Lucide linear SVG icons instead of two-letter a
     lanPeers: [{ deviceId: "win_lan_1", serverName: "LocalMCP", host: "192.168.1.5", port: 24892 }],
     icons: customIcons,
   });
-  assert.match(connectAndroidHtml, /data-device-icon-kind="laptop"/);
-  assert.match(connectAndroidHtml, /data-device-icon-kind="smartphone"/);
-  assert.match(connectAndroidHtml, /data-device-icon-kind="monitor"/);
-  assert.doesNotMatch(connectAndroidHtml, /<span class="mobile-contact-avatar[^"]*">(?:MA|AN|LO)<\/span>/);
+  assert.doesNotMatch(connectAndroidHtml, /data-action="connect-switch-saved-device"|Android Tablet/);
+  assert.match(connectAndroidHtml, /data-action="connect-copy-device-key" data-device-id="mac_home"/);
 
   const contactsHtml = renderMobileContactsTabMarkup({
     activeDeviceId: "win_office",
@@ -194,21 +204,18 @@ test("device list markup renders Lucide linear SVG icons instead of two-letter a
       { deviceId: "win_office", alias: "LocalMCP", platform: "win32", isSelf: true, online: true },
       { deviceId: "mac_studio", alias: "MacBook Pro", platform: "darwin", online: true },
       { deviceId: "android_1", alias: "Pixel 9", platform: "android", online: true },
-      { deviceId: "user_guest", alias: "Alice", isAccount: true, online: true },
+      { deviceId: "user_guest", alias: "Alice", contactType: "contact", isAccount: true, online: true },
     ],
     icons: customIcons,
   });
-  assert.match(contactsHtml, /data-device-icon-kind="monitor"/);
-  assert.match(contactsHtml, /data-device-icon-kind="laptop"/);
-  assert.match(contactsHtml, /data-device-icon-kind="smartphone"/);
-  assert.match(contactsHtml, /data-device-icon-kind="user"/);
-  assert.doesNotMatch(contactsHtml, /<span class="mobile-contact-avatar[^"]*">(?:LO|MA|PI|AL)<\/span>/);
+  assert.doesNotMatch(contactsHtml, /data-action="select-peer-device"|data-device-icon-kind="monitor"|MacBook Pro|Pixel 9/);
+  assert.match(contactsHtml, /Alice/);
+  assert.match(contactsHtml, /data-action="contact-direct-chat"/);
 });
 
-test("Android connect lists saved and paired computers once with the correct switching action", () => {
-  const html = renderMobileConnectTabMarkup({
-    isAndroid: true,
-    activeDeviceId: "win_host",
+test("top switcher device data deduplicates saved and paired devices", () => {
+  const devices = buildOwnDeviceList({
+    isAndroid: true, activeDeviceId: "win_host",
     savedDevices: [{ deviceId: "win_host", alias: "Windows", origin: "https://host.example" }],
     peerDevices: [
       { deviceId: "win_host", alias: "Windows", isSelf: true, online: true },
@@ -216,32 +223,22 @@ test("Android connect lists saved and paired computers once with the correct swi
       { deviceId: "external", alias: "Outside", contactType: "contact", online: true },
     ],
   });
-  assert.match(html, /My Computers · 2/);
-  assert.match(html, /data-action="connect-switch-saved-device"\s+data-device-id="win_host"/);
-  assert.match(html, /data-action="select-peer-device"\s+data-device-id="mac_peer"/);
-  assert.doesNotMatch(html, /Outside/);
-
-  const dedupedByHostHtml = renderMobileConnectTabMarkup({
-    isAndroid: true,
-    activeDeviceId: "win_real_peer_id",
-    activeOrigin: "https://mcp-4060-29bh.localmcp.net",
-    savedDevices: [
-      { deviceId: "legacy_saved_id", alias: "mcp-4060-29bh.localmcp.net", origin: "https://mcp-4060-29bh.localmcp.net" },
-    ],
-    peerDevices: [
-      { deviceId: "win_real_peer_id", alias: "tongli", isSelf: true, online: true },
-      { deviceId: "mac_air", alias: "tonglideMacBook-Air", online: true },
-    ],
+  assert.deepEqual(devices.map((d) => d.deviceId), ["win_host", "mac_peer"]);
+  assert.equal(devices[0].savedDeviceId, "win_host");
+  const byHost = buildOwnDeviceList({
+    isAndroid: true, activeDeviceId: "win_real_peer_id", activeOrigin: "https://host.example",
+    savedDevices: [{ deviceId: "legacy_saved_id", alias: "host.example", origin: "https://host.example" }],
+    peerDevices: [{ deviceId: "win_real_peer_id", alias: "tongli", isSelf: true, online: true }, { deviceId: "mac_air", alias: "MacBook", online: true }],
   });
-  assert.match(dedupedByHostHtml, /My Computers · 2/);
-  assert.match(dedupedByHostHtml, />tongli</);
-  assert.match(dedupedByHostHtml, /data-action="connect-switch-saved-device"\s+data-device-id="legacy_saved_id"/);
+  assert.equal(byHost.length, 2);
+  assert.equal(byHost[0].deviceId, "win_real_peer_id");
+  assert.equal(byHost[0].savedDeviceId, "legacy_saved_id");
 });
 
-test("Playwright gate: remote workbench renders Lucide device icons in Contacts, Connect, Device Switcher, and Peers modal", async (t) => {
+test("Playwright gate: device switcher is the only device list and retains real device actions", async (t) => {
   const pyBin = resolvePythonPlaywrightBin();
   if (!pyBin) {
-    t.skip("Python playwright package is unavailable in this environment");
+    skipOrFailPlaywright(t, "Python playwright package is unavailable in this environment");
     return;
   }
 
@@ -480,9 +477,9 @@ with sync_playwright() as p:
               };
             }
             """)
-            assert contacts_info["kinds"] == ["monitor", "laptop", "server", "smartphone"], f"[{vp_name}/{theme}] contacts: {contacts_info}"
-            assert contacts_info["allSvg"] and not contacts_info["anyText"] and not contacts_info["anyGold"], f"[{vp_name}/{theme}] contacts avatar: {contacts_info}"
-            assert contacts_info["maxRadius"] <= 3.1 and contacts_info["overflowX"] <= 1, f"[{vp_name}/{theme}] contacts style/overflow: {contacts_info}"
+            assert contacts_info["count"] == 0 and contacts_info["overflowX"] <= 1, f"[{vp_name}/{theme}] contacts must not list devices: {contacts_info}"
+            assert page.locator("[data-tab-panel='contacts'] [data-action='select-peer-device']").count() == 0
+            assert page.locator('#device-switcher-trigger').is_visible(), 'top switcher must remain available in Contacts'
 
             # 4) Switch to Connect tab and verify My Computers avatars
             page.click(f"{tab_prefix}[data-action='mobile-switch-tab'][data-mobile-tab='connect']")
@@ -501,9 +498,43 @@ with sync_playwright() as p:
               };
             }
             """)
-            assert connect_info["kinds"] == ["monitor", "laptop", "server", "smartphone"], f"[{vp_name}/{theme}] connect: {connect_info}"
-            assert connect_info["allSvg"] and not connect_info["anyText"] and not connect_info["anyGold"], f"[{vp_name}/{theme}] connect avatar: {connect_info}"
-            assert connect_info["maxRadius"] <= 3.1 and connect_info["overflowX"] <= 1, f"[{vp_name}/{theme}] connect style/overflow: {connect_info}"
+            assert connect_info["count"] == 0 and connect_info["overflowX"] <= 1, f"[{vp_name}/{theme}] Connect must not list devices: {connect_info}"
+            assert page.locator("[data-tab-panel='connect'] [data-action='select-peer-device'], [data-tab-panel='connect'] [data-action='connect-switch-saved-device']").count() == 0
+            assert page.locator('#device-switcher-trigger').is_visible(), 'top switcher must remain available in Connect'
+
+            if vp_name == "mobile" and theme == "light":
+                page.wait_for_selector("[data-action='connect-copy-device-key'][data-device-id='win_office_1']")
+                for width, height in ((375, 812), (768, 1024), (1024, 768), (1180, 820), (1440, 900), (2560, 1080), (812, 375)):
+                    page.set_viewport_size({"width": width, "height": height})
+                    page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+                    if not page.locator("[data-action='connect-copy-device-key']").is_visible():
+                        page.locator('[data-action="toggle-tablet-drawer"]:visible').first.click()
+                        page.wait_for_selector("[data-action='connect-copy-device-key']", state='visible')
+                    assert page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth") <= 1, f"overflow {width}x{height}"
+                    for button in page.locator("[data-action^='connect-copy-device-']").all():
+                        box = button.bounding_box()
+                        assert box and box['x'] >= 0 and box['x'] + box['width'] <= width + 1, f"copy button outside viewport {width}x{height}: {box}"
+                    page.click('#device-switcher-trigger')
+                    page.wait_for_selector('#device-switcher-popover', state='visible')
+                    popup = page.wait_for_function("""() => {
+                        const element = document.querySelector('#device-switcher-popover');
+                        if (!element || !element.getClientRects().length || getComputedStyle(element).visibility === 'hidden') return false;
+                        const box = element.getBoundingClientRect();
+                        return {x: box.x, y: box.y, width: box.width, height: box.height};
+                    }""").json_value()
+                    assert popup and popup['x'] >= 0 and popup['y'] >= 0 and popup['x'] + popup['width'] <= width + 1 and popup['y'] + popup['height'] <= height + 1, f"switcher outside viewport {width}x{height}: {popup}"
+                    page.click('#device-switcher-trigger')
+                page.set_viewport_size({"width": 375, "height": 812})
+                page.evaluate("""() => {
+                  window.__copiedDeviceValues = [];
+                  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async value => window.__copiedDeviceValues.push(value) } });
+                }""")
+                page.locator("[data-action='connect-copy-device-key']").click()
+                page.wait_for_function("() => window.__copiedDeviceValues.length === 1")
+                page.locator("[data-action='connect-copy-device-url']").click()
+                page.wait_for_function("() => window.__copiedDeviceValues.length === 2")
+                values = page.evaluate("window.__copiedDeviceValues")
+                assert values[0] == secret and '/mcp?secret-key=' in values[1], "incorrect copied device information"
 
             assert errors == [], f"[{vp_name}/{theme}] runtime errors: {errors}"
             ctx.close()
@@ -518,7 +549,7 @@ print("DEVICE_ICONS_PW_OK")
   const res = await runPythonAsync(pyBin, [pyFile, origin, secret]);
   assert.equal(res.status, 0, `Playwright test failed: ${res.stderr}\n${res.stdout}`);
   if (String(res.stdout).includes("NO_BROWSER")) {
-    t.skip("No Chromium/Edge/Chrome browser available for Playwright");
+    skipOrFailPlaywright(t, "No Chromium/Edge/Chrome browser available for Playwright");
     return;
   }
   assert.match(res.stdout, /DEVICE_ICONS_PW_OK/);

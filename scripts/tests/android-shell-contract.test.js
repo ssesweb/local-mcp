@@ -1,3 +1,4 @@
+import { skipOrFailPlaywright } from "./helpers/playwright-gate.js";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
@@ -499,7 +500,7 @@ test("Android embedded SPA 4-tab alignment: in-SPA connect/QR/LAN/node capabilit
     }
   }
   if (!pyBin) {
-    t.skip("Python playwright package is unavailable in this environment");
+    skipOrFailPlaywright(t, "Python playwright package is unavailable in this environment");
     return;
   }
 

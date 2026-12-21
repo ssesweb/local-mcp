@@ -937,7 +937,12 @@ test("RuntimeManager falls back from GitHub source to configured loopback mirror
   const dir = await tempDir(t);
   const payload = makePayload(48 * 1024, 101);
   const expectedSha = sha256(payload);
-  const assetName = process.platform === "darwin" ? "LocalMCP-9.9.9-mac-arm64.zip" : "LocalMCP-9.9.9-win-x64.msi";
+  const assetName =
+    process.platform === "darwin"
+      ? "LocalMCP-9.9.9-mac-arm64.zip"
+      : process.platform === "linux"
+      ? "LocalMCP-9.9.9-linux-x64.AppImage"
+      : "LocalMCP-9.9.9-win-x64.msi";
   let primaryGets = 0;
   let mirrorGets = 0;
   const primary = await listen(t, (req, res) => {
@@ -1015,7 +1020,12 @@ test("RuntimeManager surfaces actionable download errors and retryUpdateDownload
   const dir = await tempDir(t);
   const payload = makePayload(32 * 1024, 113);
   const expectedSha = sha256(payload);
-  const assetName = process.platform === "darwin" ? "LocalMCP-9.9.8-mac-arm64.zip" : "LocalMCP-9.9.8-win-x64.msi";
+  const assetName =
+    process.platform === "darwin"
+      ? "LocalMCP-9.9.8-mac-arm64.zip"
+      : process.platform === "linux"
+      ? "LocalMCP-9.9.8-linux-x64.AppImage"
+      : "LocalMCP-9.9.8-win-x64.msi";
   const stateA = { fail: true, gets: 0 };
   const stateB = { fail: true, gets: 0 };
   const serverA = await listen(t, (req, res) => {
@@ -1219,6 +1229,8 @@ test("manifest mirrors field is parsed into update state, enforces metadata/bina
           downloads: {
             winSetup: `${origin}/releases/download/v9.9.5/LocalMCP-9.9.5-win-x64.msi`,
             macZip: `${origin}/releases/download/v9.9.5/LocalMCP-9.9.5-mac-arm64.zip`,
+            linuxAppImage: `${origin}/releases/download/v9.9.5/LocalMCP-9.9.5-linux-x64.AppImage`,
+            linuxArm64AppImage: `${origin}/releases/download/v9.9.5/LocalMCP-9.9.5-linux-x64.AppImage`,
             appManifest: `${origin}/releases/download/v9.9.5/LocalMCP-app-manifest.json`,
             checksums: `${origin}/releases/download/v9.9.5/SHA256SUMS.txt`,
           },
@@ -1817,7 +1829,12 @@ test("RuntimeManager drops a stale expectedSha256 and downloads with the freshly
   const dir = await tempDir(t);
   const payload = makePayload(32 * 1024, 173);
   const expectedSha = sha256(payload);
-  const assetName = process.platform === "darwin" ? "LocalMCP-9.9.7-mac-arm64.zip" : "LocalMCP-9.9.7-win-x64.msi";
+  const assetName =
+    process.platform === "darwin"
+      ? "LocalMCP-9.9.7-mac-arm64.zip"
+      : process.platform === "linux"
+      ? "LocalMCP-9.9.7-linux-x64.AppImage"
+      : "LocalMCP-9.9.7-win-x64.msi";
   const server = await listen(t, (req, res) => {
     if (req.method === "HEAD") {
       res.writeHead(200, { "content-length": String(payload.length) }).end();
@@ -2067,7 +2084,12 @@ test("RuntimeManager retry rotation moves past the recorded failed source before
   const dir = await tempDir(t);
   const payload = makePayload(32 * 1024, 197);
   const expectedSha = sha256(payload);
-  const assetName = process.platform === "darwin" ? "LocalMCP-9.9.4-mac-arm64.zip" : "LocalMCP-9.9.4-win-x64.msi";
+  const assetName =
+    process.platform === "darwin"
+      ? "LocalMCP-9.9.4-mac-arm64.zip"
+      : process.platform === "linux"
+      ? "LocalMCP-9.9.4-linux-x64.AppImage"
+      : "LocalMCP-9.9.4-win-x64.msi";
   let aGets = 0;
   let bGets = 0;
   const serverA = await listen(t, (req, res) => {
@@ -2768,6 +2790,8 @@ test("update pipeline routes check, manifest, checksums, HEAD, Range segmented d
             winSetup: "http://proxy-updates.example/releases/download/v99.7.0-beta.31/LocalMCP-99.7.0-beta.31-win-x64.msi",
             winPortable: "http://proxy-updates.example/releases/download/v99.7.0-beta.31/LocalMCP-99.7.0-beta.31-win-x64-portable.zip",
             macZip: "http://proxy-updates.example/releases/download/v99.7.0-beta.31/LocalMCP-99.7.0-beta.31-mac-arm64.zip",
+            linuxAppImage: "http://proxy-updates.example/releases/download/v99.7.0-beta.31/LocalMCP-99.7.0-beta.31-linux-x64.AppImage",
+            linuxArm64AppImage: "http://proxy-updates.example/releases/download/v99.7.0-beta.31/LocalMCP-99.7.0-beta.31-linux-x64.AppImage",
             appDeltaZip: "http://proxy-updates.example/releases/download/v99.7.0-beta.31/LocalMCP-99.7.0-beta.31-app.zip",
             appManifest: "http://proxy-updates.example/releases/download/v99.7.0-beta.31/LocalMCP-app-manifest.json",
             checksums: "http://proxy-updates.example/releases/download/v99.7.0-beta.31/SHA256SUMS.txt",

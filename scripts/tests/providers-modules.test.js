@@ -11,6 +11,7 @@ import {
   commonBinDirs,
   createBinResolver,
   createMacQuarantineError,
+  deriveDshDesktopExeFromCliBin,
   extractMacAppBundlePath,
   findBundledAppExecutable,
   findBundledClaudeCandidates,
@@ -70,6 +71,7 @@ import { resolveElectronNodeExecPath, shouldInjectElectronRunAsNode } from "../.
 import { createAgentHub } from "../../src/agents/hub.js";
 import { scanZCodeSessions } from "../../src/ui/sessions/zcode.js";
 import {
+  callDshRpc,
   createDshAdapter,
   decodeBase64Url,
   encodeBase64Url,
@@ -1494,6 +1496,56 @@ test("spawnAsyncCli and zcode app-server stream redacted logs to ~/.local-mcp/lo
       rmSync(tempRoot, { recursive: true, force: true });
     } catch {}
   });
+});
+
+test("strict Codex resume forwards approval policy and rejects an unconfirmed resume", async (t) => {
+  const { spawn } = await import("node:child_process");
+  const { readFileSync } = await import("node:fs");
+  const dir = await makeTempDir(t);
+  const codexHome = path.join(dir, ".codex");
+  await mkdir(codexHome, { recursive: true });
+  await writeFile(path.join(codexHome, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "sk-test" }));
+  const script = path.join(dir, "strict-server.mjs");
+  const trace = path.join(dir, "trace.json");
+  await writeFile(script, [
+    'import { writeFileSync } from "node:fs";',
+    'import readline from "node:readline";',
+    `const trace = ${JSON.stringify(trace)};`,
+    "const records = [];",
+    "readline.createInterface({ input: process.stdin }).on('line', (line) => {",
+    "  const msg = JSON.parse(line); if (!msg.method) return; records.push(msg); writeFileSync(trace, JSON.stringify(records));",
+    "  if (msg.method === 'initialize') process.stdout.write(JSON.stringify({ id: msg.id, result: { userAgent: 'mock' } }) + '\\n');",
+    "  else if (msg.method === 'thread/resume') process.stdout.write(JSON.stringify(process.env.REJECT_RESUME === '1' ? { id: msg.id, error: { code: -32602, message: 'rejected policy' } } : { id: msg.id, result: {} }) + '\\n');",
+    "  else if (msg.method === 'turn/start') { process.stdout.write(JSON.stringify({ id: msg.id, result: { turn: { id: 'turn1' } } }) + '\\n'); setTimeout(() => process.stdout.write(JSON.stringify({ method: 'turn/completed', params: { threadId: msg.params.threadId, turn: { id: 'turn1', status: 'completed' } } }) + '\\n'), 20); }",
+    "});",
+  ].join("\n"));
+  const makeProvider = (rejectResume) => createCodexAdapter({
+    findBin: () => script, homeDir: dir, appServer: true,
+    env: { CODEX_HOME: codexHome, OPENAI_API_KEY: "sk-test", REJECT_RESUME: rejectResume ? "1" : "0" },
+    spawnAppServer: ({ cwd, env }) => spawn(process.execPath, [script], { cwd, env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true }),
+  });
+  const provider = makeProvider(false);
+  try {
+    const result = await provider.pushMessage({ targetId: "session1", message: "test", cwd: dir, mode: "untrusted", strictNativePermission: true });
+    assert.equal(result.transport, "codex_app_server");
+    const requests = JSON.parse(readFileSync(trace, "utf8"));
+    assert.equal(requests.find((item) => item.method === "thread/resume").params.approvalPolicy, "untrusted");
+    assert.equal(requests.find((item) => item.method === "turn/start").params.approvalPolicy, "untrusted");
+    await assert.rejects(provider.pushMessage({ targetId: "session1", message: "test", cwd: dir, mode: "bad-mode", strictNativePermission: true }));
+  } finally { await provider.close(); }
+  const rejecting = makeProvider(true);
+  try {
+    await assert.rejects(rejecting.pushMessage({ targetId: "session1", message: "test", cwd: dir, mode: "never", strictNativePermission: true }), /rejected policy/);
+    assert.equal(JSON.parse(readFileSync(trace, "utf8")).some((item) => item.method === "turn/start"), false);
+  } finally { await rejecting.close(); }
+});
+
+test("Codex RPC-only dispatch refuses unavailable credentials before any desktop fallback", async (t) => {
+  const dir = await makeTempDir(t);
+  const provider = createCodexAdapter({ findBin: () => "", homeDir: dir, env: {} });
+  try {
+    await assert.rejects(provider.dispatch({ prompt: "test", profile: "rpc", headless: true, mode: "untrusted", sandbox: "read-only" }), /native RPC is required/);
+  } finally { await provider.close(); }
 });
 
 test("Codex app-server persistent bidirectional RPC streams deltas, bridges approvals, steers mid-turn, and closes cleanly", async (t) => {
@@ -3080,4 +3132,163 @@ test("Windows verbatim prefix stripping, SemVer Codex binary ranking, and active
   });
   assert.equal(offlineSteer.supported, false);
   assert.equal(offlineSteer.reason, "unsupported_platform");
+});
+
+test("Issue #62: mintDshAuthCookie caches per (authority, secret), renews near expiry, and retries once on 401/403", async () => {
+  const secretA = Buffer.alloc(32, 0x11);
+  const secretB = Buffer.alloc(32, 0x22);
+  const t0 = 1_750_000_000_000;
+
+  const c1 = mintDshAuthCookie("127.0.0.1:19191", secretA, t0);
+  const c2 = mintDshAuthCookie("127.0.0.1:19191", secretA, t0 + 60_000);
+  assert.equal(c1, c2);
+
+  const cRenewed = mintDshAuthCookie("127.0.0.1:19191", secretA, t0 + 56 * 60_000);
+  assert.notEqual(cRenewed, c1);
+  assert.notEqual(mintDshAuthCookie("127.0.0.1:19191", secretB, t0), c1);
+  assert.notEqual(mintDshAuthCookie("127.0.0.1:19192", secretA, t0), c1);
+
+  // 1. Transient 401 on a cached cookie automatically invalidates and retries once with a fresh cookie
+  const sentCookies = [];
+  let failNextOnce = false;
+  let forceStatus = 0;
+  const mockFetch = async (_url, init) => {
+    sentCookies.push(init.headers.cookie);
+    if (forceStatus) return new Response("denied", { status: forceStatus });
+    if (failNextOnce) {
+      failNextOnce = false;
+      return new Response("expired", { status: 401 });
+    }
+    return new Response(JSON.stringify({ type: "server-response", result: { ok: true, value: { ok: 1 } } }), { status: 200 });
+  };
+  const server = { baseUrl: "http://127.0.0.1:19193", authority: "127.0.0.1:19193", secret: secretA, cookie: "" };
+  await callDshRpc(server, "session/list", { _request: {} }, mockFetch);
+  await callDshRpc(server, "session/list", { _request: {} }, mockFetch);
+  assert.equal(sentCookies[0], sentCookies[1]);
+
+  failNextOnce = true;
+  const recovered = await callDshRpc(server, "session/list", { _request: {} }, mockFetch);
+  assert.deepEqual(recovered, { ok: 1 });
+  assert.equal(sentCookies.length, 4);
+  assert.equal(sentCookies[2], sentCookies[0]);
+  assert.notEqual(sentCookies[3], sentCookies[2]);
+  assert.ok(sentCookies[3].startsWith("dsh-auth-"));
+
+  // 2. Persistent 403 invalidates cache and throws HTTP 403, then subsequent call mints a fresh cookie
+  const before403 = sentCookies.length;
+  forceStatus = 403;
+  await assert.rejects(() => callDshRpc(server, "session/list", { _request: {} }, mockFetch), /HTTP 403/);
+  forceStatus = 0;
+  await callDshRpc(server, "session/list", { _request: {} }, mockFetch);
+  assert.ok(sentCookies.length >= before403 + 2);
+  assert.ok(sentCookies.at(-1).startsWith("dsh-auth-"));
+});
+
+test("Issue #61: DSH dsh_cli fallback omits unsupported --model and bin-resolve discovers non-default drive installs", async (t) => {
+  const root = await makeTempDir(t);
+  const home = path.join(root, "home");
+  const dshHome = path.join(home, ".dsh");
+  const workDir = path.join(root, "repo");
+  await mkdir(workDir, { recursive: true });
+  await mkdir(dshHome, { recursive: true });
+  await writeFile(path.join(dshHome, "settings.json"), JSON.stringify({ model: "deepseek-chat" }), "utf8");
+
+  // 1. dsh_cli dispatch & pushMessage must NEVER pass --model (unsupported in DSH 0.3.0-rc.4 headless CLI)
+  const spawnCalls = [];
+  const dshOffline = createDshAdapter({
+    findBin: () => path.join(root, "fake-dsh.cmd"),
+    dshHome,
+    homeDir: home,
+    env: { HOME: home, PATH: "" },
+    spawnCli: (opts) => {
+      spawnCalls.push(opts);
+      return { pid: 4242 };
+    },
+  });
+  const store = createMemoryStore();
+  await dshOffline.dispatch({
+    prompt: "Check repo",
+    cwd: workDir,
+    model: "deepseek-reasoner",
+    mode: "workspace-write",
+    headless: true,
+    allowCuaFallback: false,
+    taskId: "t-dsh-1",
+    store,
+  });
+  await dshOffline.pushMessage({
+    targetId: "session-11223344-aaaa-bbbb-cccc-111122223333",
+    message: "Continue check",
+    cwd: workDir,
+    model: "deepseek-reasoner",
+    mode: "read-only",
+    headless: true,
+    allowCuaFallback: false,
+    taskId: "t-dsh-2",
+    store,
+  });
+  assert.equal(spawnCalls.length, 2);
+  assert.equal(spawnCalls[0].args.includes("--model"), false);
+  assert.equal(spawnCalls[0].args.includes("deepseek-reasoner"), false);
+  assert.ok(spawnCalls[0].args.includes("--profile") && spawnCalls[0].args.includes("headless"));
+  assert.ok(spawnCalls[0].args.includes("--json"));
+  assert.equal(spawnCalls[1].args.includes("--model"), false);
+  assert.equal(spawnCalls[1].args.includes("deepseek-reasoner"), false);
+  assert.ok(spawnCalls[1].args.includes("--session-id"));
+
+  // 2. Non-default drive install root: deriveDshDesktopExeFromCliBin + PATH lookup + driveRoots scan
+  const fakeDrive = path.join(root, "driveE");
+  const installRoot = path.join(fakeDrive, "DeepSeek Harness");
+  const dshExe = path.join(installRoot, "DeepSeek Harness.exe");
+  const dshCmdDir = path.join(installRoot, "resources", "runtime", "cli", "bin");
+  const dshCmd = path.join(dshCmdDir, "dsh.cmd");
+  await mkdir(dshCmdDir, { recursive: true });
+  await writeFile(dshExe, "stub-exe", "utf8");
+  await writeFile(dshCmd, "@echo off\r\n", "utf8");
+
+  assert.equal(
+    deriveDshDesktopExeFromCliBin("E:\\DeepSeek Harness\\resources\\runtime\\cli\\bin\\dsh.cmd", { platform: "win32" }),
+    "E:\\DeepSeek Harness\\DeepSeek Harness.exe"
+  );
+
+  // When dsh.cmd is on PATH in a non-default drive, findBundledAppExecutable resolves DeepSeek Harness.exe
+  const emptyLocal = path.join(root, "empty-local");
+  const emptyPf = path.join(root, "empty-pf");
+  const resolvedViaPath = findBundledAppExecutable("dsh", {
+    platform: "win32",
+    home,
+    env: { LOCALAPPDATA: emptyLocal, ProgramFiles: emptyPf, PATH: dshCmdDir },
+  });
+  if (process.platform === "win32") {
+    assert.equal(resolvedViaPath.toLowerCase(), dshExe.toLowerCase());
+  }
+
+  // When dsh.cmd is NOT on PATH, driveRoots scan discovers both CLI candidate and Desktop executable
+  const driveCandidates = findBundledDshCandidates({
+    platform: "win32",
+    home,
+    env: { LOCALAPPDATA: emptyLocal, ProgramFiles: emptyPf, PATH: "" },
+    driveRoots: [fakeDrive],
+  });
+  assert.ok(driveCandidates.some((p) => p.toLowerCase() === dshCmd.toLowerCase()));
+
+  const resolvedViaDrive = findBundledAppExecutable("dsh", {
+    platform: "win32",
+    home,
+    env: { LOCALAPPDATA: emptyLocal, ProgramFiles: emptyPf, PATH: "" },
+    driveRoots: [fakeDrive],
+  });
+  assert.equal(resolvedViaDrive.toLowerCase(), dshExe.toLowerCase());
+
+  // Passing cliBin directly also derives Desktop executable
+  const resolvedViaCliBin = findBundledAppExecutable("dsh", {
+    platform: "win32",
+    home,
+    env: { LOCALAPPDATA: emptyLocal, ProgramFiles: emptyPf, PATH: "" },
+    cliBin: dshCmd,
+  });
+  assert.equal(resolvedViaCliBin.toLowerCase(), dshExe.toLowerCase());
+
+  // Linux behavior stays untouched
+  assert.equal(findBundledAppExecutable("dsh", { platform: "linux", home, env: { PATH: "" } }), "");
 });

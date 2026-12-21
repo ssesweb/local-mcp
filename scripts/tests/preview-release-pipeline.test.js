@@ -12,6 +12,21 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..
 const { parseWindowsVersionParts } = require("../../desktop/build/build-release.cjs");
 const { buildBundledPackageManifest } = require("../../desktop/build/release-bins.cjs");
 
+test("Linux release notes only advertise published desktop assets", async () => {
+  const { buildPreviewReleaseNotesMarkdown, buildReleaseNotesMarkdown } = await import("../format-release-notes.mjs");
+  const stable = buildReleaseNotesMarkdown({ tagName: "v1.2.3" });
+  assert.match(stable, /LocalMCP-1\.2\.3-linux-x64\.AppImage/);
+  assert.match(stable, /LocalMCP-1\.2\.3-linux-x64\.deb/);
+  const linux = buildPreviewReleaseNotesMarkdown({ variant: "archive", previewVersion: "1.2.3-beta.1", targets: ["linux"] });
+  assert.match(linux, /LocalMCP-1\.2\.3-beta\.1-linux-x64\.AppImage/);
+  assert.match(linux, /LocalMCP-1\.2\.3-beta\.1-linux-x64\.deb/);
+  assert.doesNotMatch(linux.split("<details>")[0], /Windows x64/);
+  const oldRolling = buildPreviewReleaseNotesMarkdown({ variant: "rolling", previewVersion: "1.2.3-beta.1", targets: ["win"] });
+  assert.doesNotMatch(oldRolling.split("<details>")[0], /Linux x64/);
+  const rolling = buildPreviewReleaseNotesMarkdown({ variant: "rolling", previewVersion: "1.2.3-beta.2", targets: ["win"], versionMeta: { downloads: { linuxAppImage: "https://example.com/old.AppImage" } } });
+  assert.match(rolling.split("<details>")[0], /LocalMCP-preview-linux-x64\.AppImage/);
+});
+
 test("parseWindowsVersionParts maps stable and SemVer 2.0 phased prereleases into monotonic 4-part Windows numeric versions", () => {
   assert.deepEqual(parseWindowsVersionParts("0.2.10"), {
     numeric: "0.2.10.0",
@@ -94,6 +109,28 @@ test("version.json downloads expose app-delta and manifest URLs alongside full r
   const base = `https://github.com/ssesweb/local-mcp/releases/download/v${ver}`;
   assert.equal(vj.downloads.appDeltaZip, `${base}/LocalMCP-${ver}-app.zip`);
   assert.equal(vj.downloads.appManifest, `${base}/LocalMCP-app-manifest.json`);
+});
+
+test("version sync excludes Linux downloads for old stable releases and prereleases", async () => {
+  const { syncVersionArtifacts } = await import("../sync-version.js");
+  const root = mkdtempSync(path.join(os.tmpdir(), "localmcp-linux-version-"));
+  try {
+    for (const version of ["0.3.0", "0.3.1-beta.3", "0.3.1", "0.4.0"]) {
+      writeFileSync(path.join(root, "package.json"), JSON.stringify({ version, repository: { url: "https://github.com/ssesweb/local-mcp.git" } }));
+      writeFileSync(path.join(root, "version.json"), "{}");
+      syncVersionArtifacts({ rootDir: root, env: {} });
+      const { downloads } = JSON.parse(readFileSync(path.join(root, "version.json"), "utf8"));
+      if (version === "0.3.0" || version.includes("-")) {
+        assert.equal(downloads.linuxAppImage, undefined);
+        assert.equal(downloads.linuxDeb, undefined);
+      } else {
+        assert.equal(downloads.linuxAppImage, `https://github.com/ssesweb/local-mcp/releases/download/v${version}/LocalMCP-${version}-linux-x64.AppImage`);
+        assert.equal(downloads.linuxDeb, `https://github.com/ssesweb/local-mcp/releases/download/v${version}/LocalMCP-${version}-linux-x64.deb`);
+      }
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("scripts/pack-npm.js applies LOCALMCP_BUILD_VERSION only in temporary CLI package directory", () => {

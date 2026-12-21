@@ -1,3 +1,4 @@
+import { skipOrFailPlaywright } from "./helpers/playwright-gate.js";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -447,6 +448,42 @@ test("Authenticated /api/mobile/update-manifest and /api/mobile/update-apk enfor
   assert.equal(ssrfBody.code, "SSRF_BLOCKED");
 });
 
+test("legacy beta preview parser accepts the selected stable release through the proxy and verifies its APK", async (t) => {
+  const artifacts = { preview: makeFakeApkBuffer("beta-45"), stable: makeFakeApkBuffer("stable-030") };
+  const manifests = Object.fromEntries(Object.entries(artifacts).map(([channel, bytes]) => [channel, buildAndroidVersionManifest({
+    channel, versionCode: channel === "preview" ? 601045 : 603000,
+    versionName: channel === "preview" ? "0.3.0-beta.45" : "0.3.0",
+    apkName: ANDROID_UPDATE_CHANNELS[channel].apkName, downloadUrl: ANDROID_UPDATE_CHANNELS[channel].apkUrl,
+    sha256: createHash("sha256").update(bytes).digest("hex"), sizeBytes: bytes.length,
+    publishedAt: "2026-12-20T00:00:00.000Z",
+  })]));
+  const proxy = createAndroidUpdateProxy({ manifestCacheTtlMs: 0, fetchImpl: async (url) => {
+    const channel = url.includes("/preview/") ? "preview" : "stable";
+    return makeMockResponse({ body: url.endsWith("android-version.json") ? JSON.stringify(manifests[channel]) : artifacts[channel] });
+  }});
+  const { origin, secret } = await startMobileProxyServer(t, { proxy });
+  const login = await fetch(`${origin}/api/ui/login`, { method: "POST", headers: { origin: "https://appassets.androidplatform.net", "content-type": "application/json" }, body: JSON.stringify({ key: secret }) });
+  const { token } = await login.json();
+  const headers = { origin: "https://appassets.androidplatform.net", authorization: `Bearer ${token}` };
+  const response = await fetch(`${origin}/api/mobile/update-manifest?channel=preview`, { headers });
+  assert.equal(response.status, 200);
+  const legacy = await response.json();
+  // The historical Kotlin parser requires channel == the requested preview channel.
+  assert.equal(legacy.channel, "preview");
+  assert.equal(legacy.sourceChannel, "stable");
+  assert.equal(legacy.versionName, "0.3.0");
+  assert.ok(legacy.versionCode > 601045);
+  assert.equal(legacy.downloadUrl, manifests.stable.downloadUrl);
+  assert.equal(legacy.sha256, manifests.stable.sha256);
+  const apk = await fetch(`${origin}/api/mobile/update-apk?channel=preview`, { headers });
+  const bytes = Buffer.from(await apk.arrayBuffer());
+  assert.equal(apk.status, 200);
+  assert.deepEqual(bytes, artifacts.stable);
+  assert.equal(createHash("sha256").update(bytes).digest("hex"), legacy.sha256);
+  const modern = await fetch(`${origin}/api/mobile/update-manifest?channel=preview&sourceChannel=1`, { headers });
+  assert.equal((await modern.json()).channel, "stable");
+});
+
 test("AndroidManifest FileProvider/REQUEST_INSTALL_PACKAGES, Kotlin AppUpdater, Gradle channel, and workflows satisfy in-app self-updater contract", () => {
   const manifest = readRepoFile("android/app/src/main/AndroidManifest.xml");
   assert.match(manifest, /android\.permission\.REQUEST_INSTALL_PACKAGES/);
@@ -582,7 +619,7 @@ function resolvePythonPlaywrightBin() {
 test("Browser E2E verifies connect.html and /remote/chat in-app update banner, channel switch, dismiss, and non-blocking typing", async (t) => {
   const pyBin = resolvePythonPlaywrightBin();
   if (!pyBin) {
-    t.skip("Python playwright package is unavailable in this environment");
+    skipOrFailPlaywright(t, "Python playwright package is unavailable in this environment");
     return;
   }
 
@@ -910,6 +947,8 @@ test("Android updater generator, proxy, and Kotlin AppUpdater prioritize dl-cn E
   assert.deepEqual(apkRes.buffer, apkBytes);
   assert.deepEqual(hits, [
     "https://dl.localmcp.net/releases/download/preview/android-version.json",
+    "https://dl.localmcp.net/releases/latest/download/android-version.json",
+    ANDROID_UPDATE_CHANNELS.stable.manifestUrl,
     "https://dl-cn.localmcp.quietphoenix.top/releases/download/preview/LocalMCP-android-preview.apk",
     "https://gh-proxy.example/https://github.com/ssesweb/local-mcp/releases/download/preview/LocalMCP-android-preview.apk",
     "https://dl.localmcp.net/releases/download/preview/LocalMCP-android-preview.apk",

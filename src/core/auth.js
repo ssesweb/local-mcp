@@ -7,7 +7,7 @@ import {
   extractCredentialFromInput,
   renderAuthPageHtml,
 } from "./auth-page.js";
-import { extractRequestOrigin } from "./remote-links.js";
+import { extractRequestOrigin, normalizeHttpOrigin } from "./remote-links.js";
 
 export { extractCredentialFromInput };
 
@@ -228,6 +228,11 @@ export function createAuthService({ config, peerStore = null, now = () => Date.n
   const MAX_OAUTH_TOKENS = 512;
   const MAX_USED_CODES = 512;
   const MAX_MCP_SESSIONS = 512;
+  const REGISTER_WINDOW_MS = 60 * 1000;
+  const MAX_REGISTRATIONS_PER_WINDOW = 20;
+  const PENDING_CLIENT_TTL_MS = 30 * 60 * 1000;
+  let registerWindowStart = now();
+  let registrationCount = 0;
   const MCP_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
   let lastSessionsFileSig = "";
 
@@ -278,7 +283,15 @@ export function createAuthService({ config, peerStore = null, now = () => Date.n
     const tmp = `${storePath}.${randomBytes(4).toString("hex")}.tmp`;
     try {
       fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", "utf8");
-      fs.renameSync(tmp, storePath);
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          fs.renameSync(tmp, storePath);
+          break;
+        } catch (error) {
+          if (process.platform !== "win32" || attempt >= 6 || !["EPERM", "EBUSY", "EACCES"].includes(error?.code)) throw error;
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15 * (attempt + 1));
+        }
+      }
     } catch (err) {
       try { fs.rmSync(tmp, { force: true }); } catch {}
       throw err;
@@ -296,7 +309,12 @@ export function createAuthService({ config, peerStore = null, now = () => Date.n
       clientId,
       clientName: String(item.clientName || "MCP Client"),
       redirectUris,
+      ...(Number.isFinite(item.pendingExpiresAt) ? { pendingExpiresAt: item.pendingExpiresAt } : {}),
     };
+  }
+
+  function isExpiredPendingClient(client) {
+    return Number.isFinite(client?.pendingExpiresAt) && client.pendingExpiresAt <= now();
   }
 
   function readClientsFromDisk(storePath) {
@@ -307,7 +325,7 @@ export function createAuthService({ config, peerStore = null, now = () => Date.n
       const out = [];
       for (const item of parsed.clients) {
         const normalized = normalizeClientRecord(item);
-        if (normalized) out.push(normalized);
+        if (normalized && !isExpiredPendingClient(normalized)) out.push(normalized);
       }
       return out;
     } catch {
@@ -316,15 +334,21 @@ export function createAuthService({ config, peerStore = null, now = () => Date.n
   }
 
   function loadPersistedClients() {
+    for (const [id, client] of oauthClients) {
+      if (isExpiredPendingClient(client)) oauthClients.delete(id);
+    }
     const diskClients = readClientsFromDisk(getClientsStorePath());
     for (const item of diskClients) {
-      oauthClients.set(item.clientId, item);
+      const current = oauthClients.get(item.clientId);
+      if (!current || Number.isFinite(current.pendingExpiresAt) || !Number.isFinite(item.pendingExpiresAt)) {
+        oauthClients.set(item.clientId, item);
+      }
     }
   }
 
   function savePersistedClients(touchClientId = "") {
     const storePath = getClientsStorePath();
-    if (!storePath) return;
+    if (!storePath) return true;
     try {
       const merged = new Map();
       for (const item of readClientsFromDisk(storePath)) {
@@ -332,7 +356,9 @@ export function createAuthService({ config, peerStore = null, now = () => Date.n
       }
       for (const [cid, item] of oauthClients.entries()) {
         const normalized = normalizeClientRecord(item);
-        if (normalized) {
+        if (normalized && !isExpiredPendingClient(normalized)) {
+          const existing = merged.get(cid);
+          if (existing && !Number.isFinite(existing.pendingExpiresAt) && Number.isFinite(normalized.pendingExpiresAt)) continue;
           merged.delete(cid);
           merged.set(cid, normalized);
         }
@@ -342,13 +368,15 @@ export function createAuthService({ config, peerStore = null, now = () => Date.n
         merged.delete(touchClientId);
         merged.set(touchClientId, touched);
       }
-      const all = Array.from(merged.values()).slice(-MAX_OAUTH_CLIENTS);
+      if (merged.size > MAX_OAUTH_CLIENTS) return false;
+      const all = Array.from(merged.values());
+      writeJsonAtomic(storePath, { clients: all });
       oauthClients.clear();
       for (const item of all) {
         oauthClients.set(item.clientId, item);
       }
-      writeJsonAtomic(storePath, { clients: all });
-    } catch {}
+      return true;
+    } catch { return false; }
   }
 
   function getSessionsStorePath() {
@@ -877,7 +905,7 @@ export function createAuthService({ config, peerStore = null, now = () => Date.n
     }
     return {
       ...baseAuth,
-      requestOrigin: extractRequestOrigin(req, config.state.port),
+      requestOrigin: extractRequestOrigin(req, config.state.port, config),
       caller: resolveCaller(req, url, baseAuth),
     };
   }
@@ -926,18 +954,9 @@ export function createAuthService({ config, peerStore = null, now = () => Date.n
   }
 
   function publicOrigin(req) {
-    if (config.state.publicMcpUrl) {
-      try {
-        return new URL(config.state.publicMcpUrl).origin;
-      } catch {
-        // Fallback to request headers
-      }
-    }
-    const proto = String(req.headers["x-forwarded-proto"] || "http").split(",")[0].trim();
-    const host = String(req.headers["x-forwarded-host"] || req.headers.host || `127.0.0.1:${config.state.port}`)
-      .split(",")[0]
-      .trim();
-    return `${proto}://${host}`;
+    const configuredOrigin = normalizeHttpOrigin(config.state.publicMcpUrl);
+    if (configuredOrigin) return configuredOrigin;
+    return extractRequestOrigin(req, config.state.port, config);
   }
 
   function protectedResourceMetadata(req) {
@@ -967,6 +986,17 @@ export function createAuthService({ config, peerStore = null, now = () => Date.n
   }
 
   async function handleRegister(req, res) {
+    const nowMs = now();
+    if (nowMs < registerWindowStart || nowMs - registerWindowStart >= REGISTER_WINDOW_MS) {
+      registerWindowStart = nowMs;
+      registrationCount = 0;
+    }
+    if (registrationCount >= MAX_REGISTRATIONS_PER_WINDOW) {
+      const retry = Math.max(1, Math.ceil((REGISTER_WINDOW_MS - (nowMs - registerWindowStart)) / 1000));
+      sendJson(res, 429, { error: "temporarily_unavailable" }, { "Retry-After": String(retry) });
+      return;
+    }
+    registrationCount += 1;
     try {
       const body = JSON.parse((await readRequestBody(req)) || "{}");
       const rawRedirectUris = Array.isArray(body.redirect_uris) ? body.redirect_uris : [];
@@ -988,13 +1018,23 @@ export function createAuthService({ config, peerStore = null, now = () => Date.n
         sendJson(res, 400, { error: "invalid_redirect_uri" });
         return;
       }
+      loadPersistedClients();
+      if (oauthClients.size >= MAX_OAUTH_CLIENTS) {
+        sendJson(res, 503, { error: "temporarily_unavailable", error_description: "OAuth client capacity reached." });
+        return;
+      }
       const clientId = `lmcp_${randomToken(12)}`;
       oauthClients.set(clientId, {
         clientId,
         clientName: String(body.client_name || "MCP Client"),
         redirectUris,
+        pendingExpiresAt: now() + PENDING_CLIENT_TTL_MS,
       });
-      savePersistedClients(clientId);
+      if (!savePersistedClients(clientId)) {
+        oauthClients.delete(clientId);
+        sendJson(res, 503, { error: "temporarily_unavailable" });
+        return;
+      }
       sendJson(res, 201, {
         client_id: clientId,
         client_name: String(body.client_name || "MCP Client"),
@@ -1018,6 +1058,7 @@ export function createAuthService({ config, peerStore = null, now = () => Date.n
     const providedPin = extractCredentialFromInput(submitted.get("pin") || "");
     const explicitLang = submitted.get("lang") || url?.searchParams?.get("lang") || "";
 
+    loadPersistedClients();
     let client = clientId ? oauthClients.get(clientId) : null;
     if (!client || !redirectUri || !client.redirectUris.includes(redirectUri)) {
       loadPersistedClients();
@@ -1071,6 +1112,17 @@ export function createAuthService({ config, peerStore = null, now = () => Date.n
         });
         res.writeHead(403, { "content-type": "text/html; charset=utf-8" }).end(errHtml);
         return;
+      }
+      if (Number.isFinite(client.pendingExpiresAt)) {
+        const approvedClient = { ...client };
+        delete approvedClient.pendingExpiresAt;
+        oauthClients.set(clientId, approvedClient);
+        if (!savePersistedClients(clientId)) {
+          oauthClients.set(clientId, client);
+          sendJson(res, 503, { error: "temporarily_unavailable" });
+          return;
+        }
+        client = approvedClient;
       }
       const expiresAt = Date.now() + 5 * 60 * 1000;
       const statelessCode = signStatelessOAuthCode({

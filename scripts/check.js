@@ -1,6 +1,6 @@
 import "../src/core/require-node24.js";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { verifyDesktopModuleGraph } from "./desktop-integrity.mjs";
@@ -18,10 +18,27 @@ function sources(dir) {
 }
 
 const files = [...sources("bin"), ...sources("src"), ...sources("scripts"), ...sources("desktop"), ...sources("extension")];
-for (const file of files) {
-  const result = spawnSync(process.execPath, ["--check", file], { stdio: "inherit" });
-  if (result.status !== 0) process.exit(result.status ?? 1);
+let syntaxFailed = false;
+let nextSyntaxFile = 0;
+async function checkSyntaxWorker() {
+  while (nextSyntaxFile < files.length) {
+    const file = files[nextSyntaxFile++];
+    const ok = await new Promise((resolve) => {
+      const child = spawn(process.execPath, ["--check", file], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+      let output = "";
+      child.stdout.on("data", (data) => { output += data; });
+      child.stderr.on("data", (data) => { output += data; });
+      child.on("error", (error) => { console.error(`[syntax] ${file}: ${error.message}`); resolve(false); });
+      child.on("close", (code) => {
+        if (code !== 0) console.error(`[syntax] ${file}\n${output}`);
+        resolve(code === 0);
+      });
+    });
+    if (!ok) syntaxFailed = true;
+  }
 }
+await Promise.all(Array.from({ length: Math.min(4, files.length) }, () => checkSyntaxWorker()));
+if (syntaxFailed) process.exit(1);
 
 const pkg = JSON.parse(readFileSync("package.json", "utf8"));
 const discoveredTestFiles = sources("scripts")

@@ -1,3 +1,4 @@
+import { skipOrFailPlaywright } from "./helpers/playwright-gate.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
@@ -832,7 +833,7 @@ test("subagents right panel contract enforces vertical list drill-down and 9-loc
 test("subagents drawer opens as vertical list without auto-loading, drills into side chat, and opens as main session", async (t) => {
   const pyBin = resolveSubagentPlaywrightPython();
   if (!pyBin) {
-    t.skip("Python Playwright not available in this environment");
+    skipOrFailPlaywright(t, "Python Playwright not available in this environment");
     return;
   }
 
@@ -1105,7 +1106,7 @@ print("ALL_SUBAGENT_E2E_OK")
   writeFileSync(pyFile, pyScript, "utf8");
   const runRes = await runPythonCheck(pyBin, [pyFile, origin, parentUrl, cookiePair, doneChildUuid, runningChildUuid], 90000);
   if (runRes.stdout.includes("NO_BROWSER")) {
-    t.skip("Chromium/Edge browser unavailable for Playwright");
+    skipOrFailPlaywright(t, "Chromium/Edge browser unavailable for Playwright");
     return;
   }
   assert.equal(

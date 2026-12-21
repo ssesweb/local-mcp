@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 
 import { escHtml, parseFileLink, renderMarkdown } from "../src/ui/public/markdown.js";
 import { highlightCode } from "../src/ui/public/syntax-highlight.js";
+import { splitAssistantMemoryCitation } from "../src/ui/public/assistant-citation.js";
 import {
   extractNormalizedExtension,
   getDefaultPreviewMode,
@@ -22,6 +23,44 @@ import {
 } from "../src/ui/public/preview-routing.js";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
+
+test("assistant memory citation is separated only for a valid terminal metadata block", () => {
+  const footer = [
+    "<oai-mem-citation>",
+    "<citation_entries>",
+    "MEMORY.md:46-47|note=[preserve assertions]",
+    "rollout_summaries/example.md:10-12|note=[history]",
+    "</citation_entries>",
+    "<rollout_ids>",
+    "01a28e3d-1f8d-7e23-b722-eb303ccf0835",
+    "</rollout_ids>",
+    "</oai-mem-citation>",
+  ].join("\n");
+  const input = `正文内容。\n\n${footer}`;
+  const parsed = splitAssistantMemoryCitation(input);
+  assert.equal(parsed.text, "正文内容。");
+  assert.deepEqual(parsed.citation.entries, ["MEMORY.md:46-47|note=[preserve assertions]", "rollout_summaries/example.md:10-12|note=[history]"]);
+  assert.deepEqual(parsed.citation.rolloutIds, ["01a28e3d-1f8d-7e23-b722-eb303ccf0835"]);
+  assert.equal(splitAssistantMemoryCitation(input.replaceAll("\n", "\r\n")).text, "正文内容。");
+  for (let end = 1; end < footer.length; end += 1) {
+    const partial = `正文内容。\n\n${footer.slice(0, end)}`;
+    const result = splitAssistantMemoryCitation(partial, { isStreaming: true });
+    assert.equal(result.text, "正文内容。", `partial footer at ${end}`);
+    assert.equal(result.pending, true, `partial footer at ${end}`);
+    assert.equal(splitAssistantMemoryCitation(partial).text, partial, "settled incomplete content remains visible");
+  }
+  for (const ordinary of [
+    `说明：\n\`\`\`xml\n${footer}\n\`\`\``,
+    `说明：\n~~~xml\n${footer}\n~~~`,
+    `正文内提及 ${footer}`,
+    `${input}\n后续正文`,
+    input.replace("MEMORY.md:46-47", "ordinary text"),
+    input.replace("01a28e3d-1f8d-7e23-b722-eb303ccf0835", "not-an-id"),
+  ]) {
+    assert.equal(splitAssistantMemoryCitation(ordinary).text, ordinary, "ordinary or fenced text must be preserved");
+    assert.equal(splitAssistantMemoryCitation(ordinary).citation, null);
+  }
+});
 
 test("parseFileLink handles Windows, macOS, localhost, encoded spaces, and line ranges while rejecting URLs", () => {
   assert.deepEqual(parseFileLink("file:///c:/Users/quietphoenix/repo/runtime-manager.cjs"), {

@@ -308,9 +308,17 @@ export function createAntigravityAdapter({
     const extras =
       PLATFORM === "win32"
         ? [path.join(localAppData, "Programs", "antigravity", "resources", "bin", "language_server.exe")]
-        : [
+        : PLATFORM === "darwin"
+        ? [
             "/Applications/Antigravity.app/Contents/Resources/bin/language_server",
             "/Applications/Antigravity.app/Contents/Resources/app/extensions/antigravity/bin/language_server",
+          ]
+        : [
+            "/opt/antigravity/resources/bin/language_server",
+            "/opt/Antigravity/resources/bin/language_server",
+            "/usr/lib/antigravity/resources/bin/language_server",
+            "/usr/share/antigravity/resources/bin/language_server",
+            "/usr/share/antigravity/resources/app/extensions/antigravity/bin/language_server",
           ];
     return findExecutable(["language_server"], extras);
   };

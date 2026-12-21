@@ -10,6 +10,7 @@ import { isUuid } from "../../agents/providers/bin-resolve.js";
 import { isPidAlive } from "../../agents/process-utils.js";
 import { resolveSessionControlCapabilities } from "../../agents/session-control.js";
 import { sanitizeSensitiveText } from "../../agents/store.js";
+import { readTaskLogTail } from "../../agents/task-log.js";
 import { buildFastDshIndexEntries, listAllCodexRolloutFiles } from "../session-index.js";
 import { loadAccioSessionDetail } from "./accio.js";
 import { loadAntigravitySessionDetail } from "./antigravity.js";
@@ -631,6 +632,35 @@ export function getTasksGroupedBySession(agentHub) {
   return grouped;
 }
 
+export function hasCleanExitInTaskLog(logPath) {
+  const tail = readTaskLogTail(logPath, { maxLines: 30, maxChars: 4000 });
+  if (!tail) return false;
+  const lines = tail.split(/\r?\n/);
+  let cleanFound = false;
+  for (const line of lines) {
+    if (/\[exit\]\s+code=0(?:\s|$)/i.test(line)) {
+      cleanFound = true;
+      continue;
+    }
+    if (/\[exit\]\s+code=(?!0(?:\s|$))\S+/i.test(line) || /\[abort\]/i.test(line)) {
+      cleanFound = false;
+      continue;
+    }
+    if (/"eventName"\s*:\s*"cli_task_finished"/.test(line) && /"code"\s*:\s*"ok"/i.test(line)) {
+      cleanFound = true;
+      continue;
+    }
+    if (
+      /"type"\s*:\s*"result"/.test(line) &&
+      /"subtype"\s*:\s*"success"/.test(line) &&
+      !/"is_error"\s*:\s*true/i.test(line)
+    ) {
+      cleanFound = true;
+    }
+  }
+  return cleanFound;
+}
+
 export function resolveSessionTaskCalibration(agentHub, scheduleTaskInspectReconcile, tasksForKey, probe, existing, nowMs = Date.now()) {
   if (!Array.isArray(tasksForKey) || tasksForKey.length === 0) return null;
 
@@ -664,6 +694,11 @@ export function resolveSessionTaskCalibration(agentHub, scheduleTaskInspectRecon
 
   const hasAlivePid = Boolean(authTask.pid && isPidAlive(authTask.pid));
   const hasDeadPid = Boolean(authTask.pid && !isPidAlive(authTask.pid));
+  const isAlreadyTerminal =
+    authTask.status === "completed" ||
+    authTask.status === "cancelled" ||
+    authTask.status === "canceled" ||
+    authTask.status === "failed";
   const rawUiStatus = mapTaskStatusToUi(authTask);
   const isLiveAcp = Boolean(agentHub.acpManager?.hasTask?.(authTask.taskId));
   const isOrphanAcp = Boolean(
@@ -682,17 +717,23 @@ export function resolveSessionTaskCalibration(agentHub, scheduleTaskInspectRecon
   const baselineMtime = Number(authTask.baselineMtimeMs || authTask.baseline?.mtimeMs || 0);
   const dispatchedAtMs = Number(authTask.dispatchedAtMs || 0) || taskCreatedMs;
 
-  if (hasDeadPid) {
+  if (hasDeadPid && !isAlreadyTerminal) {
     const doneAfterTask = Boolean(
       existing?._logTerminalDone &&
         (baselineMtime > 0 ? diskMtimeMs > baselineMtime : diskMtimeMs >= taskCreatedMs - 1000)
     );
-    effStatus = doneAfterTask ? "ready" : "error";
+    const cleanTaskLogExit = !doneAfterTask && Boolean(authTask.logPath && hasCleanExitInTaskLog(authTask.logPath));
+    const verifiedDone = doneAfterTask || cleanTaskLogExit;
+    effStatus = verifiedDone ? "ready" : "error";
     scheduleTaskInspectReconcile(authTask, {
-      markDone: doneAfterTask,
-      markFailed: !doneAfterTask,
-      reason: doneAfterTask ? "Verified completed from session log" : "Background CLI process exited",
-      summary: existing?.preview || "",
+      markDone: verifiedDone,
+      markFailed: !verifiedDone,
+      reason: doneAfterTask
+        ? "Verified completed from session log"
+        : cleanTaskLogExit
+          ? "Verified clean exit from task log"
+          : "Background CLI process exited",
+      summary: existing?.preview || authTask.result?.summary || "",
     });
   } else if (isOrphanAcp) {
     effStatus = existing ? existing.status || "ready" : "error";
@@ -776,6 +817,7 @@ export function resolveSessionTaskCalibration(agentHub, scheduleTaskInspectRecon
 
   const acpTimeline = authTask.transport === "acp" ? agentHub.acpManager?.readTaskTimeline?.(authTask.taskId) : null;
   const rawDshApproval = authTask.inputRequests?.dsh_approval || null;
+  const canReplyDshPerm = typeof agentHub?.providers?.get?.("dsh")?.respondToPermission === "function";
   const normalizedDshPerm = rawDshApproval
     ? {
         engine: "dsh",
@@ -784,11 +826,14 @@ export function resolveSessionTaskCalibration(agentHub, scheduleTaskInspectRecon
         title: String(rawDshApproval.summary || "DSH waiting for approval"),
         command: String(rawDshApproval.command || ""),
         locations: [],
-        allowDenyInstruction: true,
-        options: [
-          { optionId: "allow_once", kind: "allow_once", allow: true, labelKey: "permissionAllowOnce", name: "Allow Once" },
-          { optionId: "deny", kind: "reject_once", allow: false, labelKey: "permissionRejectOnce", name: "Reject" },
-        ],
+        allowDenyInstruction: canReplyDshPerm,
+        remoteReplySupported: canReplyDshPerm,
+        options: canReplyDshPerm
+          ? [
+              { optionId: "allow_once", kind: "allow_once", allow: true, labelKey: "permissionAllowOnce", name: "Allow Once" },
+              { optionId: "deny", kind: "reject_once", allow: false, labelKey: "permissionRejectOnce", name: "Reject" },
+            ]
+          : [],
       }
     : null;
   const pendingQuestion = showPendingPermission

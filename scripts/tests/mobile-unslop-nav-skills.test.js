@@ -1,3 +1,4 @@
+import { skipOrFailPlaywright } from "./helpers/playwright-gate.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -90,7 +91,7 @@ test("parseUserMessageSkillReferences leaves ordinary user text untouched", () =
 test("mobile UI regression: tab order, non-overlapping action btn, clean device name, restrained connect tab, and skill block", async (t) => {
   const pyBin = await findPythonWithPlaywright();
   if (!pyBin) {
-    t.skip("Playwright for Python not available");
+    skipOrFailPlaywright(t, "Playwright for Python not available");
     return;
   }
 
@@ -377,9 +378,12 @@ with sync_playwright() as p:
     }""")
     assert connect_check["hatched"] == 0, f"Connect tab should not render hatched header: {connect_check}"
     assert connect_check["dashedEmpty"] == 0 and connect_check["quietEmpty"] == 1, f"Expected quiet LAN empty row: {connect_check}"
-    assert connect_check["heroTitle"] == "tongli", f"Expected stripped device name 'tongli', got: {connect_check}"
-    assert connect_check["firstTitle"] == "tongli" and connect_check["firstMeta"] == "mcp-4060-29bh.localmcp.net", f"Expected deduped clean device row: {connect_check}"
-    assert connect_check["secondTitle"] == "tonglideMacBook-Air", f"Expected stripped Mac hostname, got: {connect_check}"
+    assert connect_check["firstTitle"] == "" and connect_check["secondTitle"] == "", f"Connect must not duplicate the device list: {connect_check}"
+    assert page.locator('#device-switcher-trigger').is_visible()
+    page.click('#device-switcher-trigger')
+    switcher_text = page.locator('#device-switcher-popover').inner_text()
+    assert 'tongli' in switcher_text and 'tonglideMacBook-Air' in switcher_text, f"Expected clean device names in the top switcher: {switcher_text}"
+    page.click('#device-switcher-trigger')
     assert connect_check["overflow"] <= 1, f"Horizontal overflow on Connect tab: {connect_check}"
     if shot_dir:
         page.screenshot(path=os.path.join(shot_dir, "mobile-connect-tab.png"))

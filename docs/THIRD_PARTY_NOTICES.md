@@ -28,11 +28,11 @@
 | **`@jsquash/png`** | `3.1.1` | `Apache-2.0` | 纯 WASM PNG 解码（完整保留 Alpha 透明通道） | `jamsinclair/jSquash` |
 | **`@jsquash/resize`** | `2.1.1` | `Apache-2.0` | 纯 WASM Lanczos3 图像按需缩放 | `jamsinclair/jSquash` |
 | **`@jsquash/webp`** | `1.5.0` | `Apache-2.0` | 纯 WASM WebP 编码（远程预览轻量压缩，含 `wasm-feature-detect` SIMD 检测） | `jamsinclair/jSquash` |
-| **`@modelcontextprotocol/sdk`** | `1.29.0` | `MIT` | MCP Streamable HTTP 与协议核心实现 | `modelcontextprotocol/typescript-sdk` |
+| **`@modelcontextprotocol/sdk`** | `1.32.3` | `MIT` | MCP Streamable HTTP 与协议核心实现 | `modelcontextprotocol/typescript-sdk` |
 | **`ajv`** | `8.20.0` | `MIT` | 工具调用参数 JSON Schema 校验 | `ajv-validator/ajv` |
 | **`dotenv`** | `16.6.1` | `BSD-2-Clause` | 本地 `.env` 环境变量加载 | `motdotla/dotenv` |
 | **`uuid`** | `14.0.3` | `MIT` | 会话、任务与请求唯一标识符生成 | `uuidjs/uuid` |
-| **`zod`** | `3.25.76` | `MIT` | 协议结构与配置类型校验 | `colinhacks/zod` |
+| **`zod`** | `4.6.7` | `MIT` | 协议结构与配置类型校验 | `colinhacks/zod` |
 
 ---
 

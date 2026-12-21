@@ -1,3 +1,4 @@
+import { skipOrFailPlaywright } from "./helpers/playwright-gate.js";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -212,6 +213,116 @@ test("drop-intake pure logic converts native base64 drops and routes inside vs o
   );
 });
 
+test("selection toolbar rejects stale clipboard snapshots while preserving long-press editing", async (t) => {
+  const pyBin = resolvePythonPlaywrightBin();
+  if (!pyBin) {
+    skipOrFailPlaywright(t, "Python Playwright is unavailable");
+    return;
+  }
+  const source = readFileSync(path.join(REPO_ROOT, "src/ui/public/selection-toolbar.js"));
+  const server = http.createServer((req, res) => {
+    if (req.url === "/selection-toolbar.js") {
+      res.writeHead(200, { "content-type": "text/javascript" }).end(source);
+      return;
+    }
+    res.writeHead(200, { "content-type": "text/html" }).end('<textarea id="composer-input"></textarea><div id="selection-float-bar" hidden></div>');
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => { server.closeAllConnections?.(); server.close(resolve); }));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const script = `
+import json, sys
+from playwright.sync_api import sync_playwright
+with sync_playwright() as p:
+    browser = None
+    for channel in ('msedge', 'chrome', None):
+        try:
+            browser = p.chromium.launch(channel=channel, headless=True) if channel else p.chromium.launch(headless=True)
+            break
+        except Exception:
+            pass
+    if not browser:
+        print('NO_BROWSER')
+        sys.exit(0)
+    page = browser.new_page(viewport={'width': 375, 'height': 812})
+    page.goto(sys.argv[1])
+    result = page.evaluate("""async () => {
+      const { createSelectionToolbarController } = await import('/selection-toolbar.js');
+      const state = { copies: [], mode: 'immediate', pendingCopy: null, pendingRead: null };
+      const ctl = createSelectionToolbarController({
+        isTouchLike: () => true, hasNativeClipboard: () => true,
+        copyText: text => { state.copies.push(text); return state.mode === 'delayed' ? new Promise(resolve => { state.pendingCopy = resolve; }) : Promise.resolve(true); },
+        readClipboardText: () => state.mode === 'delayed' ? new Promise(resolve => { state.pendingRead = resolve; }) : Promise.resolve('beta'),
+      });
+      ctl.bind();
+      const ta = document.getElementById('composer-input');
+      const bar = document.getElementById('selection-float-bar');
+      const open = (value, start, end) => {
+        ta.value = value; ta.focus(); ta.setSelectionRange(start, end);
+        ta.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+      };
+      const click = name => { const button = bar.querySelector('[data-selection-action="' + name + '"]'); if (!button || bar.hidden) throw Error('missing action ' + name); button.click(); };
+      const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+      const checks = {};
+
+      open('> Here is a' + String.fromCharCode(10, 10), 0, 13);
+      ta.value = 'alpha beta gamma'; ta.setSelectionRange(6, 10);
+      click('cut'); await tick();
+      checks.changedSelection = { value: ta.value, copied: state.copies.at(-1) };
+
+      open('> Here is a' + String.fromCharCode(10, 10), 0, 13);
+      ta.value = 'alpha beta gamma'; ta.setSelectionRange(6, 10);
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      checks.inputHidesOldMenu = bar.hidden;
+      open(ta.value, 6, 10); click('cut'); await tick();
+      checks.normalCut = { value: ta.value, copied: state.copies.at(-1) };
+
+      state.mode = 'delayed'; open('alpha beta gamma', 6, 10); click('cut');
+      ta.value = 'user changed text'; ta.setSelectionRange(2, 2); ta.dispatchEvent(new Event('input', { bubbles: true }));
+      state.pendingCopy(true); await tick(); checks.changedValueDuringCut = ta.value;
+
+      open('alpha beta gamma', 6, 10); click('cut'); ta.setSelectionRange(0, 5);
+      state.pendingCopy(true); await tick(); checks.changedSelectionDuringCut = ta.value;
+
+      open('alpha beta gamma', 6, 10); click('cut');
+      ta.value = 'temporary draft'; ta.dispatchEvent(new Event('input', { bubbles: true }));
+      ta.value = 'alpha beta gamma'; ta.setSelectionRange(6, 10); ta.dispatchEvent(new Event('input', { bubbles: true }));
+      state.pendingCopy(true); await tick(); checks.changedAndRestoredDuringCut = ta.value;
+
+      open('alpha beta gamma', 6, 10); click('paste'); ta.setSelectionRange(0, 0);
+      state.pendingRead('X'); await tick(); checks.changedSelectionDuringPaste = ta.value;
+
+      open('alpha beta gamma', 6, 10); click('paste'); ta.value = 'new draft'; ta.dispatchEvent(new Event('input', { bubbles: true }));
+      state.pendingRead('X'); await tick(); checks.changedValueDuringPaste = ta.value;
+
+      state.mode = 'immediate'; open('alpha  gamma', 6, 6); click('paste'); await tick(); checks.normalCollapsedPaste = ta.value;
+      state.mode = 'delayed'; open('alpha beta gamma', 6, 10); click('cut');
+      const replacement = ta.cloneNode(); replacement.value = 'replacement draft'; ta.replaceWith(replacement);
+      state.pendingCopy(true); await tick(); checks.replacedInput = { oldValue: ta.value, newValue: replacement.value };
+      return checks;
+    }""")
+    assert result['changedSelection'] == {'value': 'alpha  gamma', 'copied': 'beta'}, result
+    assert result['inputHidesOldMenu'] is True, result
+    assert result['normalCut'] == {'value': 'alpha  gamma', 'copied': 'beta'}, result
+    assert result['changedValueDuringCut'] == 'user changed text', result
+    assert result['changedSelectionDuringCut'] == 'alpha beta gamma', result
+    assert result['changedAndRestoredDuringCut'] == 'alpha beta gamma', result
+    assert result['changedSelectionDuringPaste'] == 'alpha beta gamma', result
+    assert result['changedValueDuringPaste'] == 'new draft', result
+    assert result['normalCollapsedPaste'] == 'alpha beta gamma', result
+    assert result['replacedInput'] == {'oldValue': 'alpha beta gamma', 'newValue': 'replacement draft'}, result
+    print('SELECTION_SNAPSHOT_OK ' + json.dumps(result, ensure_ascii=False))
+    browser.close()
+`;
+  const result = await runPythonAsync(pyBin, ["-c", script, origin]);
+  assert.equal(result.status, 0, `Selection snapshot browser regression failed:\n${result.stderr}\n${result.stdout}`);
+  if (result.stdout.includes("NO_BROWSER")) {
+    skipOrFailPlaywright(t, "No browser available");
+    return;
+  }
+  assert.match(result.stdout, /SELECTION_SNAPSHOT_OK/);
+});
+
 test("Android shell Kotlin contract suppresses native floating ActionMode safely and bridges clipboard + cross-app drag-drop", () => {
   const mainKt = readFileSync(path.join(REPO_ROOT, "android/app/src/main/java/net/localmcp/mobile/MainActivity.kt"), "utf8");
   const bridgeKt = readFileSync(path.join(REPO_ROOT, "android/app/src/main/java/net/localmcp/mobile/MobileBridge.kt"), "utf8");
@@ -244,7 +355,7 @@ test("Android shell Kotlin contract suppresses native floating ActionMode safely
 test("Playwright E2E: mobile custom selection toolbar (timeline/composer/sidebar), full-pane & out-of-session drop picker, and inline draft session with image upload", async (t) => {
   const pyBin = resolvePythonPlaywrightBin();
   if (!pyBin) {
-    t.skip("Python Playwright not available");
+    skipOrFailPlaywright(t, "Python Playwright not available");
     return;
   }
 
@@ -708,7 +819,7 @@ with sync_playwright() as p:
 
   const pyRes = await runPythonAsync(pyBin, ["-c", pyScript, origin, cookiePair, existingSessionKey], 95000);
   if (String(pyRes.stdout || "").includes("NO_BROWSER")) {
-    t.skip("No browser binary available for Playwright");
+    skipOrFailPlaywright(t, "No browser binary available for Playwright");
     return;
   }
   assert.equal(

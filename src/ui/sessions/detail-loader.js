@@ -1,3 +1,6 @@
+import { existsSync } from "node:fs";
+import path from "node:path";
+
 import { isPidAlive } from "../../agents/process-utils.js";
 import { hydrateTimelineCollabNodes } from "../collab-nodes.js";
 import { annotateSessionsWithProjects } from "../session-index.js";
@@ -32,6 +35,28 @@ import {
 const JSONL_TAIL_ENGINES = new Set(["antigravity", "codex", "claude"]);
 const MAX_TAIL_ANCHOR_SESSIONS = 200;
 const ACTIVE_SQLITE_WRITE_COALESCE_MS = 15_000;
+const DOUBAO_EXPORT_COOLDOWN_MS = 15_000;
+const MAX_DOUBAO_EXPORT_CACHE = 64;
+
+function isDoubaoWithoutLocalTranscript(engine, fp) {
+  if (engine !== "doubao") return false;
+  const sp = String(fp?.sourcePath || "").trim();
+  if (!sp) return true;
+  if (path.basename(sp).toLowerCase() === "db_storage.json") return true;
+  return !existsSync(sp);
+}
+
+function getLatestNonRunningTaskMs(tasksForKey) {
+  if (!Array.isArray(tasksForKey) || tasksForKey.length === 0) return 0;
+  let maxMs = 0;
+  for (const t of tasksForKey) {
+    if (!t) continue;
+    if (t.status === "working" || t.status === "input_required" || t.status === "queued") continue;
+    const ts = Date.parse(t.lastUpdatedAt || t.createdAt || "") || 0;
+    if (ts > maxMs) maxMs = ts;
+  }
+  return maxMs;
+}
 
 export function createDetailLoader({
   agentHub,
@@ -42,10 +67,134 @@ export function createDetailLoader({
   discoveredCollabHints,
   snapshotStore,
   scheduleTaskInspectReconcile,
+  events = null,
+  now = () => Date.now(),
 }) {
   // Maps sessionId -> Map<tailSeq, { sig, fromEnd }> so paging upward from partial tail resolves exact full seq.
   const tailAnchorStore = new Map();
   const lastActiveTurnsFlushAt = new Map();
+  const doubaoExportInflight = new Map();
+  const doubaoExportCooldown = new Map();
+  const doubaoExportCache = new Map();
+
+  function getPriorCachedTimeline(cleanId) {
+    const cachedExport = doubaoExportCache.get(cleanId);
+    if (Array.isArray(cachedExport?.timeline) && cachedExport.timeline.length > 0) {
+      return cachedExport.timeline;
+    }
+    if (uiDb) {
+      try {
+        const dbPage = uiDb.getSessionTurnsPage(cleanId, { before: 0, limit: 200 });
+        if (Array.isArray(dbPage?.timeline) && dbPage.timeline.length > 0) {
+          return dbPage.timeline;
+        }
+      } catch {}
+    }
+    return [];
+  }
+
+  function mergePriorWithLiveTurns(priorTurns, liveTurns) {
+    if (!Array.isArray(priorTurns) || priorTurns.length === 0) return liveTurns;
+    if (!Array.isArray(liveTurns) || liveTurns.length === 0) return priorTurns;
+    const combined = [...priorTurns, ...liveTurns];
+    return combined.map((item, idx) => ({ ...item, seq: idx + 1 }));
+  }
+
+  function scheduleDoubaoAsyncExport(cleanId, sid, sessionObj, { snap, latestFinishedTaskMs = 0 } = {}) {
+    const doubaoProvider = agentHub?.providers?.get?.("doubao");
+    if (!sid || typeof doubaoProvider?.exportSession !== "function") return false;
+    if (doubaoExportInflight.has(cleanId)) return false;
+    const nowMs = now();
+    const lastAttemptAt = doubaoExportCooldown.get(cleanId) || 0;
+    const bypassedForNewTask = Boolean(latestFinishedTaskMs > 0 && latestFinishedTaskMs > lastAttemptAt);
+    if (!bypassedForNewTask && nowMs - lastAttemptAt < DOUBAO_EXPORT_COOLDOWN_MS) {
+      return false;
+    }
+    doubaoExportCooldown.set(cleanId, nowMs);
+    doubaoExportInflight.set(cleanId, true);
+    let exportPromise;
+    try {
+      exportPromise = Promise.resolve(doubaoProvider.exportSession(sid, { cwd: sessionObj?.cwd || "" }));
+    } catch {
+      doubaoExportInflight.delete(cleanId);
+      return false;
+    }
+    const job = exportPromise
+      .then((exported) => {
+        const exportedTimeline = Array.isArray(exported?.timeline) ? exported.timeline : [];
+        if (exportedTimeline.length === 0) return;
+        const { timeline: slimTimeline, detailsByStepId } = stripTimelineStepPayloads(exportedTimeline);
+        const exportedAtMs = Math.max(now(), latestFinishedTaskMs, Number(sessionObj?.mtimeMs || 0));
+        const exportedSize =
+          slimTimeline.reduce(
+            (sum, it) => sum + String(it?.text || "").length + String(it?.output || "").length,
+            0
+          ) || slimTimeline.length;
+        const updatedSession = {
+          ...(sessionObj || {}),
+          ...(exported || {}),
+          id: cleanId,
+          engine: "doubao",
+          sessionId: sid,
+          title:
+            exported?.title && (!isFallbackSessionTitle(exported.title) || !sessionObj?.title)
+              ? exported.title
+              : sessionObj?.title || exported?.title || "",
+          preview: exported?.preview || sessionObj?.preview || "",
+          cwd: sessionObj?.cwd || exported?.cwd || "",
+          source: sessionObj?.source || exported?.source || "doubao_cli",
+          status: sessionObj?.status || exported?.status || "ready",
+          mtimeMs: Math.max(Number(sessionObj?.mtimeMs || 0), Number(exported?.mtimeMs || 0)),
+          turnsMtimeMs: exportedAtMs,
+          totalTurns: slimTimeline.length,
+        };
+        if (doubaoExportCache.has(cleanId)) doubaoExportCache.delete(cleanId);
+        doubaoExportCache.set(cleanId, {
+          timeline: slimTimeline,
+          rawTimeline: exportedTimeline,
+          exportedAtMs,
+          exportedSize,
+          title: updatedSession.title,
+          preview: updatedSession.preview,
+          cwd: updatedSession.cwd,
+        });
+        while (doubaoExportCache.size > MAX_DOUBAO_EXPORT_CACHE) {
+          const oldest = doubaoExportCache.keys().next().value;
+          if (oldest === undefined) break;
+          doubaoExportCache.delete(oldest);
+        }
+        const exportVer = buildDetailVersion(updatedSession, slimTimeline.length, exportedAtMs, exportedSize);
+        stepDetailStore?.saveSessionSteps?.(cleanId, exportVer, detailsByStepId, { coalesceMs: 0 });
+        if (uiDb) {
+          const projectsRaw = snapshotStore?.getCachedProjects?.(snap?.sortedList || []) || [];
+          const [annotated] = annotateSessionsWithProjects([updatedSession], projectsRaw);
+          uiDb.saveSessionTurns(cleanId, {
+            sessionObj: annotated || updatedSession,
+            turns: slimTimeline,
+            sourceMtimeMs: exportedAtMs,
+            sourceSize: exportedSize,
+            parserVer: TURNS_PARSER_VERSION,
+            usage: updatedSession.usage,
+            title: updatedSession.title,
+            preview: updatedSession.preview,
+            status: updatedSession.status,
+            syncSourceFingerprint: false,
+          });
+        }
+        events?.emit?.("change", {
+          type: "session_detail_updated",
+          sessionId: cleanId,
+          source: "doubao_export",
+          time: new Date().toISOString(),
+        });
+      })
+      .catch(() => {})
+      .finally(() => {
+        doubaoExportInflight.delete(cleanId);
+      });
+    doubaoExportInflight.set(cleanId, job);
+    return true;
+  }
 
   function recordTailAnchors(sessionId, tailItems) {
     if (!sessionId || !Array.isArray(tailItems) || tailItems.length === 0) return;
@@ -179,7 +328,11 @@ export function createDetailLoader({
           }
         }
         const liveFp = resolveSourceFingerprint(homeDir, engine, sid, existing, { env: agentHub?.env });
-        const hasDiskTranscript = Boolean(liveFp?.sourcePath && Number(liveFp.size || 0) > 0);
+        const hasDiskTranscript = Boolean(
+          liveFp?.sourcePath &&
+            Number(liveFp.size || 0) > 0 &&
+            !isDoubaoWithoutLocalTranscript(engine, liveFp)
+        );
         if (
           (!liveTimeline || liveTimeline.length === 0) &&
           !hasDiskTranscript &&
@@ -193,17 +346,19 @@ export function createDetailLoader({
           const headTruncated = Boolean(rawOut && out?.truncated && Number(out?.cursor || 0) > 0);
           const outText = headTruncated ? `... (earlier output omitted; showing latest)\n\n${rawOut}` : rawOut;
           if (outText) items.push({ kind: "assistant", text: outText, time: task.lastUpdatedAt || "" });
-          liveSourceSize = Number(out?.totalChars || 0) || outText.length;
           if (Number(out?.mtimeMs) > liveSourceMtimeMs) {
             liveSourceMtimeMs = Number(out.mtimeMs);
           }
-          liveTimeline = foldTimelineItems(items, {
+          const liveFolded = foldTimelineItems(items, {
             maxItems: 0,
             sessionStatus: mergedLive.status,
             cwd: task.cwd || mergedLive.cwd || "",
             collabCtx,
             currentSessionId: cleanId,
           });
+          const priorHistory = getPriorCachedTimeline(cleanId);
+          liveTimeline = mergePriorWithLiveTurns(priorHistory, liveFolded);
+          liveSourceSize = (Number(out?.totalChars || 0) || outText.length) + priorHistory.length;
         }
         if (Array.isArray(liveTimeline) && liveTimeline.length > 0) {
           const { timeline: slimLive, detailsByStepId } = stripTimelineStepPayloads(liveTimeline);
@@ -240,12 +395,17 @@ export function createDetailLoader({
 
     // 2. Fast SQLite turn cache check by (source_mtime_ms, source_size)
     const fp = resolveSourceFingerprint(homeDir, engine, sid, existing, { env: agentHub?.env });
-    const cacheCheckMtime =
-      fp.isSqlite && Number(existing?.sourceMtimeMs) > 0 && existing?.status !== "running" && existing?.status !== "waiting"
+    const isDoubaoNoTranscript = isDoubaoWithoutLocalTranscript(engine, fp);
+    const doubaoTasksForKey = isDoubaoNoTranscript ? getTasksGroupedBySession(agentHub).get(cleanId) || [] : [];
+    const doubaoLatestFinishedTaskMs = isDoubaoNoTranscript ? getLatestNonRunningTaskMs(doubaoTasksForKey) : 0;
+    const cacheCheckMtime = isDoubaoNoTranscript
+      ? 0
+      : fp.isSqlite && Number(existing?.sourceMtimeMs) > 0 && existing?.status !== "running" && existing?.status !== "waiting"
         ? Number(existing.sourceMtimeMs)
         : fp.mtimeMs;
-    const cacheCheckSize =
-      fp.isSqlite && Number(existing?.sourceMtimeMs) > 0 && existing?.status !== "running" && existing?.status !== "waiting"
+    const cacheCheckSize = isDoubaoNoTranscript
+      ? 0
+      : fp.isSqlite && Number(existing?.sourceMtimeMs) > 0 && existing?.status !== "running" && existing?.status !== "waiting"
         ? Number(existing.sourceSize || 0)
         : fp.size;
     if (
@@ -328,7 +488,25 @@ export function createDetailLoader({
         delete merged.parentTitle;
         delete merged.parentEngine;
       }
-      const curVer = buildDetailVersion(merged, dbRow.totalTurns || 0, fp.mtimeMs, fp.size);
+      if (isDoubaoNoTranscript && mergedStatus !== "running" && mergedStatus !== "waiting") {
+        const cachedTurnsMtimeMs = Math.max(
+          Number(dbRow.turnsMtimeMs || 0),
+          Number(doubaoExportCache.get(cleanId)?.exportedAtMs || 0)
+        );
+        if (Number(dbRow.totalTurns || 0) === 0 || doubaoLatestFinishedTaskMs > cachedTurnsMtimeMs) {
+          scheduleDoubaoAsyncExport(cleanId, sid, merged, {
+            snap,
+            latestFinishedTaskMs: doubaoLatestFinishedTaskMs,
+          });
+        }
+      }
+      const verMtime = isDoubaoNoTranscript
+        ? Math.max(Number(fp.mtimeMs || 0), Number(dbRow.turnsMtimeMs || 0))
+        : fp.mtimeMs;
+      const verSize = isDoubaoNoTranscript
+        ? Math.max(Number(fp.size || 0), Number(dbRow.totalTurns || 0))
+        : fp.size;
+      const curVer = buildDetailVersion(merged, dbRow.totalTurns || 0, verMtime, verSize);
       if (version && !before && version === curVer) {
         return { unchanged: true, version: curVer, id: cleanId, session: null };
       }
@@ -444,6 +622,25 @@ export function createDetailLoader({
     let usedLiveTaskFallback = false;
     let liveFallbackMtimeMs = 0;
     let liveFallbackSize = 0;
+    if (isDoubaoNoTranscript && fullTimeline.length === 0 && !isStreamingActive) {
+      const cachedExport = doubaoExportCache.get(cleanId);
+      if (Array.isArray(cachedExport?.timeline) && cachedExport.timeline.length > 0) {
+        fullTimeline = cachedExport.timeline;
+        liveFallbackMtimeMs = Math.max(liveFallbackMtimeMs, Number(cachedExport.exportedAtMs || 0));
+        liveFallbackSize = Math.max(liveFallbackSize, Number(cachedExport.exportedSize || 0));
+        if (doubaoLatestFinishedTaskMs > Number(cachedExport.exportedAtMs || 0)) {
+          scheduleDoubaoAsyncExport(cleanId, sid, merged, {
+            snap,
+            latestFinishedTaskMs: doubaoLatestFinishedTaskMs,
+          });
+        }
+      } else {
+        scheduleDoubaoAsyncExport(cleanId, sid, merged, {
+          snap,
+          latestFinishedTaskMs: doubaoLatestFinishedTaskMs,
+        });
+      }
+    }
     if (fullTimeline.length === 0 && isStreamingActive) {
       const fallbackTask =
         resolvedCal?.authTask || (merged.activeTaskId ? agentHub.store.getTask?.(merged.activeTaskId) : null);
@@ -461,19 +658,21 @@ export function createDetailLoader({
           fallbackItems.push({ kind: "assistant", text: outText, time: fallbackTask.lastUpdatedAt || "" });
         }
         if (fallbackItems.length > 0) {
-          fullTimeline = foldTimelineItems(fallbackItems, {
+          const liveFolded = foldTimelineItems(fallbackItems, {
             maxItems: 0,
             sessionStatus: merged.status,
             cwd: fallbackTask.cwd || merged.cwd || "",
             collabCtx,
             currentSessionId: cleanId,
           });
+          const priorHistory = getPriorCachedTimeline(cleanId);
+          fullTimeline = mergePriorWithLiveTurns(priorHistory, liveFolded);
           usedLiveTaskFallback = true;
           liveFallbackMtimeMs = Math.max(
             Date.parse(fallbackTask.lastUpdatedAt || "") || 0,
             Number(out?.mtimeMs || 0)
           );
-          liveFallbackSize = Number(out?.totalChars || 0) || outText.length || fullTimeline.length;
+          liveFallbackSize = (Number(out?.totalChars || 0) || outText.length || fullTimeline.length) + priorHistory.length;
         }
       }
     }
@@ -548,7 +747,8 @@ export function createDetailLoader({
       };
     }
 
-    if (uiDb && !usedLiveTaskFallback) {
+    const skipEmptyDoubaoCacheWrite = isDoubaoNoTranscript && slimTimeline.length === 0;
+    if (uiDb && !usedLiveTaskFallback && !skipEmptyDoubaoCacheWrite) {
       const nowMs = Date.now();
       const lastFlushAt = lastActiveTurnsFlushAt.get(cleanId) || 0;
       const shouldSkipStreamingWrite = isStreamingActive && nowMs - lastFlushAt < ACTIVE_SQLITE_WRITE_COALESCE_MS;

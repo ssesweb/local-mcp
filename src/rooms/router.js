@@ -222,6 +222,8 @@ export function createRoomsHttpHandler({ roomService, sendJson, readJsonBody }) 
         const member =
           mode === "human"
             ? roomService.addHumanMember(roomId, body || {})
+            : body?.botId
+            ? await roomService.bindBotMember(roomId, body || {})
             : mode === "template" || mode === "template_session" || body?.templateId
             ? await roomService.addMemberFromTemplate(roomId, body || {})
             : roomService.bindExistingSessionMember(roomId, body || {});

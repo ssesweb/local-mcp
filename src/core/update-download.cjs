@@ -102,7 +102,7 @@ function isBinaryUpdateAssetUrl(rawUrl) {
     return false;
   }
   const base = path.posix.basename(parsed.pathname || "").toLowerCase();
-  return /\.(?:zip|msi|dmg|exe|apk)$/.test(base);
+  return /\.(?:zip|msi|dmg|exe|apk|appimage|deb)$/.test(base);
 }
 
 function isGithubProxyRootBase(base) {

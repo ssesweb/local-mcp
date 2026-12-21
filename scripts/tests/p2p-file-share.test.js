@@ -1,3 +1,4 @@
+import { skipOrFailPlaywright } from "./helpers/playwright-gate.js";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
@@ -667,7 +668,7 @@ test("MCP tool surface stays lean: no new share_file tool and expose_port descri
 test("Playwright 7-viewport UI gate: Settings -> Temporary Files subpage (no new top tab, zero overflow, >=13px, <=3px, zero CLS) and /f/<token> landing page", async (t) => {
   const pyBin = resolvePythonPlaywrightBin();
   if (!pyBin) {
-    t.skip("Python playwright unavailable");
+    skipOrFailPlaywright(t, "Python playwright unavailable");
     return;
   }
 

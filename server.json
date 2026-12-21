@@ -3,7 +3,7 @@
   "name": "io.github.ssesweb/local-mcp",
   "title": "LocalMCP",
   "description": "Guarded local MCP server for files, fast search, shell, GUI, and multi-agent orchestration.",
-  "version": "0.2.11",
+  "version": "0.3.0",
   "websiteUrl": "https://localmcp.net",
   "repository": {
     "url": "https://github.com/ssesweb/local-mcp",
@@ -31,7 +31,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "localmcp-cli",
-      "version": "0.2.11",
+      "version": "0.3.0",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"

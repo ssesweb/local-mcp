@@ -8,6 +8,10 @@ import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 
+export function createHandoffError(code, message) {
+  return Object.assign(new Error(message), { code });
+}
+
 export const HANDOFF_SHORTCUT_PREFIX = "↪ @handoff/";
 export const HANDOFF_SHORTCUT_RE = /^\s*(?:↪\s*)?@handoff\/([a-zA-Z0-9_-]{6,32})\s*(?:\r?\n|$)/i;
 export const HANDOFF_REF_RE = /^(?:@handoff\/|handoff:\/\/|hof_)?([a-zA-Z0-9_-]{6,40})$/i;
@@ -45,6 +49,60 @@ export function stripLeadingHandoffShortcut(text) {
     shortId: m[1],
     text: raw.slice(m[0].length),
   };
+}
+
+const ANTIGRAVITY_HANDOFF_RESOURCE_RE = /^\s*Content of localmcp:\/\/handoff\/([a-zA-Z0-9_-]{6,40}):\s*(?:\r?\n|$)/i;
+const TRUNCATED_MARKER_RE = /^<truncated\s+\d+\s+bytes>\s*(?:\r?\n|$)/i;
+
+/**
+ * 剥离 agy acp 落盘 transcript.jsonl 时拼接在首条 USER_INPUT 开头的
+ * `Content of localmcp://handoff/<shortId>:\n{...JSON...}` 资源块前缀。
+ * - 完整 JSON 行：校验为 handoff 载荷后提取 source.title，并返回剥离后的纯净用户提问；
+ * - 跨行截断 JSON（`agy acp` 写紧凑日志产生的 `<truncated N bytes>`）：跳过截断标记与 JSON 尾部行，保留其后的真实提问；
+ * - 头部快扫截断在首行内部：仍识别前缀并正则提取 source.title，丢弃半截 JSON 防止外泄。
+ */
+export function stripAntigravityHandoffResourceBlock(rawText) {
+  const raw = String(rawText ?? "");
+  const m = raw.match(ANTIGRAVITY_HANDOFF_RESOURCE_RE);
+  if (!m) {
+    return { matched: false, shortId: "", sourceTitle: "", text: raw };
+  }
+  const shortId = m[1];
+  const rest = raw.slice(m[0].length);
+  const nlIdx = rest.indexOf("\n");
+  const firstLine = (nlIdx >= 0 ? rest.slice(0, nlIdx) : rest).trim();
+  const after = nlIdx >= 0 ? rest.slice(nlIdx + 1).trim() : "";
+
+  let sourceTitle = "";
+  if (firstLine.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(firstLine);
+      if (parsed && typeof parsed === "object" && (parsed.schemaVersion || parsed.handoffId || parsed.shortId)) {
+        sourceTitle = String(parsed?.source?.title || "").trim();
+        return { matched: true, shortId, sourceTitle, text: after };
+      }
+    } catch {
+      const titleMatch = firstLine.match(/"source"\s*:\s*\{[^{}]*?"title"\s*:\s*"((?:\\.|[^"\\])*)"/);
+      if (titleMatch) {
+        try {
+          sourceTitle = String(JSON.parse(`"${titleMatch[1]}"`) || "").trim();
+        } catch {
+          sourceTitle = titleMatch[1].trim();
+        }
+      }
+      // 兼容 agy acp 紧凑日志将超长 JSON 截断成：<首半截>\n<truncated N bytes>\n<尾半截>\n<用户正文>
+      const truncMatch = after.match(TRUNCATED_MARKER_RE);
+      if (truncMatch) {
+        const afterMarker = after.slice(truncMatch[0].length);
+        const tailNlIdx = afterMarker.indexOf("\n");
+        const cleanAfter = tailNlIdx >= 0 ? afterMarker.slice(tailNlIdx + 1).trim() : "";
+        return { matched: true, shortId, sourceTitle, text: cleanAfter };
+      }
+      return { matched: true, shortId, sourceTitle, text: "" };
+    }
+  }
+
+  return { matched: true, shortId, sourceTitle, text: rest.trim() };
 }
 
 export function supportsProtocolContextHook(engine = "", probe = null) {
@@ -410,6 +468,16 @@ export function initSessionChainsTable(db) {
     CREATE INDEX IF NOT EXISTS idx_session_chains_prev ON session_chains(prev_session_key);
     CREATE INDEX IF NOT EXISTS idx_session_chains_next ON session_chains(next_session_key);
     CREATE INDEX IF NOT EXISTS idx_session_chains_short ON session_chains(short_id);
+
+    CREATE TABLE IF NOT EXISTS session_handoff_requests (
+      source_key TEXT PRIMARY KEY,
+      request_id TEXT NOT NULL,
+      fingerprint TEXT NOT NULL,
+      state TEXT NOT NULL,
+      result_json TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
   `);
 }
 
@@ -456,6 +524,29 @@ function summarizeChainLinks(chainId, links) {
 
 export function createSessionChainsRepository(db) {
   initSessionChainsTable(db);
+
+  const stmtHandoffRequest = db.prepare("SELECT * FROM session_handoff_requests WHERE source_key = ?");
+  const stmtClaimHandoff = db.prepare("INSERT OR IGNORE INTO session_handoff_requests (source_key, request_id, fingerprint, state, created_at, updated_at) VALUES (?, ?, ?, 'dispatching', ?, ?)");
+  const stmtCompleteHandoff = db.prepare("UPDATE session_handoff_requests SET state = 'completed', result_json = ?, updated_at = ? WHERE source_key = ? AND request_id = ? AND state = 'dispatching'");
+
+  function getHandoffRequest(sourceKey) {
+    const row = stmtHandoffRequest.get(sourceKey);
+    if (!row) return null;
+    let result = null;
+    try { if (row.result_json) result = JSON.parse(row.result_json); } catch {}
+    return { sourceKey: row.source_key, requestId: row.request_id, fingerprint: row.fingerprint, state: row.state, result };
+  }
+
+  function claimHandoff(sourceKey, requestId, fingerprint) {
+    const now = new Date().toISOString();
+    const claimed = Number(stmtClaimHandoff.run(sourceKey, requestId, fingerprint, now, now).changes) === 1;
+    return { claimed, request: getHandoffRequest(sourceKey) };
+  }
+
+  function completeHandoff(sourceKey, requestId, result) {
+    const updated = stmtCompleteHandoff.run(JSON.stringify(result), new Date().toISOString(), sourceKey, requestId);
+    if (Number(updated.changes) !== 1) throw createHandoffError("HANDOFF_SAVE_FAILED", "交接结果无法保存，请检查目标会话后再操作");
+  }
 
   const stmtFindChainByKey = db.prepare(
     "SELECT chain_id FROM session_chains WHERE prev_session_key = ? OR next_session_key = ? ORDER BY seq DESC LIMIT 1"
@@ -525,6 +616,10 @@ export function createSessionChainsRepository(db) {
   }
 
   return {
+    durableHandoffs: true,
+    getHandoffRequest,
+    claimHandoff,
+    completeHandoff,
     appendLink,
     getChainForSession,
     findByHandoffRef,

@@ -183,6 +183,9 @@ function buildBootCliRepairCommand(platform = process.platform) {
   if (platform === "win32") {
     return "irm https://raw.githubusercontent.com/ssesweb/local-mcp/main/scripts/install.ps1 | iex";
   }
+  if (platform === "linux") {
+    return "curl -fsSL https://raw.githubusercontent.com/ssesweb/local-mcp/main/scripts/install-linux.sh | bash";
+  }
   return "npx -y localmcp-cli@latest --ui";
 }
 
@@ -2002,6 +2005,9 @@ let healWindowsInstalledShortcuts;
 let isRunningFromMacDmgVolume;
 let isSafeIdleWindow;
 let isUpdateBlockedByCircuit;
+let applyLinuxAutostartSetting;
+let launchLinuxAppImageUpdater;
+let launchLinuxUninstallScript;
 let launchMacAppRelaunch;
 let launchMacDmgMoveToApplications;
 let launchMacSilentInstaller;
@@ -2067,6 +2073,9 @@ if (IS_ELECTRON_MAIN) {
       isRunningFromMacDmgVolume,
       isSafeIdleWindow,
       isUpdateBlockedByCircuit,
+      applyLinuxAutostartSetting,
+      launchLinuxAppImageUpdater,
+      launchLinuxUninstallScript,
       launchMacAppRelaunch,
       launchMacDmgMoveToApplications,
       launchMacSilentInstaller,
@@ -3238,8 +3247,8 @@ class McpDesktopApplication {
       minHeight: 500,
       show: false,
       transparent: false,
-      frame: true,
-      titleBarStyle: isMac ? "hiddenInset" : "hidden",
+      frame: process.platform !== "linux",
+      ...(process.platform !== "linux" ? { titleBarStyle: isMac ? "hiddenInset" : "hidden" } : {}),
       roundedCorners: true,
       ...(isMac ? { trafficLightPosition: { x: 14, y: 11 } } : {}),
       backgroundColor: dark ? "#111110" : "#f5f4f1",
@@ -3383,6 +3392,11 @@ class McpDesktopApplication {
     win.on("close", (event) => {
       this.persistWindowState(win);
       if (this.quitting) return;
+      if (process.platform === "linux" && !this.tray) {
+        this.quitting = true;
+        app.quit();
+        return;
+      }
       const lightweight = this.runtime.settings.lightweightModeOnClose !== false;
       if (lightweight) {
         if (!IS_SMOKE_TEST && !this.runtime.settings.trayLightweightNotified) {
@@ -3737,11 +3751,16 @@ async function doOpenDir(){
   createTray() {
     const snap = this.runtime.getSnapshot();
     const icon = this.trayIcons[snap.trayLevel] || this.trayIcons.stopped;
-    this.tray = new Tray(icon);
-    this.tray.setToolTip(APP_WINDOW_TITLE);
-    this.tray.on("click", () => this.showMainWindow());
-    this.tray.on("double-click", () => this.showMainWindow());
-    this.rebuildTrayMenu(snap);
+    try {
+      this.tray = new Tray(icon);
+      this.tray.setToolTip(APP_WINDOW_TITLE);
+      this.tray.on("click", () => this.showMainWindow());
+      this.tray.on("double-click", () => this.showMainWindow());
+      this.rebuildTrayMenu(snap);
+    } catch (err) {
+      this.tray = null;
+      this.runtime?.writeAppLog?.("warn", `System tray unavailable: ${err?.message || err}`);
+    }
   }
 
   showSystemNotice({ title, body, silent = false, onClick = null, isError = false, durationMs = 0, skipInAppWhenAlreadyStateNotified = false } = {}) {
@@ -4234,6 +4253,18 @@ async function doOpenDir(){
   }
 
   applyAutoLaunchSetting(launchAtStartup, silentStartup) {
+    if (process.platform === "linux") {
+      if (this.runtimePaths?.mode === "dev" || IS_SMOKE_TEST) return;
+      const res = applyLinuxAutostartSetting({
+        enabled: Boolean(launchAtStartup),
+        silentStartup: Boolean(silentStartup),
+        execPath: process.env.APPIMAGE || process.execPath,
+      });
+      if (!res.ok) {
+        this.runtime?.writeAppLog?.("warn", `Failed to update Linux autostart entry: ${res.error || "unknown"}`);
+      }
+      return;
+    }
     try {
       app.setLoginItemSettings({
         openAtLogin: Boolean(launchAtStartup),
@@ -4555,6 +4586,23 @@ async function doOpenDir(){
         }
       }
 
+      if (process.platform === "linux" && prepared.ext === ".appimage" && process.env.APPIMAGE) {
+        prepareMarkers();
+        if (forceSilent) notifyUpdateStart();
+        markUpdaterLaunched();
+        launchLinuxAppImageUpdater({
+          newAppImagePath: prepared.installerPath,
+          targetAppImagePath: process.env.APPIMAGE,
+          currentPid: process.pid,
+          relaunchArgs,
+        });
+        setTimeout(() => {
+          this.quitting = true;
+          app.quit();
+        }, 350);
+        return { ok: true, launchedInstaller: true, silent: true, installerPath: prepared.installerPath };
+      }
+
       await shell.openPath(prepared.installerPath);
       return { ok: true, launchedInstaller: false, installerPath: prepared.installerPath };
     });
@@ -4595,7 +4643,6 @@ async function doOpenDir(){
         activePolicy === "disabled" ||
         !this.runtime.isBundled ||
         this.runtime.mode === "dev" ||
-        this.runtime.hasLocalCodeChanges() ||
         this.runtime.isDownloadActive()
       ) {
         return;
@@ -5080,6 +5127,25 @@ async function doOpenDir(){
               dataDir: this.runtimePaths.dataDir,
               purgeAllData,
             });
+          } else if (process.platform === "linux") {
+            const appImagePath = String(process.env.APPIMAGE || "").trim();
+            if (appImagePath) {
+              launchLinuxUninstallScript({
+                currentPid: process.pid,
+                appImagePath,
+                dataDir: this.runtimePaths.dataDir,
+                purgeAllData,
+              });
+            } else if (this.runtimePaths.mode === "portable") {
+              launchLinuxUninstallScript({
+                currentPid: process.pid,
+                installDir: EXE_DIR,
+                dataDir: this.runtimePaths.dataDir,
+                purgeAllData,
+              });
+            } else {
+              throw new Error("当前为系统包安装（如 .deb），请通过包管理器卸载（例如：sudo apt remove local-mcp）。");
+            }
           } else {
             throw new Error("当前平台暂不支持应用内自动卸载，请手动移除程序目录。");
           }

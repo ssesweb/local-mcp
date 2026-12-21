@@ -479,6 +479,7 @@ function isProtectedSystemOrUserRoot(
       "/Library/Application Support",
       "/Users",
       "/home",
+      "/opt",
       "/usr",
       "/bin",
       "/sbin",
@@ -486,6 +487,9 @@ function isProtectedSystemOrUserRoot(
       "/var",
       "/tmp",
       env.TMPDIR,
+      homedir ? pathApi.join(homedir, ".config") : "",
+      homedir ? pathApi.join(homedir, ".local") : "",
+      homedir ? pathApi.join(homedir, ".local", "bin") : "",
     ]) {
       addProtected(sysPath);
     }
@@ -4102,6 +4106,311 @@ function launchMacUninstallScript({
   return { scriptPath, appBundlePath: safeApp.resolved, dataDir, purgeAllData: Boolean(purgeAllData) };
 }
 
+function getLinuxAutostartFilePath({ env = process.env, homedir = os.homedir() } = {}) {
+  const xdgConfig = String(env?.XDG_CONFIG_HOME || "").trim();
+  const baseConfigDir = xdgConfig || path.posix.join(homedir, ".config");
+  return path.posix.join(baseConfigDir, "autostart", "local-mcp.desktop");
+}
+
+function escapeDesktopExecArg(arg) {
+  const raw = String(arg || "");
+  if (!raw) return '""';
+  if (/^[A-Za-z0-9_./:=+-]+$/.test(raw)) return raw;
+  return `"${raw.replace(/([\\"`$])/g, "\\$1")}"`;
+}
+
+function buildLinuxAutostartDesktopEntry({ execPath, silentStartup = false } = {}) {
+  const cleanExec = String(execPath || "").trim();
+  if (!cleanExec) {
+    throw new Error("execPath is required to generate Linux autostart entry.");
+  }
+  const args = [escapeDesktopExecArg(cleanExec)];
+  if (silentStartup) args.push("--silent");
+  return [
+    "[Desktop Entry]",
+    "Type=Application",
+    "Version=1.0",
+    "Name=LocalMCP",
+    "Name[zh_CN]=本地智控",
+    "Comment=LocalMCP Desktop Client",
+    `Exec=${args.join(" ")}`,
+    "Icon=local-mcp",
+    "Terminal=false",
+    "Categories=Development;Utility;",
+    "StartupNotify=false",
+    "X-GNOME-Autostart-enabled=true",
+    "",
+  ].join("\n");
+}
+
+function applyLinuxAutostartSetting({
+  enabled,
+  silentStartup = false,
+  execPath = process.env.APPIMAGE || process.execPath,
+  env = process.env,
+  homedir = os.homedir(),
+} = {}) {
+  const desktopFile = getLinuxAutostartFilePath({ env, homedir });
+  if (!enabled) {
+    try {
+      if (fs.existsSync(desktopFile)) {
+        fs.rmSync(desktopFile, { force: true });
+      }
+      return { ok: true, enabled: false, desktopFile };
+    } catch (err) {
+      return { ok: false, enabled: false, desktopFile, error: err?.message || String(err) };
+    }
+  }
+  try {
+    fs.mkdirSync(path.dirname(desktopFile), { recursive: true });
+    const content = buildLinuxAutostartDesktopEntry({ execPath, silentStartup });
+    fs.writeFileSync(desktopFile, content, { encoding: "utf8", mode: 0o644 });
+    return { ok: true, enabled: true, desktopFile };
+  } catch (err) {
+    return { ok: false, enabled: true, desktopFile, error: err?.message || String(err) };
+  }
+}
+
+function validateSafeLinuxAppImage(
+  appImagePath,
+  { env = process.env, homedir = os.homedir(), requireExisting = false } = {}
+) {
+  const raw = String(appImagePath || "").trim();
+  if (!raw || raw.includes("\0")) return { ok: false, reason: "empty_appimage_path", resolved: "" };
+  const resolved = path.posix.resolve(raw.replace(/\\/g, "/"));
+  if (!/\.appimage$/i.test(resolved)) {
+    return { ok: false, reason: "not_appimage_file", resolved };
+  }
+  if (isProtectedSystemOrUserRoot(resolved, { platform: "linux", env, homedir })) {
+    return { ok: false, reason: "protected_appimage_path", resolved };
+  }
+  const parentDir = path.posix.dirname(resolved);
+  if (parentDir === "/" || parentDir === "/bin" || parentDir === "/sbin" || parentDir === "/usr/bin") {
+    return { ok: false, reason: "protected_appimage_parent", resolved };
+  }
+  if (requireExisting) {
+    if (!fs.existsSync(resolved)) return { ok: false, reason: "appimage_missing", resolved };
+    const st = fs.lstatSync(resolved);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      return { ok: false, reason: "appimage_not_regular_file", resolved };
+    }
+  }
+  return { ok: true, reason: "ok", resolved };
+}
+
+function buildLinuxAppImageUpdateScript() {
+  return [
+    "#!/bin/sh",
+    "set -u",
+    "i=0",
+    "while [ \"$i\" -lt 120 ]; do",
+    "  if [ -z \"${__MCP_UPD_PID:-}\" ] || ! kill -0 \"${__MCP_UPD_PID:-}\" 2>/dev/null; then",
+    "    break",
+    "  fi",
+    "  sleep 0.25",
+    "  i=$((i + 1))",
+    "done",
+    "if [ -z \"${__MCP_UPD_NEW:-}\" ] || [ ! -f \"${__MCP_UPD_NEW:-}\" ] || [ -z \"${__MCP_UPD_TARGET:-}\" ]; then",
+    "  rm -f \"$0\"",
+    "  exit 1",
+    "fi",
+    "STAGE=\"${__MCP_UPD_TARGET}.staging.$$\"",
+    "BACKUP=\"${__MCP_UPD_TARGET}.bak.$$\"",
+    "rm -f \"$STAGE\" \"$BACKUP\"",
+    "if ! cp -f \"$__MCP_UPD_NEW\" \"$STAGE\"; then",
+    "  rm -f \"$STAGE\" \"$0\"",
+    "  exit 1",
+    "fi",
+    "chmod 755 \"$STAGE\" || true",
+    "if [ -f \"$__MCP_UPD_TARGET\" ]; then",
+    "  mv -f \"$__MCP_UPD_TARGET\" \"$BACKUP\" 2>/dev/null || true",
+    "fi",
+    "if mv -f \"$STAGE\" \"$__MCP_UPD_TARGET\"; then",
+    "  rm -f \"$BACKUP\" \"$__MCP_UPD_NEW\"",
+    "else",
+    "  rm -f \"$STAGE\"",
+    "  if [ -f \"$BACKUP\" ]; then",
+    "    mv -f \"$BACKUP\" \"$__MCP_UPD_TARGET\" 2>/dev/null || true",
+    "  fi",
+    "  rm -f \"$0\"",
+    "  exit 1",
+    "fi",
+    "set -- --hot-relaunch",
+    "if [ \"${__MCP_UPD_SILENT:-0}\" = \"1\" ]; then",
+    "  set -- \"$@\" --silent",
+    "else",
+    "  set -- \"$@\" --show-window",
+    "fi",
+    "if [ \"${__MCP_UPD_RECONNECT:-0}\" = \"1\" ]; then",
+    "  set -- \"$@\" --reconnect-once",
+    "fi",
+    "nohup \"$__MCP_UPD_TARGET\" \"$@\" >/dev/null 2>&1 &",
+    "rm -f \"$0\"",
+  ].join("\n");
+}
+
+function launchLinuxAppImageUpdater({
+  newAppImagePath,
+  targetAppImagePath,
+  currentPid = process.pid,
+  relaunchArgs = [],
+  env = process.env,
+  spawnFn = spawn,
+  tmpDir = os.tmpdir(),
+}) {
+  const safeTarget = validateSafeLinuxAppImage(targetAppImagePath, { env });
+  if (!safeTarget.ok) {
+    throw new Error(`Refusing unsafe Linux AppImage update target (${safeTarget.reason}): ${targetAppImagePath}`);
+  }
+  const safeNew = validateSafeLinuxAppImage(newAppImagePath, { env });
+  if (!safeNew.ok) {
+    throw new Error(`Refusing unsafe Linux AppImage source (${safeNew.reason}): ${newAppImagePath}`);
+  }
+  const scriptPath = path.join(tmpDir, `localmcp-linux-update-${Date.now()}.sh`);
+  fs.writeFileSync(scriptPath, buildLinuxAppImageUpdateScript() + "\n", { encoding: "utf8", mode: 0o700 });
+  fs.chmodSync(scriptPath, 0o700);
+  const args = Array.isArray(relaunchArgs) ? relaunchArgs.map(String) : [];
+  const childEnv = {
+    ...env,
+    __MCP_UPD_PID: String(currentPid),
+    __MCP_UPD_NEW: safeNew.resolved,
+    __MCP_UPD_TARGET: safeTarget.resolved,
+    __MCP_UPD_SILENT: args.includes("--silent") ? "1" : "0",
+    __MCP_UPD_RECONNECT: args.includes("--reconnect-once") ? "1" : "0",
+  };
+  delete childEnv.LOCAL_MCP_HOT_OVERRIDE_ACTIVE;
+  delete childEnv.LOCAL_MCP_BUNDLED_APP_DIR;
+  const child = spawnFn("/bin/sh", [scriptPath], {
+    detached: true,
+    stdio: "ignore",
+    env: childEnv,
+  });
+  child?.unref?.();
+  return { scriptPath, targetAppImagePath: safeTarget.resolved, newAppImagePath: safeNew.resolved };
+}
+
+function buildLinuxUninstallScript() {
+  return [
+    "#!/bin/sh",
+    "i=0",
+    "while [ \"$i\" -lt 120 ]; do",
+    "  if [ -z \"$__MCP_UNINST_PID\" ] || ! kill -0 \"$__MCP_UNINST_PID\" 2>/dev/null; then",
+    "    break",
+    "  fi",
+    "  sleep 0.25",
+    "  i=$((i + 1))",
+    "done",
+    "REMOVED=0",
+    "if [ -n \"$__MCP_UNINST_APPIMAGE\" ] && [ -f \"$__MCP_UNINST_APPIMAGE\" ] && [ ! -L \"$__MCP_UNINST_APPIMAGE\" ]; then",
+    "  case \"$__MCP_UNINST_APPIMAGE\" in",
+    "    *.AppImage|*.appimage)",
+    "      rm -f \"$__MCP_UNINST_APPIMAGE\" && REMOVED=1",
+    "      ;;",
+    "  esac",
+    "elif [ -n \"$__MCP_UNINST_INSTALL_DIR\" ] && [ -d \"$__MCP_UNINST_INSTALL_DIR\" ] && [ ! -L \"$__MCP_UNINST_INSTALL_DIR\" ]; then",
+    "  case \"$__MCP_UNINST_INSTALL_DIR\" in",
+    "    /|\"$HOME\"|/opt|/usr|/bin|/sbin|/etc|/var|/tmp) ;;",
+    "    *)",
+    "      if [ -f \"$__MCP_UNINST_INSTALL_DIR/portable.flag\" ]; then",
+    "        for entry in \"$__MCP_UNINST_INSTALL_DIR\"/* \"$__MCP_UNINST_INSTALL_DIR\"/.*; do",
+    "          base=$(basename \"$entry\")",
+    "          if [ \"$base\" = \".\" ] || [ \"$base\" = \"..\" ] || [ \"$base\" = \"data\" ]; then continue; fi",
+    "          [ -e \"$entry\" ] || [ -L \"$entry\" ] || continue",
+    "          rm -rf \"$entry\"",
+    "        done",
+    "        REMOVED=1",
+    "      fi",
+    "      ;;",
+    "  esac",
+    "fi",
+    "if [ -n \"$__MCP_UNINST_DESKTOP_FILE\" ] && [ -f \"$__MCP_UNINST_DESKTOP_FILE\" ]; then",
+    "  rm -f \"$__MCP_UNINST_DESKTOP_FILE\" 2>/dev/null || true",
+    "fi",
+    "if [ -n \"$__MCP_UNINST_AUTOSTART\" ] && [ -f \"$__MCP_UNINST_AUTOSTART\" ]; then",
+    "  rm -f \"$__MCP_UNINST_AUTOSTART\" 2>/dev/null || true",
+    "fi",
+    "if [ \"$__MCP_UNINST_PURGE\" = \"1\" ] && [ \"$REMOVED\" = \"1\" ] && [ -n \"$__MCP_UNINST_DATA_DIR\" ] && [ -d \"$__MCP_UNINST_DATA_DIR\" ] && [ ! -L \"$__MCP_UNINST_DATA_DIR\" ]; then",
+    "  DATA_BASE=$(basename \"$__MCP_UNINST_DATA_DIR\")",
+    "  case \"$__MCP_UNINST_DATA_DIR\" in",
+    "    /|\"$HOME\"|\"$HOME/.config\"|\"$HOME/.local\"|/opt*|/usr*|/etc*) ;;",
+    "    *)",
+    "      if [ \"$DATA_BASE\" = \"local-mcp\" ] || [ \"$DATA_BASE\" = \"data\" ]; then",
+    "        rm -rf \"$__MCP_UNINST_DATA_DIR\"",
+    "      fi",
+    "      ;;",
+    "  esac",
+    "fi",
+    "rm -f \"$0\"",
+  ].join("\n");
+}
+
+function launchLinuxUninstallScript({
+  currentPid = process.pid,
+  appImagePath = "",
+  installDir = "",
+  dataDir = "",
+  purgeAllData = false,
+  env = process.env,
+  homedir = os.homedir(),
+  spawnFn = spawn,
+  tmpDir = os.tmpdir(),
+}) {
+  let safeAppImage = "";
+  let safeInstallDir = "";
+  if (appImagePath) {
+    const chk = validateSafeLinuxAppImage(appImagePath, { env, homedir });
+    if (!chk.ok) {
+      throw new Error(`Refusing unsafe Linux uninstall appImagePath (${chk.reason}): ${appImagePath}`);
+    }
+    safeAppImage = chk.resolved;
+  } else if (installDir) {
+    const chk = validateSafeInstallDir(installDir, { platform: "linux", env, homedir });
+    if (!chk.ok) {
+      throw new Error(`Refusing unsafe Linux uninstall installDir (${chk.reason}): ${installDir}`);
+    }
+    safeInstallDir = chk.resolved;
+  } else {
+    throw new Error("Unable to resolve removable Linux AppImage or portable install directory.");
+  }
+
+  if (purgeAllData && dataDir) {
+    const safeData = validateSafeDataDir(dataDir, { platform: "linux", env, homedir });
+    if (!safeData.ok) {
+      throw new Error(`Refusing unsafe Linux uninstall dataDir (${safeData.reason}): ${dataDir}`);
+    }
+  }
+
+  const xdgData = String(env?.XDG_DATA_HOME || "").trim() || path.posix.join(homedir, ".local", "share");
+  const desktopEntryFile = path.posix.join(xdgData, "applications", "local-mcp.desktop");
+  const autostartFile = getLinuxAutostartFilePath({ env, homedir });
+
+  const scriptPath = path.join(tmpDir, `localmcp-linux-uninstall-${Date.now()}.sh`);
+  fs.writeFileSync(scriptPath, buildLinuxUninstallScript() + "\n", { encoding: "utf8", mode: 0o700 });
+  fs.chmodSync(scriptPath, 0o700);
+  const child = spawnFn("/bin/sh", [scriptPath], {
+    detached: true,
+    stdio: "ignore",
+    env: {
+      ...env,
+      __MCP_UNINST_PID: String(currentPid),
+      __MCP_UNINST_APPIMAGE: safeAppImage,
+      __MCP_UNINST_INSTALL_DIR: safeInstallDir,
+      __MCP_UNINST_DATA_DIR: String(dataDir || ""),
+      __MCP_UNINST_PURGE: purgeAllData ? "1" : "0",
+      __MCP_UNINST_DESKTOP_FILE: desktopEntryFile,
+      __MCP_UNINST_AUTOSTART: autostartFile,
+    },
+  });
+  child?.unref?.();
+  return {
+    scriptPath,
+    appImagePath: safeAppImage,
+    installDir: safeInstallDir,
+    dataDir,
+    purgeAllData: Boolean(purgeAllData),
+  };
+}
+
 module.exports = {
   compareSemver,
   readPackagedBinVersions,
@@ -4174,4 +4483,12 @@ module.exports = {
   prestageAppDeltaZip,
   verifyStagedAppDirSmoke,
   applyPreparedFullUpdateLocked,
+  getLinuxAutostartFilePath,
+  buildLinuxAutostartDesktopEntry,
+  applyLinuxAutostartSetting,
+  validateSafeLinuxAppImage,
+  buildLinuxAppImageUpdateScript,
+  launchLinuxAppImageUpdater,
+  buildLinuxUninstallScript,
+  launchLinuxUninstallScript,
 };

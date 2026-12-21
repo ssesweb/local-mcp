@@ -265,6 +265,7 @@ export function createRoomService({
   scheduleTickMs = 15_000,
   remoteTaskPollMs = 2000,
   remoteTaskMaxPollFailures = 60,
+  getBotStore = null,
 } = {}) {
   let activeDb = uiDb?.rooms ? uiDb : null;
   let ownsDb = false;
@@ -295,6 +296,12 @@ export function createRoomService({
       deviceId: String(selfInfo?.deviceId || config?.state?.deviceId || "local"),
       deviceLabel: String(selfInfo?.displayName || config?.state?.serverName || "Local"),
     };
+  }
+
+  function requireAgentDispatchEnabled() {
+    if (config?.state?.allowAgents === false) {
+      throw new Error("ALLOW_AGENTS is disabled in LocalMCP settings.");
+    }
   }
 
   function resolveDeviceLabel(deviceId, fallback = "") {
@@ -674,9 +681,10 @@ export function createRoomService({
     return ok;
   }
 
-  function bindExistingSessionMember(roomId, input = {}) {
+  function bindExistingSessionMember(roomId, input = {}, { validatedBot = null } = {}) {
     const room = repo.getRoom(roomId);
     if (!room) throw new Error(`Room not found: ${roomId}`);
+    if (input.botId && !validatedBot) throw new Error("Bot membership requires validated Bot identity.");
     const self = getSelfDeviceInfo();
     let engine = String(input.engine || "").trim();
     let sessionId = String(input.sessionId || "").trim();
@@ -716,6 +724,7 @@ export function createRoomService({
 
     const member = repo.addMember({
       roomId: room.id,
+      botId: validatedBot?.botId || "",
       alias: defaultAlias,
       displayName: String(input.displayName || defaultAlias).trim(),
       kind: "bound_session",
@@ -741,6 +750,22 @@ export function createRoomService({
     }
     emit({ type: "room_updated", roomId: room.id, action: "member_added", memberId: member.id });
     return member;
+  }
+
+  async function bindBotMember(roomId, input = {}) {
+    if (typeof getBotStore !== "function") throw new Error("Bot service is unavailable.");
+    const botId = String(input.botId || "").trim();
+    const store = await getBotStore();
+    const bot = botId && store.get(botId);
+    const runtime = bot && store.runtime(botId);
+    if (!bot?.enabled || !runtime?.deviceId || !runtime.engine || !runtime.sessionId) throw new Error("An enabled Bot with an active session is required.");
+    if (bot.homeDeviceId !== getSelfDeviceInfo().deviceId || runtime.deviceId !== bot.homeDeviceId) throw new Error("Remote Bot membership is not available yet.");
+    if (repo.listMembers(roomId).some((member) => member.botId === botId)) throw new Error("Bot is already a member of this room.");
+    return bindExistingSessionMember(roomId, {
+      botId, alias: input.alias || bot.name, displayName: input.displayName || bot.name,
+      deviceId: runtime.deviceId, engine: runtime.engine, sessionId: runtime.sessionId,
+      model: bot.defaultModel || "", role: input.role, setAsMaster: input.setAsMaster,
+    }, { validatedBot: bot });
   }
 
   function addHumanMember(roomId, input = {}, { actorMemberId = "" } = {}) {
@@ -878,6 +903,7 @@ export function createRoomService({
     const actor = resolveActorMember(room.id, actorMemberId || patch.actorMemberId || "");
     const cleanPatch = { ...patch };
     delete cleanPatch.actorMemberId;
+    if (Object.hasOwn(cleanPatch, "botId") && cleanPatch.botId !== member.botId) throw new Error("Bot identity cannot be changed through member settings.");
 
     if (isHumanMember(member)) {
       if (cleanPatch.setAsMaster || cleanPatch.setMaster || cleanPatch.role === "master") {
@@ -1038,6 +1064,8 @@ export function createRoomService({
     title = "",
     effort = "",
   }) {
+    if (member.botId) throw new Error("Bot group delivery is unavailable until its permissions and delivery recovery are connected.");
+    requireAgentDispatchEnabled();
     const self = getSelfDeviceInfo();
     const isRemote = Boolean(member.deviceId && member.deviceId !== self.deviceId && peerGateway);
     const effectiveCwd = isRemote
@@ -1134,8 +1162,12 @@ export function createRoomService({
     isBypassArbiter = false,
     rawPromptAlreadyFormatted = false,
   }) {
+    requireAgentDispatchEnabled();
     if (isHumanMember(member)) {
       return { ok: false, error: "Cannot dispatch agent task to human member.", member };
+    }
+    if (member.botId) {
+      return { ok: false, error: "Bot group delivery is unavailable until its permissions and delivery recovery are connected.", member };
     }
     const master = getMasterMember(room.id);
     const tpl = member.templateId ? repo.getTemplate(member.templateId) : null;
@@ -1524,26 +1556,10 @@ export function createRoomService({
       }
     }
     const text = String(content || "").trim();
-    const resolvedAttachments =
-      Array.isArray(attachments) && attachments.length > 0 && typeof attachmentStore?.resolveAttachments === "function"
-        ? await attachmentStore.resolveAttachments(attachments)
-        : [];
-    const storedAttachments = resolvedAttachments.map(normalizeStoredRoomAttachment).filter(Boolean);
-    if (!text && storedAttachments.length === 0) {
+    if (!text && (!Array.isArray(attachments) || attachments.length === 0)) {
       throw new Error("Message content is required.");
     }
 
-    const members = ensureRoomOwnerMember(room.id);
-    const aiMembers = members.filter((m) => !isHumanMember(m));
-    const actor = resolveActorMember(room.id, actorMemberId);
-    const ownerProfile = repo.getOwnerProfile();
-    const resolvedSenderName =
-      String(senderAlias || senderName || "").trim() ||
-      actor?.nickname ||
-      actor?.displayName ||
-      ownerProfile.displayName ||
-      "User";
-    const master = getMasterMember(room.id);
     const parsedSlash = parseSlashPresetCommand(text);
     const normalizedPresets = [];
     const seenPreset = new Set();
@@ -1558,8 +1574,117 @@ export function createRoomService({
     const normalizedSkills = normalizeRoomStringList(skills, { maxItems: 8 });
     const normalizedCapabilities = normalizeRoomStringList(capabilities, { maxItems: 6, lowerCase: true });
     const bodyText = parsedSlash.matched ? parsedSlash.remainingPrompt || "" : text;
-    const parsedMentions = parseMessageMentions(bodyText || text, members);
+    const planTargets = () => {
+      const liveRoom = repo.getRoom(room.id);
+      if (!liveRoom) throw new Error(`Room not found: ${room.id}`);
+      // The preflight itself must never create a member or update a room.
+      const storedMembers = repo.listMembers(room.id);
+      const profile = repo.getOwnerProfile({ createIfMissing: false });
+      const existingOwner = storedMembers.find(
+        (m) => isHumanMember(m) && (m.role === "owner" || (profile?.ownerId && m.ownerId === profile.ownerId))
+      );
+      const members = existingOwner ? storedMembers : [
+        { id: "__pending_room_owner__", alias: profile?.alias || "me", kind: "human", role: "owner" },
+        ...storedMembers,
+      ];
+      const aiMembers = members.filter((m) => !isHumanMember(m));
+      const master = getMasterMember(room.id);
+      const parsedMentions = parseMessageMentions(bodyText || text, members);
 
+      const targetsToWake = [];
+      const seenIds = new Set();
+      const addTarget = (member, reason, promptOverride = "", presetOverride = "") => {
+        if (!member || isHumanMember(member) || seenIds.has(member.id)) return;
+        seenIds.add(member.id);
+        targetsToWake.push({
+          member,
+          reason,
+          prompt: promptOverride !== "" ? promptOverride : bodyText,
+          preset: presetOverride || activePreset,
+        });
+      };
+
+      // 1. Zero-Token local keyword / regex / slash declarative triggers
+      const roomTriggers = repo.listTriggers(room.id);
+      const firedTriggerIds = [];
+      for (const trg of roomTriggers) {
+        if (!trg.enabled) continue;
+        if (trg.triggerType === "keyword_regex_slash" && text) {
+          const hit = matchKeywordRegexSlash(trg, text);
+          if (hit.matched) {
+            firedTriggerIds.push(trg.id);
+            const targetAlias = String(trg.action?.targetAlias || "").trim();
+            const trgTarget = targetAlias
+              ? aiMembers.find((m) => m.alias.toLowerCase() === targetAlias.toLowerCase()) || master
+              : master;
+            const trgPreset = normalizeWorkflowPresetId(trg.action?.preset || activePreset);
+            const promptTpl = String(trg.action?.promptTemplate || "").trim();
+            const finalPrompt = promptTpl
+              ? promptTpl.replace(/\{\{\s*message\s*\}\}/gi, hit.remainingText || text)
+              : hit.remainingText || text;
+            addTarget(trgTarget, `trigger:${trg.name}`, finalPrompt, trgPreset);
+          }
+        } else if (trg.triggerType === "mention_or_master") {
+          const hit = matchMentionOrMasterTrigger(trg, {
+            text: bodyText,
+            members: aiMembers,
+            masterMember: master,
+            senderKind: "human",
+          });
+          if (hit.matched) {
+            firedTriggerIds.push(trg.id);
+            for (const tm of hit.targets) {
+              addTarget(tm, `trigger:${trg.name}`);
+            }
+          }
+        }
+      }
+
+      // 2. Explicit @mentions routing (never dispatch AI tasks to human members)
+      if (parsedMentions.mentionAll) {
+        for (const m of aiMembers) addTarget(m, "mention_all");
+      } else {
+        for (const m of parsedMentions.matchedMembers) addTarget(m, "mention");
+        if (parsedMentions.mentionMaster && master) addTarget(master, "mention_master");
+      }
+
+      // 3. Locked Master default routing when human sends unmentioned message (skip if human only @mentioned another human)
+      const mentionedOnlyHumans =
+        parsedMentions.matchedMembers.length > 0 &&
+        parsedMentions.matchedMembers.every((m) => isHumanMember(m)) &&
+        !parsedMentions.mentionMaster &&
+        !parsedMentions.mentionAll;
+      if (targetsToWake.length === 0 && !mentionedOnlyHumans && liveRoom.mode === "locked_master" && master) {
+        addTarget(master, "locked_master_default");
+      }
+
+      return { parsedMentions, targetsToWake, firedTriggerIds };
+    };
+    let { parsedMentions, targetsToWake, firedTriggerIds } = planTargets();
+
+    // Do not persist a chain, message or trigger firing for a forbidden dispatch.
+    if (targetsToWake.length > 0) requireAgentDispatchEnabled();
+
+    const resolvedAttachments =
+      Array.isArray(attachments) && attachments.length > 0 && typeof attachmentStore?.resolveAttachments === "function"
+        ? await attachmentStore.resolveAttachments(attachments)
+        : [];
+    // Attachment resolution may yield while permission, membership or triggers change.
+    ({ parsedMentions, targetsToWake, firedTriggerIds } = planTargets());
+    if (targetsToWake.length > 0) requireAgentDispatchEnabled();
+    const storedAttachments = resolvedAttachments.map(normalizeStoredRoomAttachment).filter(Boolean);
+    if (!text && storedAttachments.length === 0) {
+      throw new Error("Message content is required.");
+    }
+
+    const actor = resolveActorMember(room.id, actorMemberId);
+    const ownerProfile = repo.getOwnerProfile();
+    const resolvedSenderName =
+      String(senderAlias || senderName || "").trim() ||
+      actor?.nickname ||
+      actor?.displayName ||
+      ownerProfile.displayName ||
+      "User";
     const arbiterTrg = repo.listTriggers(room.id).find((t) => t.builtinKey === BUILTIN_TRIGGER_KEYS.SOFT_ARBITER);
     const effectiveSoftLimit = Number(arbiterTrg?.config?.softLimit || room.chainSoftLimit || DEFAULT_CHAIN_SOFT_LIMIT);
     const effectiveHardLimit = Math.min(50, Number(arbiterTrg?.config?.hardLimit || room.chainHardLimit || DEFAULT_CHAIN_HARD_LIMIT));
@@ -1601,72 +1726,9 @@ export function createRoomService({
     repo.updateRoom(room.id, { activeChainId: chain.chainId, status: "ready" });
     emit({ type: "room_message", roomId: room.id, message: msg });
 
-    const targetsToWake = [];
-    const seenIds = new Set();
-    const addTarget = (member, reason, promptOverride = "", presetOverride = "") => {
-      if (!member || isHumanMember(member) || seenIds.has(member.id)) return;
-      seenIds.add(member.id);
-      targetsToWake.push({
-        member,
-        reason,
-        prompt: promptOverride !== "" ? promptOverride : bodyText,
-        preset: presetOverride || activePreset,
-      });
-    };
-
-    // 1. Zero-Token local keyword / regex / slash declarative triggers
-    const roomTriggers = repo.listTriggers(room.id);
-    for (const trg of roomTriggers) {
-      if (!trg.enabled) continue;
-      if (trg.triggerType === "keyword_regex_slash" && text) {
-        const hit = matchKeywordRegexSlash(trg, text);
-        if (hit.matched) {
-          repo.recordTriggerFire(trg.id, { status: "fired" });
-          const targetAlias = String(trg.action?.targetAlias || "").trim();
-          const trgTarget = targetAlias
-            ? aiMembers.find((m) => m.alias.toLowerCase() === targetAlias.toLowerCase()) || master
-            : master;
-          const trgPreset = normalizeWorkflowPresetId(trg.action?.preset || activePreset);
-          const promptTpl = String(trg.action?.promptTemplate || "").trim();
-          const finalPrompt = promptTpl
-            ? promptTpl.replace(/\{\{\s*message\s*\}\}/gi, hit.remainingText || text)
-            : hit.remainingText || text;
-          addTarget(trgTarget, `trigger:${trg.name}`, finalPrompt, trgPreset);
-          emit({ type: "room_trigger_fired", roomId: room.id, triggerId: trg.id, ok: true });
-        }
-      } else if (trg.triggerType === "mention_or_master") {
-        const hit = matchMentionOrMasterTrigger(trg, {
-          text: bodyText,
-          members: aiMembers,
-          masterMember: master,
-          senderKind: "human",
-        });
-        if (hit.matched) {
-          repo.recordTriggerFire(trg.id, { status: "fired" });
-          for (const tm of hit.targets) {
-            addTarget(tm, `trigger:${trg.name}`);
-          }
-          emit({ type: "room_trigger_fired", roomId: room.id, triggerId: trg.id, ok: true });
-        }
-      }
-    }
-
-    // 2. Explicit @mentions routing (never dispatch AI tasks to human members)
-    if (parsedMentions.mentionAll) {
-      for (const m of aiMembers) addTarget(m, "mention_all");
-    } else {
-      for (const m of parsedMentions.matchedMembers) addTarget(m, "mention");
-      if (parsedMentions.mentionMaster && master) addTarget(master, "mention_master");
-    }
-
-    // 3. Locked Master default routing when human sends unmentioned message (skip if human only @mentioned another human)
-    const mentionedOnlyHumans =
-      parsedMentions.matchedMembers.length > 0 &&
-      parsedMentions.matchedMembers.every((m) => isHumanMember(m)) &&
-      !parsedMentions.mentionMaster &&
-      !parsedMentions.mentionAll;
-    if (targetsToWake.length === 0 && !mentionedOnlyHumans && room.mode === "locked_master" && master) {
-      addTarget(master, "locked_master_default");
+    for (const triggerId of firedTriggerIds) {
+      repo.recordTriggerFire(triggerId, { status: "fired" });
+      emit({ type: "room_trigger_fired", roomId: room.id, triggerId, ok: true });
     }
 
     const promptBuilder =
@@ -1832,6 +1894,17 @@ export function createRoomService({
     }
 
     return null;
+  }
+
+  function resolveExternalRoomMember(roomId, peerDeviceId, alias = "") {
+    const peerId = String(peerDeviceId || "").trim();
+    if (!peerId || !repo.getRoom(roomId)) throw new Error("Room membership required.");
+    const candidates = repo.listMembers(roomId).filter((m) => m.memberOrigin === "external_contact" && m.deviceId === peerId);
+    const cleanAlias = String(alias || "").trim().replace(/^@+/, "").toLowerCase();
+    const matching = cleanAlias ? candidates.filter((m) => m.alias.toLowerCase() === cleanAlias || m.sessionKey.toLowerCase() === cleanAlias) : [];
+    if (matching.length === 1) return matching[0];
+    if (!cleanAlias && candidates.length === 1) return candidates[0];
+    throw new Error("Room membership required.");
   }
 
   async function postAgentMessage(
@@ -2455,6 +2528,7 @@ export function createRoomService({
   }
 
   async function runScheduleProbeTrigger(roomId, triggerId) {
+    requireAgentDispatchEnabled();
     const room = repo.getRoom(roomId);
     const trg = repo.getTrigger(triggerId);
     if (!room || !trg || trg.roomId !== room.id) {
@@ -2520,6 +2594,7 @@ export function createRoomService({
   }
 
   async function handleInboundWebhook(roomId, triggerId, { token = "", headers = {}, body = {} } = {}) {
+    if (config?.state?.allowAgents === false) return { ok: false, status: 403, error: "ALLOW_AGENTS is disabled in LocalMCP settings." };
     const room = repo.getRoom(roomId);
     const trg = repo.getTrigger(triggerId);
     if (!room || !trg || trg.roomId !== room.id) {
@@ -2576,6 +2651,7 @@ export function createRoomService({
   }
 
   async function dispatchRoomFromMcp({ roomId, target = "", prompt = "", preset = "", fromAgent = "" } = {}) {
+    requireAgentDispatchEnabled();
     const room = repo.getRoom(roomId);
     if (!room) throw new Error(`Room not found: ${roomId}`);
     const members = repo.listMembers(room.id);
@@ -2853,6 +2929,7 @@ export function createRoomService({
   }
 
   async function answerPendingQuestion(questionId, { selectedOptions = [], freeText = "", answeredBy = "user" } = {}) {
+    requireAgentDispatchEnabled();
     const existing = repo.getPendingQuestion(questionId);
     if (!existing) throw new Error(`Pending question not found: ${questionId}`);
     const normalizedSelected = (Array.isArray(selectedOptions) ? selectedOptions : [])
@@ -3011,7 +3088,7 @@ export function createRoomService({
   const scheduleFailCounts = new Map();
 
   async function tickScheduleTriggers() {
-    if (closed || scheduleTickInFlight) return;
+    if (closed || scheduleTickInFlight || config?.state?.allowAgents === false) return;
     scheduleTickInFlight = true;
     try {
       const now = Date.now();
@@ -3220,6 +3297,7 @@ export function createRoomService({
     saveOwnerProfile,
     addHumanMember,
     bindExistingSessionMember,
+    bindBotMember,
     addMemberFromTemplate,
     updateMember,
     removeMember,
@@ -3227,6 +3305,7 @@ export function createRoomService({
     clearRoomMessages,
     postHumanMessage,
     postAgentMessage,
+    resolveExternalRoomMember,
     killRoom,
     readRoomContext,
     listTriggers,

@@ -1,3 +1,4 @@
+import { skipOrFailPlaywright } from "./helpers/playwright-gate.js";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
@@ -591,7 +592,7 @@ test("Cold-start deep-link helper locks mobileDetailOpen for uncached brand-new 
 test("Real mobile browser E2E: keyless link paste hint, SameSite=Lax cookie, and cold-start new session deep-link lock", async (t) => {
   const pyBin = resolvePythonPlaywrightBin();
   if (!pyBin) {
-    t.skip("Python Playwright not available in this environment");
+    skipOrFailPlaywright(t, "Python Playwright not available in this environment");
     return;
   }
   const { dir, home, workspace, origin, secret } = await startTestUiServer(t);

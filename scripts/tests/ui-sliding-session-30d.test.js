@@ -1,3 +1,4 @@
+import { skipOrFailPlaywright } from "./helpers/playwright-gate.js";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
@@ -499,6 +500,23 @@ test("Web Cookie 30-day sliding session throttles within 24h, auto-renews on day
   assert.equal(rotatedBearerRes.headers.get("x-localmcp-renewed-token"), null);
 });
 
+test("Android WebView preflight allows all headers for binary attachment chunks", async (t) => {
+  const { origin } = await startSlidingAuthServer(t);
+  const requested = ["authorization", "content-type", "x-localmcp-client", "x-upload-id", "x-chunk-index"];
+  const response = await fetch(`${origin}/api/ui/attachments/upload/chunk?uploadId=up_test&chunkIndex=0`, {
+    method: "OPTIONS",
+    headers: {
+      origin: MOBILE_ORIGIN,
+      "access-control-request-method": "POST",
+      "access-control-request-headers": requested.join(", "),
+    },
+  });
+  assert.equal(response.status, 204);
+  assert.equal(response.headers.get("access-control-allow-origin"), MOBILE_ORIGIN);
+  const allowed = (response.headers.get("access-control-allow-headers") || "").toLowerCase().split(/\s*,\s*/);
+  assert.deepEqual(requested.filter((name) => !allowed.includes(name)), []);
+});
+
 test("Android APK appassets.androidplatform.net CORS, Bearer login, throttled renewal, WS subprotocol/ticket, WebRTC signal, and strict browser Cookie CSRF", async (t) => {
   const peerMap = new Map([
     ["android-peer-1", { deviceId: "android-peer-1", peerToken: "lmcp_pt_mobile_001", permission: "full" }],
@@ -568,6 +586,16 @@ test("Android APK appassets.androidplatform.net CORS, Bearer login, throttled re
   assert.ok(mobileLoginJson.token.startsWith("lmcp_ui_v3."));
   assert.equal(mobileLoginJson.expiresAt, srv.getNow() + 30 * DAY_MS);
   let mobileToken = mobileLoginJson.token;
+
+  const connectionInfo = await fetch(`${origin}/api/ui/connection-info`, {
+    headers: { origin: MOBILE_ORIGIN, "x-localmcp-client": "mobile-app", authorization: `Bearer ${mobileToken}` },
+  });
+  assert.equal(connectionInfo.status, 200);
+  assert.match(connectionInfo.headers.get("cache-control") || "", /no-store/);
+  const info = await connectionInfo.json();
+  assert.equal(info.deviceId, srv.config.state.deviceId);
+  assert.equal(info.secretKey, secret);
+  assert.equal(new URL(info.url).pathname, "/mcp");
 
   // Same-day Bearer request (+2h): succeeds with CORS, NO renewal header spam
   srv.advanceMs(2 * HOUR_MS);
@@ -755,7 +783,7 @@ test("Android APK appassets.androidplatform.net CORS, Bearer login, throttled re
 test("Frontend app.js window.mcpMobile unified layer routes cross-origin fetch/WS/WebRTC and invokes onTokenRenewed in real browser WebViewAssetLoader simulation", async (t) => {
   const pyBin = resolvePythonPlaywrightBin();
   if (!pyBin) {
-    t.skip("Python Playwright not available in this environment");
+    skipOrFailPlaywright(t, "Python Playwright not available in this environment");
     return;
   }
 

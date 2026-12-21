@@ -45,6 +45,8 @@ export function syncVersionArtifacts({ rootDir = ROOT, env = process.env } = {})
 
   const repoBase = String(pkg.repository?.url || "").replace(/^git\+/, "").replace(/\.git$/, "");
   const dlBase = `${repoBase}/releases/download/v${ver}`;
+  const stableParts = /^(\d+)\.(\d+)\.(\d+)$/.exec(ver)?.slice(1).map(Number);
+  const hasLinuxDesktop = Boolean(stableParts && (stableParts[0] > 0 || stableParts[1] > 3 || (stableParts[1] === 3 && stableParts[2] >= 1)));
 
   // 1. Sync version.json
   const versionJsonPath = path.join(rootDir, "version.json");
@@ -71,6 +73,10 @@ export function syncVersionArtifacts({ rootDir = ROOT, env = process.env } = {})
       winPortable: `${dlBase}/LocalMCP-${ver}-win-x64-portable.zip`,
       macZip: `${dlBase}/LocalMCP-${ver}-mac-arm64.zip`,
       macDmg: `${dlBase}/LocalMCP-${ver}-mac-arm64.dmg`,
+      ...(hasLinuxDesktop ? {
+        linuxAppImage: `${dlBase}/LocalMCP-${ver}-linux-x64.AppImage`,
+        linuxDeb: `${dlBase}/LocalMCP-${ver}-linux-x64.deb`,
+      } : {}),
       appDeltaZip: `${dlBase}/LocalMCP-${ver}-app.zip`,
       appManifest: `${dlBase}/LocalMCP-app-manifest.json`,
       checksums: `${dlBase}/SHA256SUMS.txt`,

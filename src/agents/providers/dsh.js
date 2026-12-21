@@ -11,6 +11,7 @@ import {
   evaluateEngineAvailability,
   inspectDshAuth,
 } from "../availability.js";
+import { decompressZstdSync } from "../../core/zstd-utils.js";
 import { pushViaCua, stopViaCua } from "../cua-push.js";
 import { resolveEngineDispatchDefaults } from "../model-catalog.js";
 import { resolveDshPermissionArgs } from "../permission-modes.js";
@@ -89,16 +90,38 @@ export function readDshBrowserSessionSecret(dshHomeOverride) {
   }
 }
 
+const DSH_COOKIE_CACHE = new Map();
+const DSH_COOKIE_TTL_MS = 3600_000;
+const DSH_COOKIE_REFRESH_MARGIN_MS = 5 * 60_000;
+
+function getDshCookieCacheKey(authority, secretBuf) {
+  const secretHash = createHash("sha256").update(secretBuf).digest("hex");
+  return `${authority}\0${secretHash}`;
+}
+
 export function mintDshAuthCookie(authority, secretBuf, nowMs = Date.now()) {
   if (!authority || !Buffer.isBuffer(secretBuf) || secretBuf.byteLength !== 32) return "";
+  const effectiveNow = Math.floor(nowMs);
+  const cacheKey = getDshCookieCacheKey(authority, secretBuf);
+  const cached = DSH_COOKIE_CACHE.get(cacheKey);
+  if (
+    cached &&
+    effectiveNow >= cached.issuedAt &&
+    effectiveNow < cached.expiresAt - DSH_COOKIE_REFRESH_MARGIN_MS
+  ) {
+    return cached.cookie;
+  }
   const cookieName = `dsh-auth-${encodeBase64Url(createHash("sha256").update(authority).digest())}`;
-  const issuedAt = Math.max(0, Math.floor(nowMs) - 1000);
-  const expiresAt = issuedAt + 3600_000;
+  const issuedAt = Math.max(0, effectiveNow - 1000);
+  const expiresAt = issuedAt + DSH_COOKIE_TTL_MS;
   const body = encodeBase64Url(
     Buffer.from(JSON.stringify({ version: 1, authority, issuedAt, expiresAt }), "utf8")
   );
   const sig = encodeBase64Url(createHmac("sha256", secretBuf).update(body).digest());
-  return `${cookieName}=v1.${body}.${sig}`;
+  const cookie = `${cookieName}=v1.${body}.${sig}`;
+  if (DSH_COOKIE_CACHE.size > 32) DSH_COOKIE_CACHE.clear();
+  DSH_COOKIE_CACHE.set(cacheKey, { cookie, issuedAt, expiresAt });
+  return cookie;
 }
 
 const execProbe = promisify(execFile);
@@ -204,7 +227,7 @@ function resolveDshSessionCwd(sessionId, dshHome) {
     for (const wsSlug of readdirSync(sessRoot)) {
       const zf = path.join(sessRoot, wsSlug, canonical, "session.v4.jsonl.zstd");
       if (!existsSync(zf)) continue;
-      const raw = zlib.zstdDecompressSync(readFileSync(zf), { maxOutputLength: 8 * 1024 * 1024 }).toString("utf8");
+      const raw = decompressZstdSync(readFileSync(zf), { maxOutputLength: 8 * 1024 * 1024 }).toString("utf8");
       const firstLine = raw.split(/\r?\n/, 1)[0];
       if (!firstLine) continue;
       const obj = JSON.parse(firstLine);
@@ -215,44 +238,69 @@ function resolveDshSessionCwd(sessionId, dshHome) {
 }
 
 export async function callDshRpc(server, method, args, runFetch, { timeoutMs = 8000 } = {}) {
-  const cookie =
-    server.cookie || (server.secret ? mintDshAuthCookie(server.authority, server.secret) : "");
-  const headers = {
-    "content-type": "application/json",
-    accept: "application/json",
-    host: server.authority,
-    ...(cookie ? { cookie } : {}),
+  const canMint = !server.cookie && Buffer.isBuffer(server.secret) && server.secret.byteLength === 32 && Boolean(server.authority);
+  const cacheKey = canMint ? getDshCookieCacheKey(server.authority, server.secret) : "";
+  const existingCached = cacheKey ? DSH_COOKIE_CACHE.get(cacheKey) || null : null;
+  const nowMs = Date.now();
+  const usedCachedCookie = Boolean(
+    existingCached &&
+      nowMs >= existingCached.issuedAt &&
+      nowMs < existingCached.expiresAt - DSH_COOKIE_REFRESH_MARGIN_MS
+  );
+  const initialCookie =
+    server.cookie || (canMint ? mintDshAuthCookie(server.authority, server.secret, nowMs) : "");
+
+  const sendOnce = async (cookie) => {
+    const headers = {
+      "content-type": "application/json",
+      accept: "application/json",
+      host: server.authority,
+      ...(cookie ? { cookie } : {}),
+    };
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await runFetch(`${server.baseUrl}/api/${method}`, {
+        method: "POST",
+        headers,
+        signal: controller.signal,
+        body: JSON.stringify({
+          type: "client-request",
+          rpcId: randomUUID(),
+          method,
+          payload: { args },
+        }),
+      });
+    } finally {
+      clearTimeout(timer);
+    }
   };
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await runFetch(`${server.baseUrl}/api/${method}`, {
-      method: "POST",
-      headers,
-      signal: controller.signal,
-      body: JSON.stringify({
-        type: "client-request",
-        rpcId: randomUUID(),
-        method,
-        payload: { args },
-      }),
-    });
-    if (!res.ok) {
-      throw new Error(`DSH HTTP RPC ${method} returned HTTP ${res.status}`);
+
+  let res = await sendOnce(initialCookie);
+  if ((res.status === 401 || res.status === 403) && cacheKey) {
+    DSH_COOKIE_CACHE.delete(cacheKey);
+    if (usedCachedCookie) {
+      const retryNow = Math.max(Date.now(), (existingCached?.issuedAt || 0) + 1001);
+      const freshCookie = mintDshAuthCookie(server.authority, server.secret, retryNow);
+      res = await sendOnce(freshCookie);
+      if (res.status === 401 || res.status === 403) {
+        DSH_COOKIE_CACHE.delete(cacheKey);
+      }
     }
-    const json = await res.json().catch(() => null);
-    if (!json || json.type !== "server-response" || !json.result) {
-      throw new Error(`DSH HTTP RPC ${method} returned invalid envelope`);
-    }
-    if (!json.result.ok) {
-      const code = json.result.error?.code || "dsh/rpc-error";
-      const msg = json.result.error?.message || "DSH RPC failed";
-      throw new Error(`${code}: ${msg}`);
-    }
-    return json.result.value;
-  } finally {
-    clearTimeout(timer);
   }
+  if (!res.ok) {
+    throw new Error(`DSH HTTP RPC ${method} returned HTTP ${res.status}`);
+  }
+  const json = await res.json().catch(() => null);
+  if (!json || json.type !== "server-response" || !json.result) {
+    throw new Error(`DSH HTTP RPC ${method} returned invalid envelope`);
+  }
+  if (!json.result.ok) {
+    const code = json.result.error?.code || "dsh/rpc-error";
+    const msg = json.result.error?.message || "DSH RPC failed";
+    throw new Error(`${code}: ${msg}`);
+  }
+  return json.result.value;
 }
 
 async function resolveOrCreateDshWorkspace(server, targetCwd, dshHome, runFetch) {
@@ -469,7 +517,7 @@ export function createDshAdapter({
       const desktopExe =
         typeof findBinOverride === "function"
           ? ""
-          : findBundledAppExecutable("dsh", { home: effectiveHome, env: effectiveEnv });
+          : findBundledAppExecutable("dsh", { home: effectiveHome, env: effectiveEnv, cliBin: bin });
       const dataDir = path.join(resolvedDshHome, "sessions");
       const envUrl = skipImplicitHostScan
         ? ""
@@ -651,7 +699,6 @@ export function createDshAdapter({
         "headless",
         ...permArgs,
         ...(targetCwd ? ["--add-dir", targetCwd] : []),
-        ...(cleanModel ? ["--model", cleanModel] : []),
         "--json",
         prompt,
       ];
@@ -879,7 +926,6 @@ export function createDshAdapter({
         "--session-id",
         canonicalId,
         ...permArgs,
-        ...(cleanModel ? ["--model", cleanModel] : []),
         "--json",
         message,
       ];

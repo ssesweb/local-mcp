@@ -67,6 +67,10 @@ test("video compression runs above 1MB including silent clips and falls back on 
   const originalRevoke = URL.revokeObjectURL;
   let outputBytes = 1024;
   let hasAudio = true;
+  let audioOnly = false;
+  let missingAudio = false;
+  let shortRecording = false;
+  let starts = 0;
   let durationSec = 4;
   let finish = true;
   const track = () => ({ stop() {} });
@@ -80,7 +84,7 @@ test("video compression runs above 1MB including silent clips and falls back on 
   class FakeRecorder {
     static isTypeSupported() { return true; }
     constructor() { this.state = "inactive"; }
-    start() { this.state = "recording"; }
+    start() { starts++; this.state = "recording"; }
     stop() {
       this.state = "inactive";
       this.ondataavailable?.({ data: new Blob([new Uint8Array(outputBytes)]) });
@@ -95,7 +99,15 @@ test("video compression runs above 1MB including silent clips and falls back on 
       createElement(kind) {
         if (kind === "canvas") return { getContext: () => ({ drawImage() {} }), captureStream: () => new FakeStream([track()]) };
         video = { duration: durationSec, videoWidth: 1280, videoHeight: 720,
-          load() { if (this.src) queueMicrotask(() => this.onloadedmetadata?.()); },
+          load() {
+            if (!this.src) return;
+            if (this.onloadeddata) {
+              if (audioOnly) this.videoWidth = this.videoHeight = 0;
+              if (shortRecording) this.duration = 0.04;
+              if (missingAudio) this.captureStream = () => ({ getTracks: () => [], getAudioTracks: () => [] });
+              queueMicrotask(() => this.onloadeddata?.());
+            } else queueMicrotask(() => this.onloadedmetadata?.());
+          },
           captureStream: () => new FakeStream([track()]),
           async play() { if (finish) setTimeout(() => this.onended?.(), 0); },
           pause() {}, removeAttribute() { this.src = ""; } };
@@ -122,6 +134,20 @@ test("video compression runs above 1MB including silent clips and falls back on 
     assert.equal(result.compressed, true);
     durationSec = 4;
     hasAudio = true;
+    audioOnly = true;
+    starts = 0;
+    result = await compressVideoFileForUpload(input);
+    assert.equal(starts, 2);
+    assert.equal(result.file, input);
+    audioOnly = false;
+    missingAudio = true;
+    result = await compressVideoFileForUpload(input, { timeoutMs: 100 });
+    assert.equal(result.file, input);
+    missingAudio = false;
+    shortRecording = true;
+    result = await compressVideoFileForUpload(input, { timeoutMs: 100 });
+    assert.equal(result.file, input);
+    shortRecording = false;
     finish = false;
     result = await compressVideoFileForUpload(input, { timeoutMs: 10 });
     assert.equal(result.file, input);
@@ -428,7 +454,10 @@ test("workspace .local-mcp-uploads landing, git exclude idempotency (repo & work
   const sid = "019f2222-3333-7444-8555-666666666666";
   writeFileSync(
     path.join(homeDir, ".codex", "sessions", "2026", "12", "11", `rollout-2026-12-11T10-00-00-${sid}.jsonl`),
-    JSON.stringify({ type: "session_meta", payload: { id: sid, cwd: repoDir } }) + "\n",
+    JSON.stringify({ type: "session_meta", payload: { id: sid, cwd: repoDir } }) +
+      "\n" +
+      JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "Inspect attachment workspace" } }) +
+      "\n",
     "utf8"
   );
 

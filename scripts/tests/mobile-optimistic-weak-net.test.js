@@ -1,3 +1,4 @@
+import { skipOrFailPlaywright } from "./helpers/playwright-gate.js";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -93,7 +94,7 @@ function buildSyntheticSessions(count, repo) {
 test("Mobile 550ms weak-network optimistic UX, instant tap open, RTT pill, 1561-session windowing & bundle gate", async (t) => {
   const pyBin = resolvePythonPlaywrightBin();
   if (!pyBin) {
-    t.skip("Python playwright package is unavailable in this environment");
+    skipOrFailPlaywright(t, "Python playwright package is unavailable in this environment");
     return;
   }
 
@@ -536,7 +537,7 @@ with sync_playwright() as p:
   const pyRes = await runPythonAsync(pyBin, ["-c", pyScript, origin, cookiePair, `antigravity:${sid2}`], 60000);
   assert.equal(pyRes.status, 0, `Weak-network Playwright test failed:\nSTDOUT:\n${pyRes.stdout}\nSTDERR:\n${pyRes.stderr}`);
   if (pyRes.stdout.includes("NO_BROWSER")) {
-    t.skip("No Chromium/Edge/Chrome browser binary available for Playwright");
+    skipOrFailPlaywright(t, "No Chromium/Edge/Chrome browser binary available for Playwright");
     return;
   }
   assert.match(pyRes.stdout, /WEAK_NET_OK /);

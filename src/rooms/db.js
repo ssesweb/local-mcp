@@ -210,6 +210,23 @@ export function initGroupMeshTables(db) {
       value_json TEXT NOT NULL DEFAULT '{}',
       updated_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS room_invites (
+      id TEXT PRIMARY KEY, room_id TEXT NOT NULL, credential_digest TEXT NOT NULL UNIQUE,
+      expires_at INTEGER NOT NULL, max_uses INTEGER NOT NULL CHECK (max_uses > 0),
+      use_count INTEGER NOT NULL DEFAULT 0, requires_approval INTEGER NOT NULL DEFAULT 1,
+      revoked_at INTEGER, created_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS guest_identities (
+      id TEXT PRIMARY KEY, room_id TEXT NOT NULL, identity_id TEXT NOT NULL,
+      display_name TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL,
+      UNIQUE(room_id, identity_id)
+    );
+    CREATE TABLE IF NOT EXISTS room_join_requests (
+      id TEXT PRIMARY KEY, room_id TEXT NOT NULL, invite_id TEXT NOT NULL,
+      guest_identity_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+      created_at INTEGER NOT NULL, resolved_at INTEGER
+    );
   `);
 
   const ensureColumn = (table, column, ddl) => {
@@ -220,6 +237,7 @@ export function initGroupMeshTables(db) {
   };
   ensureColumn("bot_templates", "restricted_sandbox", "restricted_sandbox INTEGER NOT NULL DEFAULT 0");
   ensureColumn("collab_room_members", "restricted_sandbox", "restricted_sandbox INTEGER NOT NULL DEFAULT 0");
+  ensureColumn("collab_room_members", "bot_id", "bot_id TEXT NOT NULL DEFAULT ''");
   ensureColumn("collab_room_members", "owner_id", "owner_id TEXT NOT NULL DEFAULT ''");
   ensureColumn("collab_room_members", "nickname", "nickname TEXT NOT NULL DEFAULT ''");
   ensureColumn("collab_room_members", "member_origin", "member_origin TEXT NOT NULL DEFAULT 'local'");
@@ -311,6 +329,7 @@ function rowToMember(row) {
     displayName: row.display_name || "",
     nickname: row.nickname || "",
     ownerId: row.owner_id || "",
+    botId: row.bot_id || "",
     kind: row.kind || "bound_session",
     role: row.role || "worker",
     memberOrigin: row.member_origin || "local",
@@ -792,12 +811,12 @@ export function createGroupMeshRepository(db) {
 
     db.prepare(`
       INSERT INTO collab_room_members (
-        id, room_id, alias, display_name, nickname, owner_id, kind, role, member_origin, device_id, device_label,
+        id, room_id, alias, display_name, nickname, owner_id, bot_id, kind, role, member_origin, device_id, device_label,
         engine, session_id, session_key, template_id, model, cwd,
         sandbox_roots_json, policy_ack_token, policy_acked, restricted_sandbox, status, current_task_id, telemetry_json,
         joined_at, updated_at
       ) VALUES (
-        @id, @room_id, @alias, @display_name, @nickname, @owner_id, @kind, @role, @member_origin, @device_id, @device_label,
+        @id, @room_id, @alias, @display_name, @nickname, @owner_id, @bot_id, @kind, @role, @member_origin, @device_id, @device_label,
         @engine, @session_id, @session_key, @template_id, @model, @cwd,
         @sandbox_roots_json, @policy_ack_token, @policy_acked, @restricted_sandbox, @status, @current_task_id, @telemetry_json,
         @joined_at, @updated_at
@@ -809,6 +828,7 @@ export function createGroupMeshRepository(db) {
       display_name: input.displayName !== undefined ? String(input.displayName || "").trim() : kind === "human" ? "" : alias,
       nickname: String(input.nickname || "").trim().slice(0, 64),
       owner_id: String(input.ownerId || "").trim(),
+      bot_id: String(input.botId || "").trim(),
       kind,
       role,
       member_origin: memberOrigin,
@@ -855,6 +875,7 @@ export function createGroupMeshRepository(db) {
         display_name = @display_name,
         nickname = @nickname,
         owner_id = @owner_id,
+        bot_id = @bot_id,
         role = @role,
         member_origin = @member_origin,
         device_id = @device_id,
@@ -879,6 +900,7 @@ export function createGroupMeshRepository(db) {
       display_name: patch.displayName !== undefined ? String(patch.displayName || "").trim() : cur.displayName,
       nickname: patch.nickname !== undefined ? String(patch.nickname || "").trim().slice(0, 64) : cur.nickname,
       owner_id: patch.ownerId !== undefined ? String(patch.ownerId || "").trim() : cur.ownerId,
+      bot_id: patch.botId !== undefined ? String(patch.botId || "").trim() : cur.botId,
       role: nextRole,
       member_origin:
         patch.memberOrigin !== undefined && ["local", "own_device", "external_contact"].includes(String(patch.memberOrigin).trim())
@@ -1454,7 +1476,7 @@ export function createGroupMeshRepository(db) {
     return { ...next, updatedAt: now };
   }
 
-  function getOwnerProfile() {
+  function getOwnerProfile({ createIfMissing = true } = {}) {
     const row = db.prepare("SELECT value_json, updated_at FROM room_kv_settings WHERE key = 'owner_profile'").get();
     if (row) {
       const parsed = safeJsonParse(row.value_json, {});
@@ -1467,6 +1489,7 @@ export function createGroupMeshRepository(db) {
         };
       }
     }
+    if (!createIfMissing) return null;
     const fresh = {
       ownerId: makeId("usr"),
       displayName: "",

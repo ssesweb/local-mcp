@@ -7,10 +7,17 @@ import { promisify } from "node:util";
 
 import { buildSilentCliEnv, isAntigravityOfficialAcpOnly } from "../core/config.js";
 import { discoverOpenCodeLocations, resolveUserPath } from "./embedded-runtimes.js";
-import { isPidAlive } from "./process-utils.js";
+import { isPidAlive, resolveCliInvocation } from "./process-utils.js";
 import { findExecutable } from "./providers/bin-resolve.js";
 
 const execFileAsync = promisify(execFile);
+
+function formatCatalogExecError(err) {
+  if (!err || typeof err !== "object") return String(err || "unknown error").slice(0, 240);
+  const code = err.code ? `code=${String(err.code)}` : "";
+  const msg = String(err.message || err).replace(/\s+/g, " ").trim().slice(0, 200);
+  return [code, msg].filter(Boolean).join(" ") || "unknown error";
+}
 const require = createRequire(import.meta.url);
 
 let cachedSqliteModule;
@@ -1070,7 +1077,14 @@ const AGY_MODELS_FAILURE_COOLDOWN_MS = 30_000;
 
 async function fetchAgyModelsCached(
   agyBin,
-  { force = false, timeoutMs = 12_000, env = process.env, execFileFn = execFileAsync } = {}
+  {
+    force = false,
+    timeoutMs = 12_000,
+    env = process.env,
+    execFileFn = execFileAsync,
+    platform = process.platform,
+    onWarn = null,
+  } = {}
 ) {
   if (!agyBin) return [];
   const now = Date.now();
@@ -1081,23 +1095,31 @@ async function fetchAgyModelsCached(
       return cached.models;
     }
   }
+  let lastError = "";
   try {
-    const { stdout } = await execFileFn(agyBin, ["models"], {
+    const invocation = resolveCliInvocation(agyBin, ["models"], env, { platform });
+    const { stdout } = await execFileFn(invocation.bin, invocation.args, {
       encoding: "utf8",
       timeout: timeoutMs,
       windowsHide: true,
-      env: buildSilentCliEnv(env),
+      env: invocation.env,
     });
     const parsed = parseAgyModelsText(stdout);
     if (parsed.length > 0) {
-      agyModelsCache.set(agyBin, { at: now, models: parsed, failed: false });
+      agyModelsCache.set(agyBin, { at: now, models: parsed, failed: false, error: "" });
       return parsed;
     }
-  } catch {}
+  } catch (err) {
+    lastError = formatCatalogExecError(err);
+    const binLabel = path.basename(String(agyBin || ""));
+    const msg = `[ModelCatalog] antigravity model probe failed (${binLabel}): ${lastError}`;
+    if (typeof onWarn === "function") onWarn(msg);
+    else console.warn(msg);
+  }
   if (cached?.models?.length > 0) {
     return cached.models;
   }
-  agyModelsCache.set(agyBin, { at: now, models: [], failed: true });
+  agyModelsCache.set(agyBin, { at: now, models: [], failed: true, error: lastError });
   return [];
 }
 
@@ -1713,7 +1735,14 @@ const DOUBAO_MODELS_FAILURE_COOLDOWN_MS = 30_000;
 
 async function fetchDoubaoModelsCached(
   doubaoBin,
-  { force = false, timeoutMs = 8000, env = process.env, execFileFn = execFileAsync } = {}
+  {
+    force = false,
+    timeoutMs = 8000,
+    env = process.env,
+    execFileFn = execFileAsync,
+    platform = process.platform,
+    onWarn = null,
+  } = {}
 ) {
   if (!doubaoBin) return null;
   const now = Date.now();
@@ -1722,23 +1751,36 @@ async function fetchDoubaoModelsCached(
     const ttl = cached.failed ? DOUBAO_MODELS_FAILURE_COOLDOWN_MS : 120_000;
     if (now - cached.at < ttl) return cached.data;
   }
+  let lastError = "";
   try {
-    const { stdout } = await execFileFn(doubaoBin, ["model", "list", "--json"], {
+    const invocation = resolveCliInvocation(
+      doubaoBin,
+      ["model", "list", "--json"],
+      { ...env, DOUBAO_CLI_NO_UPDATE_CHECK: "1" },
+      { platform }
+    );
+    const { stdout } = await execFileFn(invocation.bin, invocation.args, {
       encoding: "utf8",
       timeout: timeoutMs,
       windowsHide: true,
-      env: { ...buildSilentCliEnv(env), DOUBAO_CLI_NO_UPDATE_CHECK: "1" },
+      env: invocation.env,
     });
     const parsed = parseDoubaoModelListJson(stdout);
     if (parsed.models.length > 0) {
-      doubaoModelsCache.set(doubaoBin, { at: now, data: parsed, failed: false });
+      doubaoModelsCache.set(doubaoBin, { at: now, data: parsed, failed: false, error: "" });
       return parsed;
     }
-  } catch {}
+  } catch (err) {
+    lastError = formatCatalogExecError(err);
+    const binLabel = path.basename(String(doubaoBin || ""));
+    const msg = `[ModelCatalog] doubao model probe failed (${binLabel}): ${lastError}`;
+    if (typeof onWarn === "function") onWarn(msg);
+    else console.warn(msg);
+  }
   if (cached?.data?.models?.length > 0) {
     return cached.data;
   }
-  doubaoModelsCache.set(doubaoBin, { at: now, data: null, failed: true });
+  doubaoModelsCache.set(doubaoBin, { at: now, data: null, failed: true, error: lastError });
   return null;
 }
 
@@ -2146,6 +2188,8 @@ export async function getEngineModelCatalog({
   findAgyBin = null,
   findDoubaoBin = null,
   execFileFn = execFileAsync,
+  platform = process.platform,
+  onWarn = null,
   hub = null,
   fetchImpl = null,
 } = {}) {
@@ -2161,7 +2205,7 @@ export async function getEngineModelCatalog({
 
   let cliModels = [];
   if (agyBin) {
-    cliModels = await fetchAgyModelsCached(agyBin, { force, env, execFileFn });
+    cliModels = await fetchAgyModelsCached(agyBin, { force, env, execFileFn, platform, onWarn });
   }
   const doubaoBin =
     typeof findDoubaoBin === "function"
@@ -2170,7 +2214,7 @@ export async function getEngineModelCatalog({
       ? doubaoProbe.executable
       : "";
   if (doubaoBin) {
-    await fetchDoubaoModelsCached(doubaoBin, { force, env, execFileFn });
+    await fetchDoubaoModelsCached(doubaoBin, { force, env, execFileFn, platform, onWarn });
   }
   const hasCliModels = Array.isArray(cliModels) && cliModels.length > 0;
   if (!officialAcpOnly && !hasCliModels) {

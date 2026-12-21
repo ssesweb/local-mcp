@@ -1571,3 +1571,443 @@ test("peerGateway automatically qualifies reply_to with @<selfDeviceId>/ when fo
   assert.equal(forwardedCalls[1].arguments.reply_to, `@${cfg.state.deviceId}/codex:local-2`);
 });
 
+test("cross-device audit records preserve targetDevice, remoteTool, peerDeviceId, correlationId, and outcome in JSONL and memory without leaking secrets or raw args", async (t) => {
+  const dirA = await temporary(t);
+  const dirB = await temporary(t);
+  const secretA = "audit-secret-a-81";
+  const secretB = "audit-secret-b-81";
+  const bodyCanary = "SUPER_SECRET_BODY_81";
+  const writeCanary = "TOP_SECRET_WRITE_PAYLOAD_81";
+  const cmdCanary = "TOP_SECRET_CMD_81";
+  const filePathCanary = "audit-secret-file.txt";
+  const writePathCanary = "secret-write-81.txt";
+
+  await writeFile(path.join(dirB, filePathCanary), bodyCanary, "utf8");
+
+  const cfgA = createRuntimeConfig({
+    cwd: dirA,
+    env: {
+      LOCAL_CONTROL_ROOTS: dirA,
+      SECRET_KEY: secretA,
+      ALLOW_WRITES: "1",
+      ALLOW_SHELL: "1",
+      ALLOW_AGENTS: "1",
+      LOCALMCP_INSTANCE_ID: "audit-dev-a-81",
+    },
+  });
+  const cfgB = createRuntimeConfig({
+    cwd: dirB,
+    env: {
+      LOCAL_CONTROL_ROOTS: dirB,
+      SECRET_KEY: secretB,
+      ALLOW_WRITES: "1",
+      ALLOW_SHELL: "1",
+      ALLOW_AGENTS: "1",
+      LOCALMCP_INSTANCE_ID: "audit-dev-b-81",
+    },
+  });
+
+  const authA = createAuthService({ config: cfgA });
+  const authB = createAuthService({ config: cfgB });
+  const auditA = createAuditLogger({ auditDir: cfgA.state.auditDir });
+  const auditB = createAuditLogger({ auditDir: cfgB.state.auditDir });
+  const hubA = createAgentHub({ baseDir: path.join(dirA, "hub"), defaultCwd: dirA, config: cfgA, providers: new Map() });
+  const hubB = createAgentHub({ baseDir: path.join(dirB, "hub"), defaultCwd: dirB, config: cfgB, providers: new Map() });
+  const peerTokenAB = generatePeerToken();
+
+  const storeA = {
+    listPeers: () => [
+      {
+        deviceId: cfgB.state.deviceId,
+        alias: "mac-b",
+        hostname: "MacBook-B",
+        platform: "darwin",
+        status: "online",
+        online: true,
+        permission: "readwrite",
+        transportMode: "relay",
+      },
+      {
+        deviceId: "offline-peer-81",
+        alias: "offline-b",
+        hostname: "Offline-Box",
+        platform: "linux",
+        status: "offline",
+        online: false,
+        permission: "readwrite",
+        transportMode: "offline",
+      },
+    ],
+  };
+  const storeB = {
+    listPeers: () => [
+      {
+        deviceId: cfgA.state.deviceId,
+        alias: "win-a",
+        hostname: "Windows-A",
+        platform: "win32",
+        status: "online",
+        online: true,
+        permission: "readonly",
+        peerSecret: peerTokenAB,
+        transportMode: "relay",
+      },
+    ],
+  };
+
+  let bRpcHandler = null;
+  const mockTransportA = {
+    listPeerLinkStates: () => ({
+      [cfgB.state.deviceId]: { connected: true, status: "online" },
+    }),
+    async sendRpc(targetId, rpcPayload) {
+      assert.equal(targetId, cfgB.state.deviceId);
+      return bRpcHandler(rpcPayload, { peerDeviceId: cfgA.state.deviceId });
+    },
+  };
+  const mockTransportB = {
+    setRpcHandler(fn) {
+      bRpcHandler = fn;
+    },
+  };
+
+  const gwA = createPeerMcpGateway({
+    config: cfgA,
+    auth: authA,
+    audit: auditA,
+    peerStore: storeA,
+    transportAdapter: mockTransportA,
+  });
+  const gwB = createPeerMcpGateway({
+    config: cfgB,
+    auth: authB,
+    audit: auditB,
+    peerStore: storeB,
+    transportAdapter: mockTransportB,
+  });
+  t.after(() => {
+    gwA.close();
+    gwB.close();
+  });
+
+  const regA = createToolRegistry({ config: cfgA, auth: authA, audit: auditA, agentHub: hubA, peerGateway: gwA });
+  const regB = createToolRegistry({ config: cfgB, auth: authB, audit: auditB, agentHub: hubB, peerGateway: gwB });
+  gwA.attach({ registry: regA });
+  gwB.attach({ registry: regB });
+
+  // 1. Successful cross-device read_file call
+  const okRead = await regA.callTool(
+    { params: { name: "read_file", arguments: { device: "mac-b", path: filePathCanary } } },
+    { kind: "secret-key", caller: { id: "codex:audit-caller-a" } }
+  );
+  assert.equal(okRead.isError, undefined);
+  assert.equal(okRead.structuredContent.content, bodyCanary);
+
+  // 2. Denied cross-device write_file call on readonly target B
+  const deniedWrite = await regA.callTool(
+    {
+      params: {
+        name: "write_file",
+        arguments: { device: "mac-b", path: writePathCanary, content: writeCanary },
+      },
+    },
+    { kind: "secret-key", caller: { id: "codex:audit-caller-a" } }
+  );
+  assert.equal(deniedWrite.isError, true);
+  assert.equal(deniedWrite.structuredContent.code, "PEER_PERMISSION_DENIED");
+
+  // 3. Denied cross-device run_command call on readonly target B
+  const deniedCmd = await regA.callTool(
+    {
+      params: {
+        name: "run_command",
+        arguments: { device: "mac-b", command: [process.execPath, "-e", `console.log("${cmdCanary}")`] },
+      },
+    },
+    { kind: "secret-key", caller: { id: "codex:audit-caller-a" } }
+  );
+  assert.equal(deniedCmd.isError, true);
+  assert.equal(deniedCmd.structuredContent.code, "PEER_PERMISSION_DENIED");
+
+  // 4. Offline peer fast-fail also records targetDevice + remoteTool + errorCode
+  const offlineRead = await regA.callTool(
+    { params: { name: "read_file", arguments: { device: "offline-b", path: filePathCanary } } },
+    { kind: "secret-key", caller: { id: "codex:audit-caller-a" } }
+  );
+  assert.equal(offlineRead.isError, true);
+  assert.equal(offlineRead.structuredContent.code, "PEER_OFFLINE");
+
+  // 5. Verify HTTP inbound transport (/api/peers/inbound/mcp) also correlates A -> B
+  const srvB = createHttpServer((req, res) => {
+    const url = new URL(req.url || "/", "http://127.0.0.1");
+    void gwB.handleInboundHttpRequest(req, res, url).then((handled) => {
+      if (!handled && !res.writableEnded) {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+  });
+  await new Promise((resolve) => srvB.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => srvB.close(() => resolve())));
+  const portB = srvB.address().port;
+
+  const storeAHttp = {
+    listPeers: () => [
+      {
+        deviceId: cfgB.state.deviceId,
+        alias: "mac-http",
+        hostname: "MacBook-B",
+        platform: "darwin",
+        status: "online",
+        online: true,
+        permission: "readwrite",
+        endpoint: `http://127.0.0.1:${portB}`,
+        peerSecret: peerTokenAB,
+        transportMode: "direct",
+      },
+    ],
+  };
+  const gwAHttp = createPeerMcpGateway({
+    config: cfgA,
+    auth: authA,
+    audit: auditA,
+    peerStore: storeAHttp,
+  });
+  t.after(() => gwAHttp.close());
+  const regAHttp = createToolRegistry({
+    config: cfgA,
+    auth: authA,
+    audit: auditA,
+    agentHub: hubA,
+    peerGateway: gwAHttp,
+  });
+  gwAHttp.attach({ registry: regAHttp });
+
+  const httpOkRead = await regAHttp.callTool(
+    { params: { name: "read_file", arguments: { device: "mac-http", path: filePathCanary } } },
+    { kind: "secret-key", caller: { id: "claude:http-caller-a" } }
+  );
+  assert.equal(httpOkRead.isError, undefined);
+  assert.equal(httpOkRead.structuredContent.content, bodyCanary);
+
+  const readJsonl = async (auditDir) => {
+    const raw = await readFile(path.join(auditDir, "actions.jsonl"), "utf8");
+    return {
+      raw,
+      entries: raw
+        .trim()
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map((line) => JSON.parse(line)),
+    };
+  };
+
+  const fileA = await readJsonl(cfgA.state.auditDir);
+  const fileB = await readJsonl(cfgB.state.auditDir);
+  const memA = auditA.recent(50);
+  const memB = auditB.recent(50);
+  const reloadedA = createAuditLogger({ auditDir: cfgA.state.auditDir }).recent(50);
+  const reloadedB = createAuditLogger({ auditDir: cfgB.state.auditDir }).recent(50);
+
+  // Persisted JSONL, in-memory recent(), and reloaded-from-disk recent() must match identically
+  assert.deepEqual(memA, fileA.entries);
+  assert.deepEqual(memB, fileB.entries);
+  assert.deepEqual(reloadedA, fileA.entries);
+  assert.deepEqual(reloadedB, fileB.entries);
+
+  // Entry A: 5 cross-device records (RPC ok read, RPC denied write, RPC denied run_command, offline read, HTTP ok read)
+  assert.equal(fileA.entries.length, 5);
+  const [aReadOk, aWriteDenied, aCmdDenied, aOffline, aHttpReadOk] = fileA.entries;
+
+  assert.equal(aReadOk.tool, "peer_tool_forward");
+  assert.equal(aReadOk.remoteTool, "read_file");
+  assert.equal(aReadOk.targetDevice, cfgB.state.deviceId);
+  assert.match(aReadOk.correlationId, /^corr_[0-9a-f]{16}$/);
+  assert.equal(aReadOk.forwarded, true);
+  assert.equal(aReadOk.ok, true);
+  assert.equal(aReadOk.denied, undefined);
+  assert.equal(aReadOk.errorCode, undefined);
+  assert.equal(aReadOk.caller, undefined);
+
+  assert.equal(aWriteDenied.tool, "peer_tool_forward");
+  assert.equal(aWriteDenied.remoteTool, "write_file");
+  assert.equal(aWriteDenied.targetDevice, cfgB.state.deviceId);
+  assert.match(aWriteDenied.correlationId, /^corr_[0-9a-f]{16}$/);
+  assert.notEqual(aWriteDenied.correlationId, aReadOk.correlationId);
+  assert.equal(aWriteDenied.forwarded, true);
+  assert.equal(aWriteDenied.ok, false);
+  assert.equal(aWriteDenied.denied, true);
+  assert.equal(aWriteDenied.errorCode, "PEER_PERMISSION_DENIED");
+  assert.equal(aWriteDenied.caller, undefined);
+
+  assert.equal(aCmdDenied.tool, "peer_tool_forward");
+  assert.equal(aCmdDenied.remoteTool, "run_command");
+  assert.equal(aCmdDenied.targetDevice, cfgB.state.deviceId);
+  assert.match(aCmdDenied.correlationId, /^corr_[0-9a-f]{16}$/);
+  assert.equal(aCmdDenied.forwarded, true);
+  assert.equal(aCmdDenied.ok, false);
+  assert.equal(aCmdDenied.denied, true);
+  assert.equal(aCmdDenied.errorCode, "PEER_PERMISSION_DENIED");
+
+  assert.equal(aOffline.tool, "peer_tool_forward");
+  assert.equal(aOffline.remoteTool, "read_file");
+  assert.equal(aOffline.targetDevice, "offline-peer-81");
+  assert.match(aOffline.correlationId, /^corr_[0-9a-f]{16}$/);
+  assert.equal(aOffline.forwarded, false);
+  assert.equal(aOffline.ok, false);
+  assert.equal(aOffline.errorCode, "PEER_OFFLINE");
+
+  assert.equal(aHttpReadOk.tool, "peer_tool_forward");
+  assert.equal(aHttpReadOk.remoteTool, "read_file");
+  assert.equal(aHttpReadOk.targetDevice, cfgB.state.deviceId);
+  assert.match(aHttpReadOk.correlationId, /^corr_[0-9a-f]{16}$/);
+  assert.equal(aHttpReadOk.forwarded, true);
+  assert.equal(aHttpReadOk.ok, true);
+  assert.equal(aHttpReadOk.caller, undefined);
+
+  // Target B: 4 inbound records correlated 1:1 with A via exact correlationId
+  assert.equal(fileB.entries.length, 4);
+  const [bReadOk, bWriteDenied, bCmdDenied, bHttpReadOk] = fileB.entries;
+
+  assert.equal(bReadOk.tool, "read_file");
+  assert.equal(bReadOk.peerDeviceId, cfgA.state.deviceId);
+  assert.equal(bReadOk.correlationId, aReadOk.correlationId);
+  assert.equal(bReadOk.forwarded, true);
+  assert.equal(bReadOk.permission, "readonly");
+  assert.equal(bReadOk.ok, true);
+  assert.equal(bReadOk.authKind, "peer");
+
+  assert.equal(bWriteDenied.tool, "write_file");
+  assert.equal(bWriteDenied.peerDeviceId, cfgA.state.deviceId);
+  assert.equal(bWriteDenied.correlationId, aWriteDenied.correlationId);
+  assert.equal(bWriteDenied.forwarded, true);
+  assert.equal(bWriteDenied.permission, "readonly");
+  assert.equal(bWriteDenied.denied, true);
+  assert.equal(bWriteDenied.errorCode, "PEER_PERMISSION_DENIED");
+  assert.equal(bWriteDenied.ok, false);
+  assert.equal(bWriteDenied.authKind, "peer");
+
+  assert.equal(bCmdDenied.tool, "run_command");
+  assert.equal(bCmdDenied.peerDeviceId, cfgA.state.deviceId);
+  assert.equal(bCmdDenied.correlationId, aCmdDenied.correlationId);
+  assert.equal(bCmdDenied.forwarded, true);
+  assert.equal(bCmdDenied.permission, "readonly");
+  assert.equal(bCmdDenied.denied, true);
+  assert.equal(bCmdDenied.errorCode, "PEER_PERMISSION_DENIED");
+  assert.equal(bCmdDenied.ok, false);
+  assert.equal(bCmdDenied.authKind, "peer");
+
+  assert.equal(bHttpReadOk.tool, "read_file");
+  assert.equal(bHttpReadOk.peerDeviceId, cfgA.state.deviceId);
+  assert.equal(bHttpReadOk.correlationId, aHttpReadOk.correlationId);
+  assert.equal(bHttpReadOk.forwarded, true);
+  assert.equal(bHttpReadOk.permission, "readonly");
+  assert.equal(bHttpReadOk.ok, true);
+  assert.equal(bHttpReadOk.authKind, "peer");
+
+  // 6. Strict security check: secrets, file contents, paths, raw args, and commands NEVER leak
+  const combinedAuditText = [fileA.raw, fileB.raw, JSON.stringify(memA), JSON.stringify(memB)].join("\n");
+  for (const forbidden of [
+    secretA,
+    secretB,
+    peerTokenAB,
+    bodyCanary,
+    writeCanary,
+    cmdCanary,
+    filePathCanary,
+    writePathCanary,
+  ]) {
+    assert.ok(!combinedAuditText.includes(forbidden), `Audit logs must never contain sensitive data: ${forbidden}`);
+  }
+
+  // A remote peer cannot claim a local agent identity or upgrade its permission.
+  const forged = "SENSITIVE_CALLER_TOKEN_81";
+  const forgedMeta = { caller: { id: forged, explicit: true, kind: "secret-key", scope: "local.control" }, correlationId: forged };
+  const forgedRpc = await bRpcHandler({ jsonrpc: "2.0", id: 81, method: "tools/call", params: {
+    name: "write_file", arguments: { path: writePathCanary, content: writeCanary }, _meta: forgedMeta,
+  } }, { peerDeviceId: cfgA.state.deviceId });
+  assert.equal(forgedRpc.result.structuredContent.code, "PEER_PERMISSION_DENIED");
+  const forgedHttp = await fetch(`http://127.0.0.1:${portB}/api/peers/inbound/mcp`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-peer-token": peerTokenAB,
+      "x-localmcp-peer-id": cfgA.state.deviceId, "x-localmcp-caller": forged },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 82, method: "tools/call", params: {
+      name: "write_file", arguments: { path: writePathCanary, content: writeCanary }, _meta: forgedMeta,
+    } }),
+  });
+  assert.equal(forgedHttp.status, 200);
+  assert.equal((await forgedHttp.json()).result.structuredContent.code, "PEER_PERMISSION_DENIED");
+  const originalCallTool = regB.callTool;
+  let inboundContext;
+  regB.callTool = async (request, context) => {
+    inboundContext = context;
+    return originalCallTool(request, context);
+  };
+  const forgedRead = await bRpcHandler({ jsonrpc: "2.0", id: 83, method: "tools/call", params: {
+    name: "read_file", arguments: { path: filePathCanary }, _meta: forgedMeta,
+  } }, { peerDeviceId: cfgA.state.deviceId });
+  assert.equal(forgedRead.result.isError, undefined);
+  assert.equal(inboundContext.caller.id, `peer:${cfgA.state.deviceId}`);
+  assert.equal(inboundContext.caller.explicit, false);
+  assert.equal(inboundContext.scope, "local.read");
+  regB.callTool = originalCallTool;
+  const secretTool = await bRpcHandler({ jsonrpc: "2.0", id: 84, method: "tools/call", params: {
+    name: forged, arguments: {}, _meta: forgedMeta,
+  } }, { peerDeviceId: cfgA.state.deviceId });
+  assert.equal(secretTool.result.structuredContent.code, "PEER_PERMISSION_DENIED");
+  const forgedRecords = auditB.recent(4);
+  for (const entry of forgedRecords) {
+    assert.equal(entry.peerDeviceId, cfgA.state.deviceId);
+    assert.equal(entry.caller, `peer:${cfgA.state.deviceId}`);
+    assert.equal(entry.correlationId, undefined);
+  }
+  assert.ok(!JSON.stringify(forgedRecords).includes(forged));
+  // An untrusted remote result cannot smuggle a secret through the error code.
+  mockTransportA.sendRpc = async () => ({ result: { isError: true, structuredContent: { code: forged } } });
+  const forgedResult = await regA.callTool(
+    { params: { name: "read_file", arguments: { device: "mac-b", path: filePathCanary } } },
+    { kind: "secret-key", caller: { id: forged } }
+  );
+  assert.equal(forgedResult.isError, true);
+  const forwardedEntry = auditA.recent(1)[0];
+  assert.equal(forwardedEntry.errorCode, "REMOTE_TOOL_ERROR");
+  assert.equal(forwardedEntry.caller, undefined);
+  assert.ok(!JSON.stringify(forwardedEntry).includes(forged));
+  await auditA.record({ tool: "peer_tool_forward", errorCode: forged, ok: false });
+  assert.equal(auditA.recent(1)[0].errorCode, undefined);
+
+  // 7. Direct auditFields allowlist hardening check against arbitrary/injected fields
+  await auditA.record({
+    tool: "peer_tool_forward",
+    remoteTool: "read_file",
+    targetDevice: "dev_safe_1",
+    correlationId: 'corr_ok\n{"injected":true}',
+    errorCode: "Failed reading /etc/passwd with token=leak",
+    permission: "superadmin",
+    forwarded: true,
+    denied: true,
+    args: { path: "/etc/passwd", secret: "RAW_ARG_LEAK" },
+    body: "RAW_BODY_LEAK",
+    command: ["cat", "/etc/passwd"],
+    secret: "RAW_SECRET_LEAK",
+    token: "RAW_TOKEN_LEAK",
+    reason: "RAW_REASON_LEAK /etc/passwd",
+    ok: false,
+    authKind: "secret-key",
+    durationMs: 2,
+  });
+  const latestMem = auditA.recent(1)[0];
+  assert.equal(latestMem.remoteTool, "read_file");
+  assert.equal(latestMem.targetDevice, "dev_safe_1");
+  assert.equal(latestMem.errorCode, undefined);
+  assert.equal(latestMem.permission, undefined);
+  assert.equal(latestMem.correlationId, undefined);
+  for (const droppedKey of ["args", "body", "command", "secret", "token", "reason"]) {
+    assert.equal(latestMem[droppedKey], undefined);
+  }
+  const latestRaw = await readFile(path.join(cfgA.state.auditDir, "actions.jsonl"), "utf8");
+  for (const leak of ["RAW_ARG_LEAK", "RAW_BODY_LEAK", "RAW_SECRET_LEAK", "RAW_TOKEN_LEAK", "RAW_REASON_LEAK", "/etc/passwd"]) {
+    assert.ok(!latestRaw.includes(leak), `Forbidden field leaked into actions.jsonl: ${leak}`);
+  }
+});
+

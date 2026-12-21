@@ -9,6 +9,7 @@ import {
   isCodexSubagentSource,
   listAllCodexRolloutFiles,
   loadCodexThreadHistoryItems,
+  readCodexArchivedSessionIds,
   readCodexSqliteThreads,
   readCodexNativeTitles,
   cleanCodexTitle,
@@ -40,6 +41,12 @@ import {
   summarizeTitle,
   withSummaryCache,
 } from "./io-cache.js";
+
+function unwrapCodexToolOutput(rawOut) {
+  if (typeof rawOut === "string") return rawOut;
+  if (rawOut == null) return "";
+  return extractContentText(rawOut) || JSON.stringify(rawOut);
+}
 
 function isCodexAskToolName(rawName) {
   const low = String(rawName || "").trim().toLowerCase();
@@ -77,6 +84,7 @@ function createCodexState({ filePath, sessionId, cwd = "", needFull = false, col
     pendingAskCall: null,
     outboundCollabHints: [],
     seenOutRefs: new Set(),
+    hasActivity: false,
   };
 }
 
@@ -89,6 +97,7 @@ function processCodexLine(line, state) {
     if (!state.sessionId && obj.payload.id) state.sessionId = String(obj.payload.id);
     if (!state.cwd && obj.payload.cwd) state.cwd = stripWindowsVerbatimPrefix(String(obj.payload.cwd));
   } else if (obj.type === "event_msg" && obj.payload?.type === "user_message" && obj.payload?.message) {
+    if (String(obj.payload.message || "").trim()) state.hasActivity = true;
     if (!state.inboundCollabHint) state.inboundCollabHint = parseInboundCollabHeader(obj.payload.message);
     const cand = cleanCodexTitle(obj.payload.message);
     if (cand && !state.title) state.title = cand;
@@ -103,6 +112,7 @@ function processCodexLine(line, state) {
     } else if (lastU && Number.isFinite(Number(lastU.input_tokens))) {
       state.contextTokens = Number(lastU.input_tokens) + Number(lastU.cached_input_tokens || 0);
     }
+    if (state.contextTokens > 0) state.hasActivity = true;
     if (Number.isFinite(Number(info?.model_context_window)) && Number(info.model_context_window) > 0) {
       state.contextWindow = Number(info.model_context_window);
     }
@@ -113,10 +123,12 @@ function processCodexLine(line, state) {
       state.rateLimits = parsedRl.rateLimits;
     }
   } else if (obj.type === "event_msg" && (obj.payload?.type === "task_started" || obj.payload?.type === "turn_started")) {
+    state.hasActivity = true;
     state.lastMeaningfulType = "task_started";
     state.pendingCallIds.clear();
     state.pendingAskCall = null;
   } else if (obj.type === "event_msg" && (obj.payload?.type === "task_complete" || obj.payload?.type === "turn_completed")) {
+    state.hasActivity = true;
     state.lastMeaningfulType = "task_complete";
     state.pendingCallIds.clear();
     state.pendingAskCall = null;
@@ -127,6 +139,7 @@ function processCodexLine(line, state) {
     obj.type === "event_msg" &&
     (obj.payload?.type === "turn_aborted" || obj.payload?.type === "turn_cancelled" || obj.payload?.type === "turn_canceled")
   ) {
+    state.hasActivity = true;
     state.lastMeaningfulType = "turn_aborted";
     state.pendingCallIds.clear();
     state.pendingAskCall = null;
@@ -144,6 +157,7 @@ function processCodexLine(line, state) {
             )
           : [];
       if (clean || userAttachments.length > 0) {
+        state.hasActivity = true;
         if (p.role === "user") {
           state.lastMeaningfulType = "user_message";
           state.pendingCallIds.clear();
@@ -170,6 +184,7 @@ function processCodexLine(line, state) {
         }
       }
     } else if (p.type === "reasoning") {
+      state.hasActivity = true;
       state.lastMeaningfulType = "reasoning";
       if (state.pendingAskCall?.isAsync) {
         state.pendingAskCall = null;
@@ -199,6 +214,7 @@ function processCodexLine(line, state) {
         !p.type.endsWith("_result") &&
         /(?:_call|_tool_use|tool_call|function_call)$/i.test(p.type))
     ) {
+      state.hasActivity = true;
       state.lastMeaningfulType = "tool_call";
       const toolName =
         p.name ||
@@ -248,7 +264,7 @@ function processCodexLine(line, state) {
             id: callId,
             name: toolName,
             arguments: argsVal,
-            output: p.output ?? p.result ?? "",
+            output: unwrapCodexToolOutput(p.output ?? p.result ?? ""),
             isError: Boolean(p.is_error || p.error),
             time,
           },
@@ -270,6 +286,7 @@ function processCodexLine(line, state) {
       (typeof p.type === "string" && /(?:_call_output|_tool_result|tool_result)$/i.test(p.type))
     ) {
       const callId = String(p.call_id || p.tool_use_id || p.id || "").trim();
+      state.hasActivity = true;
       state.lastMeaningfulType = "tool_output";
       if (callId) {
         state.pendingCallIds.delete(callId);
@@ -282,7 +299,7 @@ function processCodexLine(line, state) {
       if (state.needFull) {
         const target = state.callMap.get(callId);
         if (target) {
-          enrichToolStepWithOutput(target, p.output ?? p.result ?? p.content ?? "", {
+          enrichToolStepWithOutput(target, unwrapCodexToolOutput(p.output ?? p.result ?? p.content ?? ""), {
             isError: Boolean(p.is_error || p.error),
             sanitize: sanitizeSensitiveText,
           });
@@ -389,6 +406,7 @@ function finalizeCodexState(state, { mtimeMs, size = 0, foldedTimeline } = {}) {
       : undefined,
     extra: {
       rolloutPath: state.filePath,
+      _hasActivity: Boolean(state.hasActivity),
       ...(pendingQuestion ? { pendingQuestion } : {}),
       ...(codexTerminalDone ? { _logTerminalDone: true } : {}),
       ...(state.inboundCollabHint?.fromRef ? { inboundCollabHint: state.inboundCollabHint } : {}),
@@ -453,15 +471,52 @@ export function parseCodexRolloutFile(fileInfo, { sessionId, cwd, needFull = fal
         try {
           const obj = JSON.parse(line);
           if (obj.type === "event_msg" && obj.payload?.type === "user_message" && obj.payload?.message) {
+            if (String(obj.payload.message || "").trim()) state.hasActivity = true;
             if (!state.inboundCollabHint) state.inboundCollabHint = parseInboundCollabHeader(obj.payload.message);
             const cand = summarizeTitle(obj.payload.message);
             if (cand) { state.title = cand; break; }
           }
           if (obj.type === "response_item" && obj.payload?.type === "message" && obj.payload?.role === "user") {
             const msgTxt = extractContentText(obj.payload.content);
-            if (!state.inboundCollabHint) state.inboundCollabHint = parseInboundCollabHeader(msgTxt);
-            const cand = summarizeTitle(msgTxt);
-            if (cand) { state.title = cand; break; }
+            const cleanTxt = stripInjectedXml(msgTxt);
+            const attachments = mergeNormalizedAttachments(
+              extractAttachmentsFromContentBlocks(obj.payload.content),
+              extractAttachmentsFromContentBlocks(obj.payload.images || obj.payload.local_images),
+              extractAttachmentsFromTextMetadata(msgTxt)
+            );
+            if (cleanTxt || attachments.length > 0) {
+              state.hasActivity = true;
+              if (!state.inboundCollabHint) state.inboundCollabHint = parseInboundCollabHeader(msgTxt);
+              const cand = summarizeTitle(msgTxt);
+              if (cand) { state.title = cand; break; }
+            }
+          }
+          if (
+            (obj.type === "event_msg" &&
+              (obj.payload?.type === "task_started" ||
+                obj.payload?.type === "turn_started" ||
+                obj.payload?.type === "task_complete" ||
+                obj.payload?.type === "turn_completed" ||
+                obj.payload?.type === "turn_aborted" ||
+                obj.payload?.type === "turn_cancelled" ||
+                obj.payload?.type === "turn_canceled")) ||
+            (obj.type === "event_msg" &&
+              obj.payload?.type === "token_count" &&
+              Number(
+                obj.payload?.info?.last_token_usage?.total_tokens ||
+                  obj.payload?.info?.total_token_usage?.total_tokens ||
+                  0
+              ) > 0) ||
+            (obj.type === "response_item" &&
+              obj.payload &&
+              ((obj.payload.type === "message" &&
+                obj.payload.role === "assistant" &&
+                Boolean(stripInjectedXml(extractContentText(obj.payload.content)))) ||
+                obj.payload.type === "reasoning" ||
+                (typeof obj.payload.type === "string" &&
+                  /(?:_call|_call_output|_tool_use|_tool_result|tool_call|tool_result|function_call)$/i.test(obj.payload.type))))
+          ) {
+            state.hasActivity = true;
           }
         } catch {}
       }
@@ -580,6 +635,7 @@ export function loadCodexSessionDetail(
 export function scanCodexSessions(homeDir, detailTargetId = "") {
   const codexRoot = path.join(codexHome(homeDir), "sessions");
   const nativeTitles = readCodexNativeTitles(homeDir);
+  const archivedIds = readCodexArchivedSessionIds(homeDir);
   const sqliteRows = readCodexSqliteThreads(homeDir, { limit: MAX_SESSIONS_PER_ENGINE });
   const files = listRecentCodexFiles(codexRoot, MAX_SESSIONS_PER_ENGINE);
 
@@ -604,14 +660,25 @@ export function scanCodexSessions(homeDir, detailTargetId = "") {
     if (needFull || !existing || idx < eagerParseCount || recentlyActive) {
       const { sessionId, cwd, isSubagent } = extractCodexHeadMeta(f.full, f.name);
       const effCwd = cwd || existing?.cwd || "";
-      if ((isSubagent || isCodexInternalDir(effCwd)) && !needFull) {
+      const targetFull = `codex:${sessionId}`;
+      const isTarget = detailTargetId === targetFull;
+      if ((isSubagent || isCodexInternalDir(effCwd) || archivedIds.has(sessionId)) && !needFull && !isTarget) {
         if (existing) bySid.delete(sessionId);
         continue;
       }
-      const targetFull = `codex:${sessionId}`;
-      const isTarget = detailTargetId === targetFull;
       const parsed = parseCodexRolloutFile(f, { sessionId, cwd: effCwd, needFull: isTarget });
       if (parsed) {
+        const hasNativeTitle = nativeTitles.has(sessionId);
+        const existingHasContent = Boolean(
+          existing &&
+            (existing.preview ||
+              (existing.usage?.contextTokens || 0) > 0 ||
+              (existing.title && !isFallbackSessionTitle(existing.title)))
+        );
+        if (!isTarget && !parsed._hasActivity && !hasNativeTitle && !existingHasContent) {
+          if (existing) bySid.delete(sessionId);
+          continue;
+        }
         const merged = existing
           ? {
               ...existing,

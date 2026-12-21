@@ -1,4 +1,24 @@
 {
+  "ffd57d6": {
+    "zh-Hant": "整合 PR #64 並修復 DSH 審批迴圈與非預設磁碟路徑、Codex 空白草稿洗版及 Windows .cmd 模型探測報錯（#61/#62/#63/#65）",
+    "en": "Integrate PR #64 and fix DSH approval loop & drive paths, Codex empty draft spam, and Windows .cmd model probe (#61/#62/#63/#65)",
+    "ja": "PR #64を統合し、DSH承認ループ・別ドライブ検出・Codex空下書き大量表示・Windows .cmdモデル取得エラーを修正（#61/#62/#63/#65）",
+    "es": "Integra el PR #64 y corrige el bucle de aprobación DSH, rutas en otros discos, borradores vacíos de Codex y detección .cmd en Windows (#61/#62/#63/#65)",
+    "ko": "PR #64를 통합하고 DSH 승인 루프·비기본 드라이브 경로·Codex 빈 초안 도배·Windows .cmd 모델 조회 오류를 수정 (#61/#62/#63/#65)",
+    "fr": "Intègre la PR #64 et corrige la boucle d'approbation DSH, les chemins hors lecteur par défaut, les brouillons vides Codex et la sonde .cmd Windows (#61/#62/#63/#65)",
+    "de": "Integriert PR #64 und behebt DSH-Freigabeschleife, Laufwerkspfade, leere Codex-Entwürfe und Windows-.cmd-Modellabfrage (#61/#62/#63/#65)",
+    "pt": "Integra o PR #64 e corrige o loop de aprovação DSH, caminhos em outros discos, rascunhos vazios do Codex e sonda .cmd no Windows (#61/#62/#63/#65)"
+  },
+  "336bbdd": {
+    "zh-Hant": "新增 agent_notify(action=session_read) 與 mesh read 快捷指令，支援深鏈與跨裝置快速讀取乾淨會話上下文",
+    "en": "Add agent_notify(action=session_read) and mesh read shortcut to fetch clean conversation context via deep links or cross-device",
+    "ja": "agent_notify(action=session_read) と mesh read を追加し、ディープリンクやクロスデバイスで整理済み会話履歴を高速取得",
+    "es": "Añade agent_notify(action=session_read) y el atajo mesh read para leer contexto limpio de sesiones mediante enlaces profundos o entre dispositivos",
+    "ko": "agent_notify(action=session_read) 및 mesh read 단축 명령을 추가해 딥링크와 크로스 디바이스로 깔끔한 대화 맥락 조회 지원",
+    "fr": "Ajoute agent_notify(action=session_read) et le raccourci mesh read pour lire l'historique propre via lien profond ou entre appareils",
+    "de": "Ergänzt agent_notify(action=session_read) und mesh read zum schnellen Abrufen bereinigter Sitzungsverläufe per Deep-Link oder geräteübergreifend",
+    "pt": "Adiciona agent_notify(action=session_read) e o atalho mesh read para ler contexto limpo de sessões via deep link ou entre dispositivos"
+  },
   "cb0bcac": {
     "zh-Hant": "重寫四步首次安裝引導並新增九語手機 APK 掃碼下載與鏡像選源",
     "en": "Rewrite 4-step first-run onboarding and add 9-locale Android APK QR download with mirror selection",

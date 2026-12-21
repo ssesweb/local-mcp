@@ -397,6 +397,7 @@ export function renderRoomRightPaneMarkup({
   editingAnnouncement = false,
   editingNickname = false,
   addingHuman = false,
+  filePreviewAvailable = false,
   engineLabel = (e) => e,
   renderEngineIcon = null,
   copy = {},
@@ -728,6 +729,7 @@ export function renderRoomRightPaneMarkup({
         <span>${esc(copy.groupInfoTitle || "Group Info")}</span>
         <span class="room-info-head-count">${esc(memberCountText)}</span>
       </div>
+      ${filePreviewAvailable ? `<button type="button" class="btn btn-icon btn-compact" data-action="room-show-file-preview" title="${esc(wbCopy.tabFiles || "Files")}" aria-label="${esc(wbCopy.tabFiles || "Files")}">${icons.folder || ""}</button>` : ""}
       <button type="button" class="btn btn-icon btn-compact" data-action="toggle-right-panel" aria-label="${esc(wbCopy.toolsClose || "Close")}">${icons.close || "×"}</button>
     </div>
     <div class="right-pane-body" data-rendered-tab="room-info">
@@ -1004,7 +1006,7 @@ export function renderRoomRightPaneMarkup({
   `;
 }
 
-export function renderRoomModalsMarkup({ state, copy = {}, wbCopy = {}, icons = {}, engineLabel = (e) => e, renderEngineIcon = null } = {}) {
+export function renderRoomModalsMarkup({ state, copy = {}, wbCopy = {}, icons = {}, engineLabel = (e) => e, renderEngineIcon = null, modelOptions = () => [], effortOptions = () => [], formatEffort = (e) => e, effortLabel = "Reasoning", defaultLabel = "Default", modelDefaultLabel = "Default" } = {}) {
   const modal = state.roomModal;
   if (!modal) return "";
 
@@ -1089,8 +1091,13 @@ export function renderRoomModalsMarkup({ state, copy = {}, wbCopy = {}, icons = 
 
   if (modal === "templates") {
     const templates = Array.isArray(state.botTemplates) ? state.botTemplates : [];
-    const engines = (Array.isArray(state.engines) ? state.engines : []).map((e) => e.engine).filter(Boolean);
-    const engineOpts = Array.from(new Set(["auto", "codex", "claude", "antigravity", "dsh", "opencode", ...engines]));
+    const engines = (Array.isArray(state.engines) ? state.engines : []).filter((e) => e?.engine && (e.available || e.installed || e.cliInstalled || e.desktopInstalled)).map((e) => e.engine);
+    const engineOpts = Array.from(new Set(engines));
+    const draft = state.roomTemplateDraft || {};
+    const firstEngine = engineOpts.includes(draft.engine) ? draft.engine : engineOpts[0] || "";
+    const models = modelOptions(firstEngine);
+    const selectedModel = models.some((m) => m.id === draft.defaultModel) ? draft.defaultModel : "";
+    const efforts = effortOptions(firstEngine, selectedModel);
     return `
       <div class="modal-backdrop" data-action="close-modals">
         <div class="modal-card room-modal-card room-modal-wide" data-stop-prop="1" role="dialog" aria-modal="true">
@@ -1125,46 +1132,35 @@ export function renderRoomModalsMarkup({ state, copy = {}, wbCopy = {}, icons = 
               <div class="room-form-grid">
                 <div class="field-group">
                   <label class="field-label" for="tpl-name">${esc(copy.templateNameLabel || "Template Name")}</label>
-                  <input id="tpl-name" name="name" type="text" class="field-input" required />
+                  <input id="tpl-name" name="name" type="text" class="field-input" value="${esc(draft.name || "")}" required />
                 </div>
                 <div class="field-group">
                   <label class="field-label" for="tpl-engine">${esc(copy.templateEngineLabel || "Engine")}</label>
-                  <select id="tpl-engine" name="engine" class="field-input">
-                    ${engineOpts.map((eng) => `<option value="${esc(eng)}">${esc(eng)}</option>`).join("")}
+                  <select id="tpl-engine" name="engine" class="field-input" required>
+                    ${engineOpts.length ? "" : `<option value="">${esc(copy.noInstalledEnginesHint || "No installed AI engines available")}</option>`}
+                    ${engineOpts.map((eng) => `<option value="${esc(eng)}"${eng === firstEngine ? " selected" : ""}>${esc(eng)}</option>`).join("")}
                   </select>
                 </div>
                 <div class="field-group">
                   <label class="field-label" for="tpl-model">${esc(copy.templateModelLabel || "Default Model")}</label>
-                  <input id="tpl-model" name="defaultModel" type="text" class="field-input" />
+                  <select id="tpl-model" name="defaultModel" class="field-input">
+                    <option value="">${esc(modelDefaultLabel)}</option>
+                    ${models.map((m) => `<option value="${esc(m.id)}"${m.id === selectedModel ? " selected" : ""}>${esc(m.label || m.id)}</option>`).join("")}
+                  </select>
                 </div>
-                <div class="field-group">
-                  <label class="field-label" for="tpl-sandbox">${esc(copy.templateSandboxLabel || "Sandbox Root")}</label>
-                  <input id="tpl-sandbox" name="sandboxRoot" type="text" class="field-input" value="${esc(state.allowedRoots?.[0] || "")}" />
-                </div>
-              </div>
-              <div class="field-group">
-                <label class="field-label" for="tpl-mounts">${esc(copy.templateMountsLabel || "Mount Boundaries (comma)")}</label>
-                <input id="tpl-mounts" name="mountBoundaries" type="text" class="field-input" />
-              </div>
-              <div class="field-group">
-                <label class="field-label" for="tpl-policy">${esc(copy.templatePolicyLabel || "POLICY.md")}</label>
-                <textarea id="tpl-policy" name="policyMd" rows="2" class="field-input field-textarea"></textarea>
-              </div>
-              <div class="room-form-grid">
-                <div class="field-group">
-                  <label class="field-label" for="tpl-ack">${esc(copy.templateAckLabel || "POLICY_ACK Token")}</label>
-                  <input id="tpl-ack" name="policyAckToken" type="text" class="field-input" />
-                </div>
-                <div class="field-group">
-                  <label class="field-label" for="tpl-role">${esc(copy.templateRoleLabel || "Role Directive")}</label>
-                  <input id="tpl-role" name="rolePrompt" type="text" class="field-input" />
+                <div class="field-group" id="tpl-effort-group" ${efforts.length ? "" : 'style="display:none"'}>
+                  <label class="field-label" for="tpl-effort">${esc(effortLabel)}</label>
+                  <select id="tpl-effort" name="defaultEffort" class="field-input">
+                    <option value="">${esc(defaultLabel)}</option>
+                    ${efforts.map((e) => `<option value="${esc(e)}"${e === draft.defaultEffort ? " selected" : ""}>${esc(formatEffort(e))}</option>`).join("")}
+                  </select>
                 </div>
               </div>
             </form>
           </div>
           <div class="modal-foot">
             <button type="button" class="btn" data-action="close-modals">${esc(copy.cancelBtn || "Cancel")}</button>
-            <button type="submit" form="room-template-form" class="btn btn-gold">${esc(copy.addTemplateBtn || "Save Template")}</button>
+            <button type="submit" form="room-template-form" class="btn btn-gold" ${engineOpts.length ? "" : "disabled"}>${esc(copy.addTemplateBtn || "Save Template")}</button>
           </div>
         </div>
       </div>

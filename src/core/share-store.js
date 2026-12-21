@@ -132,20 +132,34 @@ export function redactLocalHomePaths(rawText) {
     .replace(/(^|[\s(`"'>])\/(?:Users|home)\/[^\\/\s"'`<>|)\]]+\//g, "$1~/");
 }
 
-function redactSharePayloadHomePaths(payload) {
+function redactShareCredentials(rawText, secretKey = "") {
+  let text = String(rawText ?? "").replace(
+    /((?:&amp;|[?&]|%3f|%26)(?:secret(?:-|%2d)key|peer(?:-|%2d)token)(?:=|%3d))(?:(?!%26|%23)[^&#\s"'<>`)\[\]])+/gi,
+    "$1[REDACTED]"
+  );
+  const secret = String(secretKey || "");
+  if (secret) {
+    for (const value of new Set([secret, encodeURIComponent(secret)])) {
+      text = text.split(value).join("[REDACTED]");
+    }
+  }
+  return text;
+}
+
+function redactSharePayloadHomePaths(payload, secretKey = "") {
   if (!payload || typeof payload !== "object") return payload;
   const nextTimeline = Array.isArray(payload.timeline)
     ? payload.timeline.map((item) => {
         if (!item || typeof item !== "object") return item;
         if (item.kind === "user" || item.kind === "assistant") {
-          return { ...item, text: redactLocalHomePaths(item.text || "") };
+          return { ...item, text: redactShareCredentials(redactLocalHomePaths(item.text || ""), secretKey) };
         }
         if (item.kind === "process_group" && Array.isArray(item.steps)) {
           return {
             ...item,
             steps: item.steps.map((st) =>
               st?.stepKind === "commentary"
-                ? { ...st, text: redactLocalHomePaths(st.text || "") }
+                ? { ...st, text: redactShareCredentials(redactLocalHomePaths(st.text || ""), secretKey) }
                 : st
             ),
           };
@@ -155,7 +169,7 @@ function redactSharePayloadHomePaths(payload) {
     : [];
   return {
     ...payload,
-    title: redactLocalHomePaths(payload.title || ""),
+    title: redactShareCredentials(redactLocalHomePaths(payload.title || ""), secretKey),
     timeline: nextTimeline,
   };
 }
@@ -617,7 +631,7 @@ export async function sanitizeSessionForShare({
         outParts.push(redactLocalHomePaths(await rewriteProseSegment(seg.text)));
       }
     }
-    return outParts.join("\n");
+    return redactShareCredentials(outParts.join("\n"), config?.state?.secretKey);
   }
 
   const rawTimeline = Array.isArray(detail?.timeline) ? detail.timeline : [];
@@ -760,7 +774,7 @@ export async function sanitizeSessionForShare({
   const rawCleanTitle = looksLikeLocalPathLabel(detail?.title)
     ? formatSafeRedactedLabel(detail?.title)
     : String(detail?.title || "").trim() || "Shared Conversation";
-  const cleanTitle = redactLocalHomePaths(rawCleanTitle);
+  const cleanTitle = redactShareCredentials(redactLocalHomePaths(rawCleanTitle), config?.state?.secretKey);
 
   return {
     title: cleanTitle,
@@ -1492,10 +1506,11 @@ export function createShareStore({
     return formatOwnerMeta(rec);
   }
 
-  async function getPublicShare(token, { liveDetailLoader = null, attachmentStore = null } = {}) {
+  async function getPublicShare(token, { liveDetailLoader = null, attachmentStore = null, authorizeSession = null } = {}) {
     const idx = pruneExpired();
     const rec = findRecordByToken(idx, token);
     if (!rec) return null;
+    if (authorizeSession && !(await authorizeSession(rec.sessionId))) return null;
 
     if (rec.mode === "live" && typeof liveDetailLoader === "function") {
       try {
@@ -1511,7 +1526,7 @@ export function createShareStore({
             });
             idx.shares[rec.shareId] = rec;
             writeIndex(idx);
-            return redactSharePayloadHomePaths(payload);
+            return redactSharePayloadHomePaths(payload, config?.state?.secretKey);
           }
           return redactSharePayloadHomePaths({
             ...cached,
@@ -1519,7 +1534,7 @@ export function createShareStore({
             allowDownload: rec.allowDownload !== false,
             expiresAt: rec.expiresAt,
             sourceArchived: false,
-          });
+          }, config?.state?.secretKey);
         }
       } catch {}
 
@@ -1532,7 +1547,7 @@ export function createShareStore({
           expiresAt: rec.expiresAt,
           status: "archived",
           sourceArchived: true,
-        });
+        }, config?.state?.secretKey);
       }
       return null;
     }
@@ -1545,13 +1560,14 @@ export function createShareStore({
       allowDownload: rec.allowDownload !== false,
       expiresAt: rec.expiresAt,
       sourceArchived: false,
-    });
+    }, config?.state?.secretKey);
   }
 
-  async function resolvePublicArtifact(token, artifactId) {
+  async function resolvePublicArtifact(token, artifactId, { authorizeSession = null } = {}) {
     const idx = pruneExpired();
     const rec = findRecordByToken(idx, token);
     if (!rec) return { found: false, reason: "share_not_found" };
+    if (authorizeSession && !(await authorizeSession(rec.sessionId))) return { found: false, reason: "share_not_found" };
 
     const cleanArtId = String(artifactId || "").trim();
     if (!/^a\d+$/.test(cleanArtId)) {
@@ -1688,11 +1704,12 @@ export function createShareStore({
     return { revokedCount: ids.length };
   }
 
-  async function exportOfflineHtmlByShareId(shareId, { lang = "zh" } = {}) {
+  async function exportOfflineHtmlByShareId(shareId, { lang = "zh", authorizeSession = null } = {}) {
     const cleanId = String(shareId || "").trim();
     const idx = pruneExpired();
     const rec = idx.shares[cleanId];
     if (!rec) return null;
+    if (authorizeSession && !(await authorizeSession(rec.sessionId))) return null;
     const snap = readShareSnapshot(rec.shareId);
     if (!snap) return null;
     const privateMap = readPrivateArtifactMap(rec.shareId);
@@ -1709,12 +1726,12 @@ export function createShareStore({
       return null;
     };
     const html = await buildOfflineShareHtml({
-      sharePayload: snap,
+      sharePayload: redactSharePayloadHomePaths(snap, config?.state?.secretKey),
       resolveArtifactFile: resolveLocal,
       lang,
     });
     return {
-      filename: `${sanitizeDisplayFilename(rec.title).slice(0, 60) || "shared-session"}.html`,
+      filename: `${sanitizeDisplayFilename(redactShareCredentials(rec.title, config?.state?.secretKey)).slice(0, 60) || "shared-session"}.html`,
       html,
     };
   }

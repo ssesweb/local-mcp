@@ -19,12 +19,15 @@ import { resolveCliInvocation } from "../../src/agents/process-utils.js";
 import { createDefaultProviders } from "../../src/agents/providers.js";
 import { findBundledDoubaoCandidates, resolveDoubaoDataDir } from "../../src/agents/providers/bin-resolve.js";
 import {
+  DOUBAO_SESSION_LIST_TTL_MS,
   createDoubaoAdapter,
   normalizeDoubaoEffort,
   parseDoubaoConversationId,
   parseDoubaoLine,
 } from "../../src/agents/providers/doubao.js";
 import { resolveSessionControlCapabilities } from "../../src/agents/session-control.js";
+import { createRuntimeConfig } from "../../src/core/config.js";
+import { createSessionController } from "../../src/ui/sessions.js";
 import {
   loadDoubaoSessionDetail,
   parseDoubaoExportJson,
@@ -32,6 +35,7 @@ import {
   scanDoubaoSessionIds,
   scanDoubaoSessions,
 } from "../../src/ui/sessions/doubao.js";
+import { DOUBAO_CLI_REFRESH_TTL_MS } from "../../src/ui/sessions/snapshot-store.js";
 import { normalizeSessionLookupId } from "../../src/ui/sessions/controller-helpers.js";
 
 async function makeTempDir(t) {
@@ -625,4 +629,367 @@ test("doubao sessions scanner, CLI list/export parser, model catalog, and AgentH
   assert.equal(factoryCall?.opts?.env?.DOUBAO_CLI_NO_UPDATE_CHECK, "1");
   const modeCall = acpCalls.find((c) => c.kind === "setMode");
   assert.equal(modeCall?.modeId, "auto");
+});
+
+test("Issue #65: getEngineModelCatalog resolves Windows .cmd shims safely via resolveCliInvocation and logs failures instead of silent catch", async (t) => {
+  const root = await makeTempDir(t);
+  const home = path.join(root, "home");
+  const npmBin = path.join(root, "npm-global");
+  await mkdir(npmBin, { recursive: true });
+
+  // 1. npm-installed doubao.cmd with JS entry resolves directly to Node + run.cjs (no raw .cmd spawn EINVAL)
+  const runCjs = path.join(npmBin, "node_modules", "@bytedance", "doubao-cli", "scripts", "run.cjs");
+  await mkdir(path.dirname(runCjs), { recursive: true });
+  await writeFile(
+    path.join(npmBin, "node_modules", "@bytedance", "doubao-cli", "package.json"),
+    JSON.stringify({ name: "@bytedance/doubao-cli", bin: { doubao: "scripts/run.cjs" } }),
+    "utf8"
+  );
+  await writeFile(runCjs, "// stub", "utf8");
+  const doubaoCmd = path.join(npmBin, "doubao.cmd");
+  await writeFile(doubaoCmd, "@echo off\r\n", "utf8");
+
+  const modelJson = JSON.stringify({
+    type: "result",
+    subtype: "success",
+    is_error: false,
+    result: {
+      type: "models",
+      models: [{ id: "doubao-seed-2.0-code", name: "Doubao Seed 2.0 Code", is_default: true, efforts: ["low", "high"], default_effort: "high" }],
+    },
+  });
+
+  const npmCalls = [];
+  const npmCat = await getEngineModelCatalog({
+    homeDir: home,
+    env: { PATH: "", ComSpec: "C:\\Windows\\System32\\cmd.exe" },
+    platform: "win32",
+    force: true,
+    probes: [
+      { engine: "antigravity", cliReady: false },
+      { engine: "doubao", cliReady: true, executable: doubaoCmd },
+    ],
+    findAgyBin: () => "",
+    findDoubaoBin: () => doubaoCmd,
+    execFileFn: async (bin, args, opts) => {
+      npmCalls.push({ bin, args, opts });
+      assert.doesNotMatch(bin, /\.cmd$/i, "must never spawn raw .cmd directly on Windows");
+      return { stdout: modelJson, stderr: "" };
+    },
+  });
+  assert.equal(npmCalls.length, 1);
+  assert.equal(npmCalls[0].args[0], runCjs);
+  assert.deepEqual(npmCalls[0].args.slice(1), ["model", "list", "--json"]);
+  assert.equal(npmCalls[0].opts.env.DOUBAO_CLI_NO_UPDATE_CHECK, "1");
+  assert.equal(npmCat.doubao?.models?.length, 1);
+  assert.equal(npmCat.doubao?.defaultModel, "doubao-seed-2.0-code");
+
+  // 2. Generic standalone .cmd shim without JS entry wraps through ComSpec /d /c (no raw .cmd spawn EINVAL)
+  const genericCmd = path.join(root, "standalone", "doubao.cmd");
+  const agyCmd = path.join(root, "standalone", "agy.cmd");
+  await mkdir(path.dirname(genericCmd), { recursive: true });
+  await writeFile(genericCmd, "@echo off\r\n", "utf8");
+  await writeFile(agyCmd, "@echo off\r\n", "utf8");
+
+  const wrapperCalls = [];
+  const wrapperCat = await getEngineModelCatalog({
+    homeDir: home,
+    env: { PATH: "", ComSpec: "C:\\Windows\\System32\\cmd.exe" },
+    platform: "win32",
+    force: true,
+    probes: [
+      { engine: "doubao", cliReady: true, executable: genericCmd },
+      { engine: "antigravity", cliReady: true, executable: agyCmd },
+    ],
+    findDoubaoBin: () => genericCmd,
+    findAgyBin: () => agyCmd,
+    execFileFn: async (bin, args) => {
+      wrapperCalls.push({ bin, args });
+      if (args.includes("models")) {
+        return { stdout: "gemini-4-neon-high\tGemini 4 Neon (High)\n", stderr: "" };
+      }
+      return { stdout: modelJson, stderr: "" };
+    },
+  });
+  assert.equal(wrapperCalls.length, 2);
+  for (const c of wrapperCalls) {
+    assert.equal(c.bin, "C:\\Windows\\System32\\cmd.exe");
+    assert.deepEqual(c.args.slice(0, 2), ["/d", "/c"]);
+  }
+  assert.equal(wrapperCat.doubao?.models?.length, 1);
+  assert.ok(wrapperCat.antigravity?.models?.some((m) => m.id === "gemini-4-neon-high"));
+
+  // 3. Failure emits structured warning with error code/message instead of silent catch {}
+  const warnings = [];
+  const failingCmd = path.join(root, "failing", "doubao.cmd");
+  const failCat = await getEngineModelCatalog({
+    homeDir: home,
+    env: { PATH: "", ComSpec: "C:\\Windows\\System32\\cmd.exe" },
+    platform: "win32",
+    force: true,
+    probes: [
+      { engine: "antigravity", cliReady: false },
+      { engine: "doubao", cliReady: true, executable: failingCmd },
+    ],
+    findAgyBin: () => "",
+    findDoubaoBin: () => failingCmd,
+    onWarn: (msg) => warnings.push(msg),
+    execFileFn: async () => {
+      const err = new Error("spawn EINVAL");
+      err.code = "EINVAL";
+      throw err;
+    },
+  });
+  assert.deepEqual(failCat.doubao?.models, []);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /\[ModelCatalog\] doubao model probe failed \(doubao\.cmd\): code=EINVAL spawn EINVAL/);
+});
+
+test("Issue #68: doubao_cli source tagging, >=30m anti-polling TTL, default acp:doubao new sessions, and numeric --resume compatibility", async (t) => {
+  assert.ok(DOUBAO_SESSION_LIST_TTL_MS >= 30 * 60 * 1000);
+  assert.ok(DOUBAO_CLI_REFRESH_TTL_MS >= 30 * 60 * 1000);
+
+  const root = await makeTempDir(t);
+  const home = path.join(root, "home");
+  const localAppData = path.join(root, "LocalAppData");
+  const workDir = path.join(root, "repo");
+  await mkdir(workDir, { recursive: true });
+  const env = { PATH: "", LOCALAPPDATA: localAppData };
+
+  // 1. parseDoubaoSessionListJson tags source: "doubao_cli" while preserving fields
+  const parsed = parseDoubaoSessionListJson(
+    JSON.stringify({
+      sessions: [
+        {
+          session_id: "7493829104123456791",
+          title: "Fix SSD log churn",
+          updated_at: "2026-12-19T10:00:00Z",
+          cwd: workDir,
+        },
+      ],
+    })
+  );
+  assert.equal(parsed.sessions.length, 1);
+  assert.equal(parsed.sessions[0].source, "doubao_cli");
+  assert.equal(parsed.sessions[0].sessionId, "7493829104123456791");
+  assert.equal(parsed.sessions[0].title, "Fix SSD log churn");
+  assert.equal(parsed.sessions[0].cwd, workDir);
+
+  // 2. Provider refreshProbe enforces >= 30 min TTL + in-flight dedup (never hammers doubao.exe --list)
+  const fakeBin = path.join(localAppData, "doubao_cli", "app", "current", "doubao.exe");
+  await mkdir(path.dirname(fakeBin), { recursive: true });
+  await writeFile(fakeBin, "stub", "utf8");
+  const loginDir = path.join(localAppData, "doubao_cli", "doubao-cli-pc-login");
+  await mkdir(loginDir, { recursive: true });
+  await writeFile(path.join(loginDir, "session"), "DCSW1-valid", "utf8");
+
+  let fakeNow = 1_700_000_000_000;
+  let execCount = 0;
+  const adapter = createDoubaoAdapter({
+    homeDir: home,
+    env,
+    platform: "win32",
+    findBin: () => fakeBin,
+    now: () => fakeNow,
+    execCli: async () => {
+      execCount += 1;
+      return {
+        stdout: JSON.stringify({
+          sessions: [
+            {
+              session_id: "7493829104123456791",
+              title: `Refresh #${execCount}`,
+              updated_at: new Date(fakeNow).toISOString(),
+              cwd: workDir,
+            },
+          ],
+        }),
+        stderr: "",
+      };
+    },
+  });
+
+  // fast probe skips CLI listing
+  await adapter.refreshProbe({ fast: true });
+  assert.equal(execCount, 0);
+
+  // Startup refresh runs once; concurrent calls dedupe
+  await Promise.all([adapter.refreshProbe(), adapter.refreshProbe()]);
+  assert.equal(execCount, 1);
+  assert.equal(adapter.listSessions()[0]?.source, "doubao_cli");
+
+  // Repeated polling at 15s / 10m / 29m59s MUST NOT re-invoke doubao --list
+  fakeNow += 15_000;
+  await adapter.refreshProbe();
+  fakeNow += 10 * 60 * 1000;
+  await adapter.refreshProbe();
+  fakeNow += 19 * 60 * 1000;
+  await adapter.refreshProbe();
+  assert.equal(execCount, 1);
+
+  // Explicit manual refresh bypasses TTL
+  await adapter.refreshProbe({ force: true });
+  assert.equal(execCount, 2);
+
+  // After >= 30 minutes, non-forced refresh is allowed once again
+  fakeNow += DOUBAO_SESSION_LIST_TTL_MS;
+  await adapter.refreshProbe();
+  assert.equal(execCount, 3);
+  assert.equal(adapter.listSessions()[0]?.title, "Refresh #3");
+
+  // 3. createNewSession() routes doubao / doubao-cli / doubao_cli to acp:doubao by default,
+  //    while respecting explicit profile: "cli" and preserving historic numeric --resume
+  const config = createRuntimeConfig({
+    cwd: workDir,
+    env: {
+      LOCAL_CONTROL_ROOTS: workDir,
+      ALLOW_AGENTS: "1",
+    },
+  });
+  const dispatchCalls = [];
+  const fakeHub = {
+    env,
+    store: {
+      listRegistered: () => [],
+      listTasks: () => [],
+      getTask: () => null,
+      createTask: (t) => ({ taskId: "t-resume", ...t }),
+      updateTask: () => {},
+    },
+    providers: new Map([
+      [
+        "doubao",
+        {
+          name: "doubao",
+          usesCustomSpawnCli: false,
+          probe: () => ({
+            engine: "doubao",
+            available: true,
+            installed: true,
+            cliReady: true,
+            acpSupported: true,
+            transport: "doubao_cli",
+          }),
+          listSessions: () => adapter.listSessions(),
+          pushMessage: async () => ({ delivered: true, transport: "doubao_cli", pid: process.pid }),
+        },
+      ],
+    ]),
+    probeEngines: () => [
+      {
+        engine: "doubao",
+        available: true,
+        installed: true,
+        cliReady: true,
+        acpSupported: true,
+        transport: "doubao_cli",
+      },
+    ],
+    acpManager: {
+      hasCustomClientFactory: true,
+      hasSession: () => false,
+      listKnownSessions: () => [],
+    },
+    async dispatchTask(args) {
+      dispatchCalls.push(args);
+      return {
+        ok: true,
+        task: {
+          taskId: `t-${dispatchCalls.length}`,
+          engine: "doubao",
+          sessionId: `conversation-749382910412345680${dispatchCalls.length}`,
+        },
+      };
+    },
+  };
+
+  const ctl = createSessionController({
+    config,
+    agentHub: fakeHub,
+    homeDir: home,
+    env,
+    dbPath: "",
+    enableTurnIndexer: false,
+    enableBackgroundSync: false,
+  });
+  t.after(() => ctl.close());
+
+  for (const alias of ["doubao", "doubao-cli", "doubao_cli"]) {
+    await ctl.createNewSession({ engine: alias, cwd: workDir, prompt: `Hello via ${alias}` });
+    const last = dispatchCalls[dispatchCalls.length - 1];
+    assert.equal(last.engine, "acp:doubao");
+    assert.equal(last.profile, "acp");
+  }
+
+  // Explicit CLI opt-out stays on CLI
+  await ctl.createNewSession({ engine: "doubao", profile: "cli", cwd: workDir, prompt: "Explicit CLI" });
+  const cliCall = dispatchCalls[dispatchCalls.length - 1];
+  assert.equal(cliCall.engine, "doubao");
+  assert.equal(cliCall.profile, undefined);
+
+  // Historic numeric-ID doubao_cli session still follows up via doubao --resume (not ACP)
+  const resumeCalls = [];
+  const resumeAdapter = createDoubaoAdapter({
+    homeDir: home,
+    env,
+    platform: "win32",
+    findBin: () => fakeBin,
+    spawnCli: (opts) => {
+      resumeCalls.push(opts);
+      return { pid: process.pid };
+    },
+    execCli: async () => ({
+      stdout: JSON.stringify({
+        sessions: [
+          {
+            session_id: "7493829104123456791",
+            title: "Historic CLI session",
+            updated_at: "2026-12-19T10:00:00Z",
+            cwd: workDir,
+          },
+        ],
+      }),
+      stderr: "",
+    }),
+  });
+  await resumeAdapter.refreshProbe({ force: true });
+
+  const realHub = createAgentHub({
+    baseDir: path.join(root, "store-resume"),
+    homeDir: home,
+    env,
+    defaultCwd: workDir,
+    getAllowedRoots: () => [workDir],
+    providers: new Map([["doubao", resumeAdapter]]),
+  });
+  t.after(async () => {
+    await realHub.close();
+  });
+
+  const resumeCtl = createSessionController({
+    config,
+    agentHub: realHub,
+    homeDir: home,
+    env,
+    dbPath: "",
+    enableTurnIndexer: false,
+    enableBackgroundSync: false,
+  });
+  t.after(() => resumeCtl.close());
+
+  // Mock CLI-only provider (usesCustomSpawnCli=true) falls back cleanly to CLI on createNewSession
+  await resumeCtl.createNewSession({ engine: "doubao", cwd: workDir, prompt: "Fallback CLI create" });
+  assert.equal(resumeCalls.length, 1);
+  assert.ok(!resumeCalls[0].args.includes("--resume"));
+
+  // Existing historic numeric-ID session resumes via --resume
+  const sent = await resumeCtl.sendToSession({
+    id: "doubao:7493829104123456791",
+    prompt: "Continue numeric session",
+  });
+  assert.equal(sent.ok, true);
+  assert.equal(sent.transport, "doubao_cli");
+  assert.equal(resumeCalls.length, 2);
+  assert.ok(resumeCalls[1].args.includes("--resume"));
+  assert.ok(resumeCalls[1].args.includes("7493829104123456791"));
 });

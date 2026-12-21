@@ -99,6 +99,7 @@ export function listAllCodexRolloutFiles(codexRoot) {
 }
 
 const codexSqliteCache = new Map();
+const codexArchivedCache = new Map();
 const codexTitleCache = new Map();
 
 export function codexHome(homeDir = os.homedir()) {
@@ -190,13 +191,19 @@ export function readCodexSqliteThreads(homeDir = os.homedir(), { limit = 800 } =
             : Number(r.created_at) > 0
             ? Number(r.created_at) * 1000
             : Date.now();
+        const rawTitle = String(r.title || "").trim();
+        const rawFirstUser = String(r.first_user_message || "").trim();
+        const rawPreview = String(r.preview || "").trim();
+        const tokensUsed = Number(r.tokens_used) || 0;
+        if (!nativeTitles.has(sid) && !rawTitle && !rawFirstUser && !rawPreview && tokensUsed <= 0) {
+          return null;
+        }
         const title = nativeTitles.get(sid) || cleanCodexTitle(
-          /^\[ATTACHED FILES\]/i.test(String(r.title || "")) ? (r.first_user_message || r.title) : (r.title || r.first_user_message || ""),
+          /^\[ATTACHED FILES\]/i.test(rawTitle) ? (rawFirstUser || rawTitle) : (rawTitle || rawFirstUser || ""),
           cwd ? `${path.basename(cwd)} · ${sid.slice(0, 8)}` : `Codex ${sid.slice(0, 8)}`
         );
-        const preview = summarizeQuickTitle(r.preview || r.first_user_message || "", "");
+        const preview = summarizeQuickTitle(rawPreview || rawFirstUser || "", "");
         const model = String(r.model || "").trim();
-        const tokensUsed = Number(r.tokens_used) || 0;
         const usage =
           model || tokensUsed > 0
             ? {
@@ -230,6 +237,46 @@ export function readCodexSqliteThreads(homeDir = os.homedir(), { limit = 800 } =
     return rows;
   } catch {
     return [];
+  } finally {
+    if (db) {
+      try { db.close(); } catch {}
+    }
+  }
+}
+
+export function readCodexArchivedSessionIds(homeDir = os.homedir()) {
+  const dbPath = path.join(codexHome(homeDir), "state_5.sqlite");
+  if (!existsSync(dbPath)) return new Set();
+  const sqlite = getSqliteSync();
+  if (!sqlite?.DatabaseSync) return new Set();
+
+  const sig = fileMtimeSig(dbPath);
+  const hit = codexArchivedCache.get(dbPath);
+  if (hit && hit.sig === sig) {
+    return hit.ids;
+  }
+
+  let db = null;
+  try {
+    db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+    const cols = new Set(db.prepare("PRAGMA table_info(threads)").all().map((c) => c.name));
+    if (!cols.has("id") || !cols.has("archived")) {
+      const empty = new Set();
+      codexArchivedCache.set(dbPath, { sig, ids: empty });
+      return empty;
+    }
+    const ids = new Set(
+      db
+        .prepare("SELECT id FROM threads WHERE COALESCE(archived, 0) != 0")
+        .all()
+        .map((r) => String(r?.id || "").trim())
+        .filter(Boolean)
+    );
+    if (codexArchivedCache.size > 16) codexArchivedCache.clear();
+    codexArchivedCache.set(dbPath, { sig, ids });
+    return ids;
+  } catch {
+    return new Set();
   } finally {
     if (db) {
       try { db.close(); } catch {}
@@ -285,10 +332,13 @@ function readDshProjCacheFile(cacheFile) {
     const rows = meta?.record?.rows || {};
     const cwd = stripExtendedPathPrefix(meta?.record?.identity?.cwd || "");
     const openTurn = rows?.turnBoundary?.val?.openTurnStartSeq != null;
-    const title = summarizeQuickTitle(
-      rows?.title?.val?.title || rows?.sessionTitle?.val?.title || "",
-      ""
-    );
+    // 兼容新版 DSH 将 rows.title.val 存为纯字符串，以及 titleSnapshot.val.title 结构
+    const rawTitle =
+      (typeof rows?.title?.val === "string" ? rows.title.val : rows?.title?.val?.title) ||
+      rows?.titleSnapshot?.val?.title ||
+      (typeof rows?.sessionTitle?.val === "string" ? rows.sessionTitle.val : rows?.sessionTitle?.val?.title) ||
+      "";
+    const title = summarizeQuickTitle(rawTitle, "");
 
     let preview = "";
     const outline = rows?.turnOutline?.val;

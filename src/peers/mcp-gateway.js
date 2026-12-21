@@ -7,6 +7,7 @@ import { connect as netConnect } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { connect as tlsConnect } from "node:tls";
+import { parseSessionReadRef } from "../agents/session-read.js";
 import { platformLabel } from "../core/config.js";
 import { corsHeaders, errorResult, okResult, sendJson } from "../core/protocol.js";
 import { acceptWebSocketUpgrade, computeWebSocketAccept, encodeWsFrame } from "../core/ws-server.js";
@@ -63,6 +64,27 @@ function sanitizeSchemaToken(raw) {
     .replace(/\./g, "_")
     .replace(/[\r\n]+/g, " ")
     .trim();
+}
+
+function generateCorrelationId() {
+  return `corr_${randomBytes(8).toString("hex")}`;
+}
+
+function normalizeCorrelationId(raw) {
+  if (typeof raw !== "string") return "";
+  const cleaned = raw.trim();
+  return /^corr_[0-9a-f]{16}$/.test(cleaned) ? cleaned : "";
+}
+
+const SAFE_AUDIT_ERROR_CODES = new Set([
+  "REMOTE_TOOL_ERROR", "PEER_CALL_FAILED", "PEER_PERMISSION_DENIED", "PEER_REVOKED",
+  "PEER_REJECTED", "PEER_RECONNECTING", "PEER_OFFLINE", "PEER_TIMEOUT", "PEER_NO_ENDPOINT",
+]);
+
+function extractSafeAuditErrorCode(result, fallbackCode = "") {
+  const raw = result?.structuredContent?.code;
+  if (SAFE_AUDIT_ERROR_CODES.has(raw)) return raw;
+  return SAFE_AUDIT_ERROR_CODES.has(fallbackCode) ? fallbackCode : "";
 }
 
 export function normalizePeerPermission(raw) {
@@ -143,7 +165,7 @@ export function classifyToolPermission(toolName, args = {}) {
 
   if (name === "agent_notify") {
     const action = typeof safeArgs.action === "string" ? safeArgs.action.trim().toLowerCase() : "";
-    if (action === "inbox" && !safeArgs.mark_read) {
+    if ((action === "inbox" && !safeArgs.mark_read) || action === "session_read" || action === "room_read") {
       return { allowedInReadonly: true, reason: "" };
     }
     return {
@@ -174,7 +196,7 @@ function classifyExternalContactToolCall(toolName, safeArgs) {
 
   if (name === "agent_notify") {
     const action = typeof safeArgs.action === "string" ? safeArgs.action.trim().toLowerCase() : "";
-    if (action === "send" || action === "room_read" || action === "room_post") {
+    if (action === "room_read" || action === "room_post") {
       delete safeArgs.cwd;
       delete safeArgs.workspace;
       return { allowed: true, reason: "" };
@@ -183,12 +205,6 @@ function classifyExternalContactToolCall(toolName, safeArgs) {
       allowed: false,
       reason: `agent_notify action '${action || "unknown"}' is blocked for external contacts.`,
     };
-  }
-
-  if (name === "agent_dispatch") {
-    delete safeArgs.cwd;
-    delete safeArgs.workspace;
-    return { allowed: true, reason: "" };
   }
 
   return { allowed: false, reason: "" };
@@ -700,13 +716,26 @@ export function createHttpPeerTransportAdapter({ selfDeviceId = "", defaultTimeo
     return () => activeProxies.delete(fn);
   }
 
-  async function callToolAtBase(base, peer, { name, arguments: args, caller = null, timeoutMs = defaultTimeoutMs } = {}) {
+  async function callToolAtBase(
+    base,
+    peer,
+    { name, arguments: args, caller = null, correlationId = "", timeoutMs = defaultTimeoutMs } = {}
+  ) {
     const endpoint = `${base}/api/peers/inbound/mcp`;
+    const safeCorrelationId = normalizeCorrelationId(correlationId);
+    const rpcMeta = {
+      ...(caller ? { caller } : {}),
+      ...(safeCorrelationId ? { correlationId: safeCorrelationId } : {}),
+    };
     const body = JSON.stringify({
       jsonrpc: "2.0",
       id: `peer_${randomBytes(6).toString("hex")}`,
       method: "tools/call",
-      params: { name, arguments: args || {} },
+      params: {
+        name,
+        arguments: args || {},
+        ...(Object.keys(rpcMeta).length > 0 ? { _meta: rpcMeta } : {}),
+      },
     });
     const controller = new AbortController();
     const boundedMs = Math.min(Math.max(Number(timeoutMs) || defaultTimeoutMs, 1000), MAX_RPC_TIMEOUT_MS);
@@ -719,6 +748,7 @@ export function createHttpPeerTransportAdapter({ selfDeviceId = "", defaultTimeo
       ...buildPeerAuthHeaders(peer, selfDeviceId),
     };
     if (caller?.id) headers["x-localmcp-caller"] = String(caller.id);
+    if (safeCorrelationId) headers["x-localmcp-correlation-id"] = safeCorrelationId;
 
     try {
       const res = await fetch(endpoint, {
@@ -775,7 +805,10 @@ export function createHttpPeerTransportAdapter({ selfDeviceId = "", defaultTimeo
     }
   }
 
-  async function callTool(peer, { name, arguments: args, caller = null, timeoutMs = defaultTimeoutMs } = {}) {
+  async function callTool(
+    peer,
+    { name, arguments: args, caller = null, correlationId = "", timeoutMs = defaultTimeoutMs } = {}
+  ) {
     const bases = listPeerEndpointBases(peer);
     if (bases.length === 0) {
       const err = new Error(`No reachable endpoint configured for peer '${peer?.deviceId || ""}'.`);
@@ -787,7 +820,7 @@ export function createHttpPeerTransportAdapter({ selfDeviceId = "", defaultTimeo
     const maxAttempts = allowFailoverRetry ? Math.min(bases.length, 3) : 1;
     for (let i = 0; i < maxAttempts; i += 1) {
       try {
-        return await callToolAtBase(bases[i], peer, { name, arguments: args, caller, timeoutMs });
+        return await callToolAtBase(bases[i], peer, { name, arguments: args, caller, correlationId, timeoutMs });
       } catch (err) {
         lastErr = err;
         if (!allowFailoverRetry || !isTransientTransportError(err) || i + 1 >= maxAttempts) {
@@ -1392,6 +1425,8 @@ export function createPeerMcpGateway({
       ...(live?.tier ? { tier: live.tier } : {}),
       ...(typeof live?.rttMs === "number" ? { rttMs: live.rttMs } : {}),
       permission: normalizePeerPermission(raw),
+      contactType: raw.contactType === "contact" ? "contact" : "device",
+      ownerAccess: Boolean(raw.contactType !== "contact" && normalizePeerPermission(raw) !== "readonly" && raw.peerTokenHash && raw.ownerAccessBinding === raw.peerTokenHash),
       lastOnlineAt: lastOnlineAt ? String(lastOnlineAt) : null,
       lastSeenAt: lastSeenAt ? String(lastSeenAt) : null,
       capabilities: live?.capabilities || raw.capabilities || null,
@@ -1577,6 +1612,44 @@ export function createPeerMcpGateway({
       }
     }
 
+    if (toolName === "agent_notify") {
+      const linkSourceField = cleanArgs.to_agent ? "to_agent" : cleanArgs.anchor ? "anchor" : "";
+      if (linkSourceField) {
+        const parsedLink = parseSessionReadRef(cleanArgs[linkSourceField], { fallbackEngine: cleanArgs.engine || "" });
+        if (parsedLink.kind === "deep_link" && parsedLink.deviceId) {
+          if (deviceSpec) {
+            const explicitRes = resolveTarget(deviceSpec);
+            const linkRes = resolveTarget(parsedLink.deviceId);
+            const sameLocal = explicitRes.kind === "local" && linkRes.kind === "local";
+            const sameRemote =
+              explicitRes.kind === "remote" &&
+              linkRes.kind === "remote" &&
+              explicitRes.peer.deviceId === linkRes.peer.deviceId;
+            if (!sameLocal && !sameRemote) {
+              return {
+                mode: "error",
+                errorResult: buildStructuredErrorResult(
+                  "CONFLICTING_DEVICE",
+                  `Conflicting target device specified in 'device' ('${deviceSpec}') and session link ('${parsedLink.deviceId}').`
+                ),
+              };
+            }
+          } else {
+            deviceSpec = parsedLink.deviceId;
+          }
+          if (parsedLink.sessionKey) {
+            cleanArgs.to_agent = parsedLink.sessionKey;
+            if (linkSourceField === "anchor") {
+              delete cleanArgs.anchor;
+            }
+          }
+          if (parsedLink.engine && !cleanArgs.engine) {
+            cleanArgs.engine = parsedLink.engine;
+          }
+        }
+      }
+    }
+
     if (!deviceSpec) {
       return { mode: "local", cleanArgs };
     }
@@ -1617,15 +1690,26 @@ export function createPeerMcpGateway({
     };
   }
 
-  async function forwardToolViaTransport(peer, { name, arguments: args, caller = null, timeoutMs }) {
+  async function forwardToolViaTransport(peer, { name, arguments: args, caller = null, correlationId = "", timeoutMs }) {
     const rawPeer = resolvePeerCredentials(peer._raw || peer);
+    const safeCorrelationId = normalizeCorrelationId(correlationId);
     const t = boundTransport;
     if (t) {
       if (typeof t.callTool === "function") {
-        return t.callTool(rawPeer, { name, arguments: args, caller, timeoutMs });
+        return t.callTool(rawPeer, {
+          name,
+          arguments: args,
+          caller,
+          ...(safeCorrelationId ? { correlationId: safeCorrelationId } : {}),
+          timeoutMs,
+        });
       }
       if (typeof t.invokeTool === "function") {
-        return t.invokeTool(peer.deviceId, name, args, { caller, timeoutMs });
+        return t.invokeTool(peer.deviceId, name, args, {
+          caller,
+          ...(safeCorrelationId ? { correlationId: safeCorrelationId } : {}),
+          timeoutMs,
+        });
       }
       if (typeof t.sendRpc === "function") {
         const live = getTransportPeerState(peer.deviceId);
@@ -1637,11 +1721,19 @@ export function createPeerMcpGateway({
             offErr.code = live.status === "reconnecting" ? "PEER_RECONNECTING" : "PEER_OFFLINE";
             throw offErr;
           }
+          const rpcMeta = {
+            ...(caller ? { caller } : {}),
+            ...(safeCorrelationId ? { correlationId: safeCorrelationId } : {}),
+          };
           const rpcPayload = {
             jsonrpc: "2.0",
             id: `peer_${randomBytes(6).toString("hex")}`,
             method: "tools/call",
-            params: { name, arguments: args, ...(caller ? { _meta: { caller } } : {}) },
+            params: {
+              name,
+              arguments: args,
+              ...(Object.keys(rpcMeta).length > 0 ? { _meta: rpcMeta } : {}),
+            },
           };
           try {
             const rpcRes = await t.sendRpc(peer.deviceId, rpcPayload, timeoutMs);
@@ -1654,7 +1746,13 @@ export function createPeerMcpGateway({
                 return retryRes?.result !== undefined ? retryRes.result : retryRes;
               }
               if (hasHttpFallback) {
-                return httpFallbackTransport.callTool(rawPeer, { name, arguments: args, caller, timeoutMs });
+                return httpFallbackTransport.callTool(rawPeer, {
+                  name,
+                  arguments: args,
+                  caller,
+                  correlationId: safeCorrelationId,
+                  timeoutMs,
+                });
               }
             }
             throw err;
@@ -1662,10 +1760,26 @@ export function createPeerMcpGateway({
         }
       }
       if (typeof t.request === "function") {
-        return t.request(peer.deviceId, "tools/call", { name, arguments: args, caller }, { timeoutMs });
+        return t.request(
+          peer.deviceId,
+          "tools/call",
+          {
+            name,
+            arguments: args,
+            caller,
+            ...(safeCorrelationId ? { correlationId: safeCorrelationId } : {}),
+          },
+          { timeoutMs }
+        );
       }
     }
-    return httpFallbackTransport.callTool(rawPeer, { name, arguments: args, caller, timeoutMs });
+    return httpFallbackTransport.callTool(rawPeer, {
+      name,
+      arguments: args,
+      caller,
+      correlationId: safeCorrelationId,
+      timeoutMs,
+    });
   }
 
   async function callTool(toolName, rawArgs, authContext, localInvokeFn) {
@@ -1690,8 +1804,22 @@ export function createPeerMcpGateway({
     }
 
     const peer = route.peer;
+    const correlationId = normalizeCorrelationId(authContext?.correlationId) || generateCorrelationId();
     if (!peer.online) {
-      return buildPeerOfflineResult({ peer, actionLabel: `run '${toolName}'` });
+      const offlineStatus = peer.status === "reconnecting" ? "reconnecting" : "offline";
+      const offlineCode = offlineStatus === "reconnecting" ? "PEER_RECONNECTING" : "PEER_OFFLINE";
+      await audit?.record?.({
+        tool: "peer_tool_forward",
+        remoteTool: toolName,
+        targetDevice: peer.deviceId,
+        correlationId,
+        forwarded: false,
+        errorCode: offlineCode,
+        ok: false,
+        authKind: authContext?.kind || "unknown",
+        durationMs: 0,
+      });
+      return buildPeerOfflineResult({ peer, status: offlineStatus, actionLabel: `run '${toolName}'` });
     }
 
     const started = Date.now();
@@ -1721,13 +1849,25 @@ export function createPeerMcpGateway({
         name: toolName,
         arguments: forwardArgs,
         caller: authContext?.caller || null,
+        correlationId,
         timeoutMs,
       });
+      const ok = !remoteResult?.isError;
+      const remoteErrorCode = !ok ? extractSafeAuditErrorCode(remoteResult, "REMOTE_TOOL_ERROR") : "";
+      const isDenied =
+        !ok &&
+        (remoteErrorCode === "PEER_PERMISSION_DENIED" ||
+          remoteErrorCode === "PEER_REVOKED" ||
+          remoteResult?.structuredContent?.denied === true);
       await audit?.record?.({
         tool: "peer_tool_forward",
         remoteTool: toolName,
         targetDevice: peer.deviceId,
-        ok: !remoteResult?.isError,
+        correlationId,
+        forwarded: true,
+        ok,
+        ...(isDenied ? { denied: true } : {}),
+        ...(remoteErrorCode ? { errorCode: remoteErrorCode } : {}),
         authKind: authContext?.kind || "unknown",
         durationMs: Date.now() - started,
       });
@@ -1749,16 +1889,36 @@ export function createPeerMcpGateway({
       }
       return remoteResult;
     } catch (err) {
+      const code = String(err?.code || "").trim().toUpperCase();
+      let errorCode = extractSafeAuditErrorCode(null, code || "PEER_CALL_FAILED") || "PEER_CALL_FAILED";
+      if (code === "PEER_RECONNECTING") {
+        errorCode = "PEER_RECONNECTING";
+      } else if (code === "PEER_OFFLINE" || code === "ECONNREFUSED" || code === "ECONNRESET") {
+        errorCode = "PEER_OFFLINE";
+      } else if (code === "PEER_TIMEOUT") {
+        errorCode = "PEER_TIMEOUT";
+      }
+      const wasDenied =
+        errorCode === "PEER_PERMISSION_DENIED" ||
+        errorCode === "PEER_REVOKED" ||
+        errorCode === "PEER_REJECTED";
+      const wasForwarded =
+        errorCode !== "PEER_OFFLINE" &&
+        errorCode !== "PEER_RECONNECTING" &&
+        errorCode !== "PEER_NO_ENDPOINT";
       await audit?.record?.({
         tool: "peer_tool_forward",
         remoteTool: toolName,
         targetDevice: peer.deviceId,
+        correlationId,
+        forwarded: wasForwarded,
         ok: false,
+        ...(wasDenied ? { denied: true } : {}),
+        errorCode,
         authKind: authContext?.kind || "unknown",
         durationMs: Date.now() - started,
       });
 
-      const code = String(err?.code || "").toUpperCase();
       if (code === "PEER_OFFLINE" || code === "PEER_RECONNECTING" || code === "ECONNREFUSED" || code === "ECONNRESET") {
         return buildPeerOfflineResult({
           peer,
@@ -1804,25 +1964,62 @@ export function createPeerMcpGateway({
         peerId: cleanId,
         permission: effectivePermission,
         scope: effectivePermission === "readonly" ? "local.read" : "local.control",
-        caller: caller || (cleanId ? { id: `peer:${cleanId}`, clientName: "peer-gateway", channel: "peer" } : undefined),
+        caller: cleanId ? { id: `peer:${cleanId}`, clientName: "peer-gateway", channel: "peer", explicit: false } : undefined,
       },
     };
   }
 
-  async function executeInboundToolCall({ peerDeviceId = "", permission = "", name, arguments: args = {}, caller = null } = {}) {
+  async function executeInboundToolCall({
+    peerDeviceId = "",
+    permission = "",
+    name,
+    arguments: args = {},
+    caller = null,
+    correlationId = "",
+  } = {}) {
+    const started = Date.now();
+    const toolName = String(name || "").trim();
+    const cleanCorrelationId = normalizeCorrelationId(correlationId);
+    const knownTools = boundRegistry?.descriptorsFor?.({ kind: "secret-key" }) || [];
+    const auditToolName = knownTools.some((tool) => tool.name === toolName) ? toolName : "peer_tool_inbound";
     if (!boundRegistry) {
       return buildStructuredErrorResult("GATEWAY_NOT_READY", "Local tool registry is not attached.");
     }
     const resolved = resolveInboundPeerContext({ peerDeviceId, permission, caller });
     if (!resolved.allowed) {
+      const cleanPeerId = String(peerDeviceId || "").trim();
+      await audit?.record?.({
+        tool: auditToolName,
+        peerDeviceId: cleanPeerId || undefined,
+        ...(cleanCorrelationId ? { correlationId: cleanCorrelationId } : {}),
+        forwarded: true,
+        denied: true,
+        errorCode: "PEER_REVOKED",
+        ok: false,
+        authKind: "peer",
+        durationMs: Date.now() - started,
+      });
       return buildStructuredErrorResult("PEER_REVOKED", resolved.reason, { peerDeviceId });
     }
 
-    const toolName = String(name || "").trim();
     const safeArgs = args && typeof args === "object" && !Array.isArray(args) ? { ...args } : {};
     delete safeArgs.device;
 
-    let effectiveAuthContext = resolved.authContext;
+    let effectiveAuthContext = {
+      ...resolved.authContext,
+      forwarded: true,
+      ...(cleanCorrelationId ? { correlationId: cleanCorrelationId } : {}),
+    };
+    const effectiveCallerId = effectiveAuthContext?.caller?.id ? String(effectiveAuthContext.caller.id) : undefined;
+    if (resolved.localRecord?.contactType === "contact") {
+      const contactCheck = classifyExternalContactToolCall(toolName, safeArgs);
+      if (!contactCheck.allowed || config?.state?.readOnly) {
+        await audit?.record?.({ tool: auditToolName, peerDeviceId: resolved.peerDeviceId || undefined, ...(cleanCorrelationId ? { correlationId: cleanCorrelationId } : {}), forwarded: true, permission: "readonly", denied: true, errorCode: "PEER_PERMISSION_DENIED", ok: false, authKind: "peer", durationMs: Date.now() - started, ...(effectiveCallerId ? { caller: effectiveCallerId } : {}) });
+        return buildStructuredErrorResult("PEER_PERMISSION_DENIED", contactCheck.reason || "This operation is unavailable to external contacts.", { permission: "readonly", tool: toolName });
+      }
+      effectiveAuthContext = { ...effectiveAuthContext, permission: "readonly", scope: "local.read", peerDeviceId: resolved.peerDeviceId, contactType: "contact", externalRoomPost: true };
+      return boundRegistry.callTool({ params: { name: toolName, arguments: safeArgs } }, effectiveAuthContext);
+    }
     if (resolved.permission === "readonly") {
       const check = classifyToolPermission(toolName, safeArgs);
       const extAllowed =
@@ -1833,12 +2030,17 @@ export function createPeerMcpGateway({
           : null;
       if (!check.allowedInReadonly && !extAllowed?.allowed) {
         await audit?.record?.({
-          tool: toolName,
+          tool: auditToolName,
           peerDeviceId: resolved.peerDeviceId || undefined,
+          ...(cleanCorrelationId ? { correlationId: cleanCorrelationId } : {}),
+          forwarded: true,
           permission: "readonly",
           denied: true,
+          errorCode: "PEER_PERMISSION_DENIED",
           ok: false,
           authKind: "peer",
+          durationMs: Date.now() - started,
+          ...(effectiveCallerId ? { caller: effectiveCallerId } : {}),
         });
         return buildStructuredErrorResult("PEER_PERMISSION_DENIED", extAllowed?.reason || check.reason, {
           permission: "readonly",
@@ -1847,12 +2049,10 @@ export function createPeerMcpGateway({
         });
       }
       if (extAllowed?.allowed) {
-        effectiveAuthContext = {
-          ...resolved.authContext,
-          permission: "readwrite",
-          scope: "local.control",
-          contactType: "contact",
-        };
+        const isRoomPost = toolName === "agent_notify" && String(safeArgs.action || "").trim().toLowerCase() === "room_post";
+        effectiveAuthContext = isRoomPost
+          ? { ...effectiveAuthContext, peerDeviceId: resolved.peerDeviceId, contactType: "contact", externalRoomPost: true }
+          : { ...effectiveAuthContext, permission: "readwrite", scope: "local.control", contactType: "contact" };
       }
     }
 
@@ -1862,7 +2062,10 @@ export function createPeerMcpGateway({
     );
   }
 
-  async function handleInboundRpc(jsonRpcReq, { peerDeviceId = "", permission = "", caller = null } = {}) {
+  async function handleInboundRpc(
+    jsonRpcReq,
+    { peerDeviceId = "", permission = "", caller = null, correlationId = "" } = {}
+  ) {
     if (!jsonRpcReq || typeof jsonRpcReq !== "object") {
       return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } };
     }
@@ -1880,12 +2083,15 @@ export function createPeerMcpGateway({
       return { jsonrpc: "2.0", id, result: { tools } };
     }
     if (method === "tools/call") {
+      const effectiveCorrelationId = normalizeCorrelationId(correlationId || jsonRpcReq.params?._meta?.correlationId);
+      const effectiveCaller = caller || jsonRpcReq.params?._meta?.caller || null;
       const result = await executeInboundToolCall({
         peerDeviceId,
         permission,
         name: jsonRpcReq.params?.name,
         arguments: jsonRpcReq.params?.arguments,
-        caller,
+        caller: effectiveCaller,
+        correlationId: effectiveCorrelationId,
       });
       return { jsonrpc: "2.0", id, result };
     }
@@ -2635,11 +2841,15 @@ export function createPeerMcpGateway({
       const callerHeader = String(req.headers["x-localmcp-caller"] || "").trim();
       const caller = callerHeader
         ? { id: callerHeader, clientName: "peer-gateway", channel: "peer" }
-        : peerAuth.authContext.caller;
+        : rpcBody?.params?._meta?.caller || peerAuth.authContext.caller;
+      const correlationId = normalizeCorrelationId(
+        req.headers["x-localmcp-correlation-id"] || rpcBody?.params?._meta?.correlationId
+      );
       const rpcRes = await handleInboundRpc(rpcBody, {
         peerDeviceId: peerAuth.peerDeviceId,
         permission: peerAuth.permission,
         caller,
+        correlationId,
       });
       res.writeHead(200, {
         ...corsHeaders(),
@@ -2689,6 +2899,7 @@ export function createPeerMcpGateway({
           peerDeviceId,
           permission: meta?.permission || "",
           caller: meta?.caller || reqPayload?.params?._meta?.caller || null,
+          correlationId: normalizeCorrelationId(meta?.correlationId || reqPayload?.params?._meta?.correlationId),
         });
         if (rpcRes?.error) {
           const err = new Error(rpcRes.error.message || "Peer RPC error");
@@ -2715,7 +2926,8 @@ export function createPeerMcpGateway({
         handleInboundRpc(reqPayload, {
           peerDeviceId: meta?.deviceId || meta?.peerDeviceId || "",
           permission: meta?.permission || "",
-          caller: meta?.caller || null,
+          caller: meta?.caller || reqPayload?.params?._meta?.caller || null,
+          correlationId: normalizeCorrelationId(meta?.correlationId || reqPayload?.params?._meta?.correlationId),
         })
       );
     } else if (typeof boundTransport.setRpcHandler === "function") {
@@ -2723,7 +2935,8 @@ export function createPeerMcpGateway({
         handleInboundRpc(reqPayload, {
           peerDeviceId: meta?.deviceId || meta?.peerDeviceId || "",
           permission: meta?.permission || "",
-          caller: meta?.caller || null,
+          caller: meta?.caller || reqPayload?.params?._meta?.caller || null,
+          correlationId: normalizeCorrelationId(meta?.correlationId || reqPayload?.params?._meta?.correlationId),
         })
       );
     }
@@ -2734,7 +2947,10 @@ export function createPeerMcpGateway({
           permission: meta?.permission || "",
           name: toolParams?.name,
           arguments: toolParams?.arguments,
-          caller: meta?.caller || null,
+          caller: meta?.caller || toolParams?.caller || toolParams?._meta?.caller || null,
+          correlationId: normalizeCorrelationId(
+            meta?.correlationId || toolParams?.correlationId || toolParams?._meta?.correlationId
+          ),
         })
       );
     }

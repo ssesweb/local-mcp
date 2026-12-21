@@ -1,3 +1,4 @@
+import { skipOrFailPlaywright } from "./helpers/playwright-gate.js";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -505,7 +506,7 @@ test("boot-snapshot persists compact state per scope, compacts details safely, a
 test("Playwright E2E: streaming 6s+2s self-heal, WS 5.5s handshake SSE fallback, send anti-lock idempotent retry, mobile endpoint racing & zero layout shift", async (t) => {
   const pyBin = resolvePythonPlaywrightBin();
   if (!pyBin) {
-    t.skip("Python playwright package is unavailable in this environment");
+    skipOrFailPlaywright(t, "Python playwright package is unavailable in this environment");
     return;
   }
 
@@ -595,6 +596,8 @@ test("Playwright E2E: streaming 6s+2s self-heal, WS 5.5s handshake SSE fallback,
   let blackholeWsTraffic = false;
   let hangWsHandshake = false;
   let dropSendReplyOnce = false;
+  let backgroundAfterSend = false;
+  let backgroundOffline = false;
   let dropSendBeforeServer = false;
   let outageMode = false;
   let bootDelayMs = 0;
@@ -638,6 +641,8 @@ test("Playwright E2E: streaming 6s+2s self-heal, WS 5.5s handshake SSE fallback,
         if (u.searchParams.has("hangWs")) hangWsHandshake = u.searchParams.get("hangWs") === "1";
         if (u.searchParams.has("dropSendBefore")) dropSendBeforeServer = u.searchParams.get("dropSendBefore") === "1";
         if (u.searchParams.has("dropSendAfter")) dropSendReplyOnce = u.searchParams.get("dropSendAfter") === "1";
+        if (u.searchParams.has("backgroundAfterSend")) backgroundAfterSend = u.searchParams.get("backgroundAfterSend") === "1";
+        if (u.searchParams.has("backgroundOffline")) backgroundOffline = u.searchParams.get("backgroundOffline") === "1";
         if (u.searchParams.has("outage")) {
           outageMode = u.searchParams.get("outage") === "1";
           if (outageMode) {
@@ -669,6 +674,10 @@ test("Playwright E2E: streaming 6s+2s self-heal, WS 5.5s handshake SSE fallback,
       }
       if (outageMode) {
         res.destroy();
+        return;
+      }
+      if (backgroundOffline && u.pathname.startsWith("/api/")) {
+        res.writeHead(503, { "content-type": "application/json" }).end(JSON.stringify({ ok: false }));
         return;
       }
       if (offlineApiMode && u.pathname.startsWith("/api/")) {
@@ -734,6 +743,13 @@ test("Playwright E2E: streaming 6s+2s self-heal, WS 5.5s handshake SSE fallback,
       }
       if (u.pathname === "/api/ui/sessions/send" && req.method === "POST" && dropSendReplyOnce) {
         dropSendReplyOnce = false;
+        if (backgroundAfterSend) {
+          backgroundAfterSend = false;
+          backgroundOffline = true;
+          for (const s of openTunnelSockets) { try { s.destroy(); } catch {} }
+          for (const sRes of openSseResponses) { try { sRes.destroy(); } catch {} }
+          openSseResponses.clear();
+        }
         // Uplink reached server & executed, but downlink ACK was lost at gateway!
         res.writeHead(502, { "content-type": "application/json", connection: "close" }).end(
           JSON.stringify({ ok: false, error: "Simulated downlink ACK lost 502" })
@@ -957,6 +973,29 @@ with sync_playwright() as p:
     ctrl_state = get_json(f"{proxy_origin}/__ctrl/state")
     assert ctrl_state["sendDeliveredCount"] == 1, f"Expected single backend execution despite ACK-loss retry, got {ctrl_state}"
     assert len(ctrl_state["seenClientMsgIds"]) >= 2 and len(set(ctrl_state["seenClientMsgIds"])) == 1, f"Expected identical clientMsgId across retries, got {ctrl_state['seenClientMsgIds']}"
+    # The server accepts the send, but the ACK and realtime stream are lost while
+    # the app is backgrounded. Reopening must reconcile without a second send.
+    page.set_viewport_size({"width": 390, "height": 844})
+    get_json(f"{proxy_origin}/__ctrl/mode?dropSendAfter=1&backgroundAfterSend=1")
+    page.fill("#composer-input", "Background delivery confirmation")
+    page.click('#composer-form button[type="submit"]')
+    page.evaluate("""() => {
+        Object.defineProperty(document, 'hidden', {configurable: true, value: true});
+        document.dispatchEvent(new Event('visibilitychange'));
+        window.dispatchEvent(new CustomEvent('localmcp:app-lifecycle', {detail: {foreground: false}}));
+    }""")
+    page.wait_for_function("() => document.getElementById('composer-input')?.value === 'Background delivery confirmation'", timeout=10000)
+    get_json(f"{proxy_origin}/__ctrl/mode?backgroundOffline=0")
+    page.evaluate("""() => {
+        Object.defineProperty(document, 'hidden', {configurable: true, value: false});
+        document.dispatchEvent(new Event('visibilitychange'));
+        window.dispatchEvent(new CustomEvent('localmcp:app-lifecycle', {detail: {foreground: true}}));
+        window.dispatchEvent(new Event('focus'));
+    }""")
+    page.wait_for_function("() => (document.getElementById('timeline-region')?.textContent || '').includes('Background delivery confirmation')", timeout=12000)
+    page.wait_for_function("() => document.getElementById('composer-input')?.value === ''", timeout=12000)
+    bg_state = get_json(f"{proxy_origin}/__ctrl/state")
+    assert bg_state["sendDeliveredCount"] == 2, f"Background send must execute exactly once: {bg_state}"
     ctx.close()
 
     # 2. Mobile 390x844: Zero-layout-shift alert pill + WS 5.5s handshake hang -> smooth SSE fallback
@@ -1162,7 +1201,7 @@ with sync_playwright() as p:
 
   const pyRes = await runPythonAsync(pyBin, ["-c", pyScript, proxyOrigin, deadLanOrigin, secret, `antigravity:${sid}`], 110000);
   if (pyRes.stdout.includes("NO_BROWSER")) {
-    t.skip("No Chromium/Edge/Chrome browser binary available for Playwright");
+    skipOrFailPlaywright(t, "No Chromium/Edge/Chrome browser binary available for Playwright");
     return;
   }
   assert.equal(pyRes.status, 0, `Weak-network resilience Playwright test failed:\nSTDOUT:\n${pyRes.stdout}\nSTDERR:\n${pyRes.stderr}`);

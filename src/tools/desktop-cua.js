@@ -307,6 +307,9 @@ export function resolveCuaDriverBinary({ binDir = process.env.LOCAL_MCP_BIN_DIR 
       : "",
     process.platform === "darwin" ? "/Applications/CuaDriver.app/Contents/MacOS/cua-driver" : "",
     process.platform === "darwin" ? "/Applications/LocalMCP.app/Contents/Resources/bin/cua-driver" : "",
+    process.platform === "linux" ? "/opt/LocalMCP/resources/bin/cua-driver" : "",
+    process.platform === "linux" ? "/usr/local/bin/cua-driver" : "",
+    process.platform === "linux" ? "/usr/bin/cua-driver" : "",
   ].filter(Boolean);
 
   for (const candidate of candidates) {

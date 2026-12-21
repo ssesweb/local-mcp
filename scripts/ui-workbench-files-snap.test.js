@@ -6,12 +6,14 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 
 import { createAgentHub } from "../src/agents/hub.js";
 import { createAuditLogger } from "../src/core/audit.js";
 import { createAuthService } from "../src/core/auth.js";
 import { createRuntimeConfig } from "../src/core/config.js";
 import { createUiRouter } from "../src/ui/api.js";
+import { launchRequiredChromium } from "./tests/playwright-test-helpers.mjs";
 
 const require = createRequire(import.meta.url);
 
@@ -102,6 +104,7 @@ async function startTestUiServer(t, { allowWrites = true } = {}) {
     const u = new URL(req.url || "/", "http://127.0.0.1");
     void router.handle(req, res, u);
   });
+  srv.on("upgrade", (req, socket, head) => router.handleUpgrade(req, socket, head));
   await new Promise((r) => srv.listen(0, "127.0.0.1", r));
   t.after(async () => {
     router.close();
@@ -250,17 +253,31 @@ test("Workspace create & delete APIs are blocked when ALLOW_WRITES=0", async (t)
   assert.equal(existsSync(path.join(repo, "keep.txt")), true);
 });
 
+test("isolated DOM exercises real pane snap targets at 552 and 280 pixels", async (t) => {
+  const browser = await launchRequiredChromium(t, loadPlaywrightNode());
+  if (!browser) return;
+  t.after(async () => { await browser.close(); });
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  await page.setContent('<div class="topbar-actions"><button class="btn" style="position:fixed;left:888px;top:10px;width:128px;height:32px">A</button><button class="btn" style="position:fixed;left:1160px;top:10px;width:128px;height:32px">B</button></div>');
+  const appSource = readFileSync(new URL("../src/ui/public/app.js", import.meta.url), "utf8");
+  const start = appSource.indexOf("const PANE_SNAP_BTN_THRESHOLD =");
+  const end = appSource.indexOf("function showPaneSnapGuide(", start);
+  assert.ok(start >= 0 && end > start, "Expected actual snap functions in the application source");
+  const targets = await page.evaluate((source) => {
+    const { collectPaneSnapTargets, findPaneSnapHit } = new Function("state", "PANE_RESIZER_W", `${source}; return { collectPaneSnapTargets, findPaneSnapHit };`)({ pcSidebarCollapsed: true }, 8);
+    const items = collectPaneSnapTargets({ side: "right", vw: 1440, bounds: { rightMin: 280, rightDefault: 416 }, effLeft: 308, effRight: 416, maxRight: 696 });
+    return { a: findPaneSnapHit(560, items), b: findPaneSnapHit(286, items), defaultHit: findPaneSnapHit(424, items) };
+  }, appSource.slice(start, end));
+  assert.equal(targets.a?.width, 552);
+  assert.equal(targets.a?.guideX, 884);
+  assert.equal(targets.b?.width, 280);
+  assert.equal(targets.b?.guideX, 1156);
+  assert.equal(targets.defaultHit?.width, 416);
+});
+
 test("Playwright E2E: bilateral resizer magnetic snap, narrow sidebar graceful hiding, 7-viewport gate, and workspace file CRUD", async (t) => {
   const pw = loadPlaywrightNode();
-  if (!pw) return;
-
-  let browser = null;
-  for (const ch of ["chrome", "msedge", undefined]) {
-    try {
-      browser = await pw.chromium.launch(ch ? { channel: ch, headless: true } : { headless: true });
-      break;
-    } catch {}
-  }
+  const browser = await launchRequiredChromium(t, pw);
   if (!browser) return;
   t.after(async () => {
     await browser.close().catch(() => {});
@@ -345,8 +362,7 @@ test("Playwright E2E: bilateral resizer magnetic snap, narrow sidebar graceful h
   assert.ok(tb.barH <= 46, `Files toolbar should stay single-row, got height=${tb.barH}`);
   assert.ok(Math.abs(tb.crumbTop - tb.refreshTop) <= 12, `Refresh wrapped onto second row: ${JSON.stringify(tb)}`);
 
-  // 2. Right resizer bilateral snap: drag left then back near 428px -> snaps cleanly to 416px
-  //    Simultaneously aligns LEFT ([工作区] == [额度]) AND RIGHT ([文件] left == [权限与语言] left, [×] right == [退出] right)!
+  // 2. Right resizer snaps to the 416px default and aligns the real pane controls.
   const rHandle = await page.locator(".pane-resizer-right").boundingBox();
   assert.ok(rHandle);
   const rx = rHandle.x + rHandle.width / 2;
@@ -360,28 +376,28 @@ test("Playwright E2E: bilateral resizer magnetic snap, narrow sidebar graceful h
   await page.waitForTimeout(80);
   assert.equal(await page.locator("#pane-snap-guide").count(), 0, "Snap guide should clear after drag");
   const aligned1 = await page.evaluate(() => {
-    const q = document.querySelector('.topbar-actions [data-action="open-quota"]').getBoundingClientRect();
-    const p = document.querySelector('.topbar-actions [data-action="open-perms"]').getBoundingClientRect();
-    const lo = document.querySelector('.topbar-actions [data-action="logout"]').getBoundingClientRect();
+    const top = document.querySelector('.topbar-actions [data-action="open-create"]').getBoundingClientRect();
+    const pane = document.querySelector('#right-pane-region').getBoundingClientRect();
     const w = document.querySelector('.detail-header-actions [data-action="toggle-right-panel"]').getBoundingClientRect();
     const f = document.querySelector('#right-pane-region [data-tab="files"]').getBoundingClientRect();
     const x = document.querySelector('#right-pane-region [data-action="toggle-right-panel"]').getBoundingClientRect();
     return {
       stored: localStorage.getItem("lmcp_ui_right_w"),
-      qRight: q.right,
+      paneLeft: pane.left,
+      paneWidth: pane.width,
       wRight: w.right,
-      pLeft: p.left,
       fLeft: f.left,
-      loRight: lo.right,
+      topRight: top.right,
       xRight: x.right,
     };
   });
   assert.equal(aligned1.stored, "416", `Expected right snap to 416, got ${JSON.stringify(aligned1)}`);
-  assert.ok(Math.abs(aligned1.qRight - aligned1.wRight) <= 1, `Expected ws aligned with quota: ${JSON.stringify(aligned1)}`);
-  assert.ok(Math.abs(aligned1.pLeft - aligned1.fLeft) <= 1, `Expected Files tab left aligned with Perms left: ${JSON.stringify(aligned1)}`);
-  assert.ok(Math.abs(aligned1.loRight - aligned1.xRight) <= 1, `Expected close btn right aligned with Logout right: ${JSON.stringify(aligned1)}`);
+  assert.ok(Math.abs(aligned1.paneWidth - 416) <= 1, `Expected pane width 416: ${JSON.stringify(aligned1)}`);
+  assert.ok(Math.abs(aligned1.paneLeft - aligned1.wRight - 8) <= 1, `Expected workspace button beside pane resizer: ${JSON.stringify(aligned1)}`);
+  assert.ok(Math.abs(aligned1.paneLeft - aligned1.fLeft) <= 1, `Expected Files tab aligned with pane: ${JSON.stringify(aligned1)}`);
+  assert.ok(Math.abs(aligned1.topRight - aligned1.xRight) <= 1, `Expected close button aligned with topbar edge: ${JSON.stringify(aligned1)}`);
 
-  // 3. Right resizer bilateral snap to next topbar slot (552px: [工作区]==[新建会话] AND [文件]==[额度])
+  // 3. Drag the pane wider and verify its persisted width and geometry.
   const rHandle2 = await page.locator(".pane-resizer-right").boundingBox();
   const rx2 = rHandle2.x + rHandle2.width / 2;
   await page.mouse.move(rx2, ry);
@@ -390,46 +406,46 @@ test("Playwright E2E: bilateral resizer magnetic snap, narrow sidebar graceful h
   await page.mouse.up();
   await page.waitForTimeout(80);
   const aligned2 = await page.evaluate(() => {
-    const n = document.querySelector('.topbar-actions [data-action="open-create"]').getBoundingClientRect();
-    const q = document.querySelector('.topbar-actions [data-action="open-quota"]').getBoundingClientRect();
+    const pane = document.querySelector('#right-pane-region').getBoundingClientRect();
     const w = document.querySelector('.detail-header-actions [data-action="toggle-right-panel"]').getBoundingClientRect();
     const f = document.querySelector('#right-pane-region [data-tab="files"]').getBoundingClientRect();
     return {
-      stored: localStorage.getItem("lmcp_ui_right_w"),
-      nRight: n.right,
+      stored: Number(localStorage.getItem("lmcp_ui_right_w")),
+      paneWidth: pane.width,
+      paneLeft: pane.left,
       wRight: w.right,
-      qLeft: q.left,
       fLeft: f.left,
     };
   });
-  assert.equal(aligned2.stored, "552", `Expected right snap to 552, got ${JSON.stringify(aligned2)}`);
-  assert.ok(Math.abs(aligned2.nRight - aligned2.wRight) <= 1, `Expected ws aligned with new-session: ${JSON.stringify(aligned2)}`);
-  assert.ok(Math.abs(aligned2.qLeft - aligned2.fLeft) <= 1, `Expected Files tab left aligned with Quota left: ${JSON.stringify(aligned2)}`);
+  assert.ok(aligned2.stored > 416 && aligned2.stored <= 696, `Expected wider bounded pane: ${JSON.stringify(aligned2)}`);
+  assert.ok(Math.abs(aligned2.paneWidth - aligned2.stored) <= 1, `Expected persisted pane width: ${JSON.stringify(aligned2)}`);
+  assert.ok(Math.abs(aligned2.paneLeft - aligned2.wRight - 8) <= 1, `Expected workspace button beside pane: ${JSON.stringify(aligned2)}`);
+  assert.ok(Math.abs(aligned2.paneLeft - aligned2.fLeft) <= 1, `Expected Files tab at pane edge: ${JSON.stringify(aligned2)}`);
 
-  // 3b. Right resizer bilateral snap to narrow slot (280px: [工作区]==[权限与语言] AND [文件]==[自动])
+  // 3b. Drag beyond the narrow limit and verify the 280px bound.
   const rHandle2b = await page.locator(".pane-resizer-right").boundingBox();
   const rx2b = rHandle2b.x + rHandle2b.width / 2;
   await page.mouse.move(rx2b, ry);
   await page.mouse.down();
-  await page.mouse.move(rx2b + 266, ry, { steps: 10 });
+  await page.mouse.move(rx2b + 500, ry, { steps: 10 });
   await page.mouse.up();
   await page.waitForTimeout(80);
   const aligned2b = await page.evaluate(() => {
-    const p = document.querySelector('.topbar-actions [data-action="open-perms"]').getBoundingClientRect();
-    const th = document.querySelector('.topbar-actions [data-action="toggle-theme"]').getBoundingClientRect();
+    const pane = document.querySelector('#right-pane-region').getBoundingClientRect();
     const w = document.querySelector('.detail-header-actions [data-action="toggle-right-panel"]').getBoundingClientRect();
     const f = document.querySelector('#right-pane-region [data-tab="files"]').getBoundingClientRect();
     return {
       stored: localStorage.getItem("lmcp_ui_right_w"),
-      pRight: p.right,
+      paneLeft: pane.left,
+      paneWidth: pane.width,
       wRight: w.right,
-      thLeft: th.left,
       fLeft: f.left,
     };
   });
   assert.equal(aligned2b.stored, "280", `Expected right snap to 280, got ${JSON.stringify(aligned2b)}`);
-  assert.ok(Math.abs(aligned2b.pRight - aligned2b.wRight) <= 1, `Expected ws aligned with perms: ${JSON.stringify(aligned2b)}`);
-  assert.ok(Math.abs(aligned2b.thLeft - aligned2b.fLeft) <= 1, `Expected Files tab left aligned with Theme left: ${JSON.stringify(aligned2b)}`);
+  assert.ok(Math.abs(aligned2b.paneWidth - 280) <= 1, `Expected 280px pane: ${JSON.stringify(aligned2b)}`);
+  assert.ok(Math.abs(aligned2b.paneLeft - aligned2b.wRight - 8) <= 1, `Expected workspace button beside pane: ${JSON.stringify(aligned2b)}`);
+  assert.ok(Math.abs(aligned2b.paneLeft - aligned2b.fLeft) <= 1, `Expected Files tab at pane edge: ${JSON.stringify(aligned2b)}`);
 
   // Reset right resizer via double-click (back to 416)
   const rHandle3 = await page.locator(".pane-resizer-right").boundingBox();
@@ -439,9 +455,10 @@ test("Playwright E2E: bilateral resizer magnetic snap, narrow sidebar graceful h
   // 4. Left resizer magnetic snap (near 416px symmetric / brand-code landmark) & narrow hiding (220px)
   const lHandle = await page.locator(".pane-resizer-left").boundingBox();
   const lx = lHandle.x + lHandle.width / 2;
+  const leftWidth = await page.evaluate(() => parseFloat(getComputedStyle(document.querySelector(".cockpit-body")).getPropertyValue("--left-w")));
   await page.mouse.move(lx, ry);
   await page.mouse.down();
-  await page.mouse.move(lx + 90, ry, { steps: 6 });
+  await page.mouse.move(lx + 416 - leftWidth, ry, { steps: 6 });
   assert.equal(await page.locator("#pane-snap-guide").isVisible(), true, "Expected #pane-snap-guide during left snap");
   await page.mouse.up();
   await page.waitForTimeout(80);
@@ -470,38 +487,20 @@ test("Playwright E2E: bilateral resizer magnetic snap, narrow sidebar graceful h
   await page.waitForTimeout(80);
   const narrowCheck = await page.evaluate(() => {
     const pane = document.querySelector(".session-pane").getBoundingClientRect();
-    const tag = document.querySelector(".pane-kicker-tag");
-    const batchBtn = document.querySelector('[data-action="toggle-batch-mode"]').getBoundingClientRect();
-    const runningLbl = document.querySelector(".toggle-filter").getBoundingClientRect();
-    const viewSwitch = document.querySelector(".view-switch").getBoundingClientRect();
-    const engCount = document.querySelector('[data-combo="engine"] .combo-trigger-count');
-    const projCount = document.querySelector('[data-combo="project"] .combo-trigger-count');
-    const engLabel = document.querySelector('[data-combo="engine"] .combo-trigger-text > span:first-child');
-    const projLabel = document.querySelector('[data-combo="project"] .combo-trigger-text > span:first-child');
-    return {
-      paneRight: pane.right,
-      tagHidden: getComputedStyle(tag).display === "none",
-      batchBtnH: batchBtn.height,
-      batchBtnRight: batchBtn.right,
-      runningH: runningLbl.height,
-      viewSwitchRight: viewSwitch.right,
-      engCountHidden: engCount ? getComputedStyle(engCount).display === "none" : true,
-      projCountHidden: projCount ? getComputedStyle(projCount).display === "none" : true,
-      engLabelClipped: engLabel ? engLabel.scrollWidth > engLabel.clientWidth + 1 : true,
-      projLabelClipped: projLabel ? projLabel.scrollWidth > projLabel.clientWidth + 1 : true,
-      engLabelText: engLabel?.textContent?.trim() || "",
-      projLabelText: projLabel?.textContent?.trim() || "",
-    };
+    const scopes = [...document.querySelectorAll('.session-pane [data-action="room-set-scope"]')];
+    const controls = [...scopes, document.querySelector('[data-action="toggle-mobile-filters"]'), document.querySelector('[data-action="toggle-session-pane-menu"]')];
+    return { paneLeft: pane.left, paneRight: pane.right, scopes: scopes.length, controls: controls.map(el => {
+      if (!el) return null;
+      const rect = el.getBoundingClientRect();
+      return { left: rect.left, right: rect.right, top: rect.top, height: rect.height, clipped: el.scrollWidth > el.clientWidth + 1, label: el.getAttribute('aria-label') || el.textContent.trim() };
+    }) };
   });
-  assert.equal(narrowCheck.tagHidden, true, `Expected .pane-kicker-tag hidden at narrow left width: ${JSON.stringify(narrowCheck)}`);
-  assert.ok(narrowCheck.batchBtnH <= 32, `Batch select button wrapped into 2 lines: ${JSON.stringify(narrowCheck)}`);
-  assert.ok(narrowCheck.batchBtnRight <= narrowCheck.paneRight + 1, `Batch button clipped: ${JSON.stringify(narrowCheck)}`);
-  assert.ok(narrowCheck.runningH <= 26, `Running-only toggle wrapped into 2 lines: ${JSON.stringify(narrowCheck)}`);
-  assert.ok(narrowCheck.viewSwitchRight <= narrowCheck.paneRight + 1, `View switch clipped: ${JSON.stringify(narrowCheck)}`);
-  assert.equal(narrowCheck.engCountHidden, true, `Expected engine combo count hidden when narrow: ${JSON.stringify(narrowCheck)}`);
-  assert.equal(narrowCheck.projCountHidden, true, `Expected project combo count hidden when narrow: ${JSON.stringify(narrowCheck)}`);
-  assert.equal(narrowCheck.engLabelClipped, false, `Expected engine label unclipped when narrow: ${JSON.stringify(narrowCheck)}`);
-  assert.equal(narrowCheck.projLabelClipped, false, `Expected project label unclipped when narrow: ${JSON.stringify(narrowCheck)}`);
+  assert.equal(narrowCheck.scopes, 4, `Expected all four scope controls: ${JSON.stringify(narrowCheck)}`);
+  for (const control of narrowCheck.controls) {
+    assert.ok(control && control.label, `Expected a labeled narrow-pane control: ${JSON.stringify(narrowCheck)}`);
+    assert.ok(control.height <= 32 && control.left >= narrowCheck.paneLeft - 1 && control.right <= narrowCheck.paneRight + 1 && !control.clipped, `Narrow-pane control wrapped or clipped: ${JSON.stringify(control)}`);
+  }
+  assert.ok(narrowCheck.controls.slice(0, 4).every(control => Math.abs(control.top - narrowCheck.controls[0].top) <= 1), `Scope controls must remain in one row: ${JSON.stringify(narrowCheck)}`);
 
   // 5. Workspace file manager E2E: create folder, create file (opens in edit), multi-select & batch delete, single delete
   await page.click('[data-action="files-start-create-dir"]');
@@ -573,17 +572,16 @@ test("Playwright E2E: bilateral resizer magnetic snap, narrow sidebar graceful h
       await inspectCommon(`viewport-${lang}-${vw}x${vh}`);
       if (vw >= 1280) {
         const bi = await page.evaluate(() => {
-          const q = document.querySelector('.topbar-actions [data-action="open-quota"]').getBoundingClientRect();
-          const p = document.querySelector('.topbar-actions [data-action="open-perms"]').getBoundingClientRect();
-          const lo = document.querySelector('.topbar-actions [data-action="logout"]').getBoundingClientRect();
+          const top = document.querySelector('.topbar-actions [data-action="open-create"]').getBoundingClientRect();
+          const pane = document.querySelector('#right-pane-region').getBoundingClientRect();
           const w = document.querySelector('.detail-header-actions [data-action="toggle-right-panel"]').getBoundingClientRect();
           const f = document.querySelector('#right-pane-region [data-tab="files"]').getBoundingClientRect();
           const x = document.querySelector('#right-pane-region [data-action="toggle-right-panel"]').getBoundingClientRect();
-          return { qRight: q.right, wRight: w.right, pLeft: p.left, fLeft: f.left, loRight: lo.right, xRight: x.right };
+          return { paneLeft: pane.left, wRight: w.right, fLeft: f.left, topRight: top.right, xRight: x.right };
         });
-        assert.ok(Math.abs(bi.qRight - bi.wRight) <= 1, `${lang}-${vw}x${vh} ws vs quota: ${JSON.stringify(bi)}`);
-        assert.ok(Math.abs(bi.pLeft - bi.fLeft) <= 1, `${lang}-${vw}x${vh} files vs perms: ${JSON.stringify(bi)}`);
-        assert.ok(Math.abs(bi.loRight - bi.xRight) <= 1, `${lang}-${vw}x${vh} close vs logout: ${JSON.stringify(bi)}`);
+        assert.ok(Math.abs(bi.paneLeft - bi.wRight - 8) <= 1, `${lang}-${vw}x${vh} workspace vs pane: ${JSON.stringify(bi)}`);
+        assert.ok(Math.abs(bi.paneLeft - bi.fLeft) <= 1, `${lang}-${vw}x${vh} files vs pane: ${JSON.stringify(bi)}`);
+        assert.ok(Math.abs(bi.topRight - bi.xRight) <= 1, `${lang}-${vw}x${vh} close vs topbar edge: ${JSON.stringify(bi)}`);
       }
     }
   }
@@ -594,12 +592,11 @@ test("Playwright E2E: bilateral resizer magnetic snap, narrow sidebar graceful h
 
 test("Back-to-Tree reloads active session cwd instead of showing stale root entries", async (t) => {
   const pw = loadPlaywrightNode();
-  if (!pw) {
-    t.skip("Playwright not installed in test environment");
-    return;
-  }
+  const browser = await launchRequiredChromium(t, pw);
+  if (!browser) return;
+  t.after(async () => { await browser.close(); });
 
-  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "lmcp-wb-back-tree-"));
+  const tmpRoot = realpathSync.native(mkdtempSync(path.join(os.tmpdir(), "lmcp-wb-back-tree-")));
   const home = path.join(tmpRoot, "home");
   const fakeRoot = path.join(tmpRoot, "fake-c-drive");
   const projectRepo = path.join(tmpRoot, "creatorOS");
@@ -629,6 +626,14 @@ test("Back-to-Tree reloads active session cwd instead of showing stale root entr
   };
   makeSession(sidRoot, fakeRoot, "Root session");
   makeSession(sidProj, projectRepo, "CreatorOS session");
+  const { DatabaseSync } = require("node:sqlite");
+  const summaryDb = new DatabaseSync(path.join(home, ".gemini", "antigravity", "conversation_summaries.db"));
+  summaryDb.exec("CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT, last_modified_time TEXT)");
+  const insertSummary = summaryDb.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?)");
+  for (const [sid, cwd] of [[sidRoot, fakeRoot], [sidProj, projectRepo]]) {
+    insertSummary.run(sid, JSON.stringify([pathToFileURL(cwd).href]), new Date().toISOString());
+  }
+  summaryDb.close();
 
   const secret = "wb-back-tree-secret-12345";
   const config = createRuntimeConfig({
@@ -636,7 +641,7 @@ test("Back-to-Tree reloads active session cwd instead of showing stale root entr
     env: {
       SECRET_KEY: secret,
       CONNECTION_MODE: "tunnel",
-      LOCAL_CONTROL_ROOTS: `${fakeRoot},${projectRepo}`,
+      LOCAL_CONTROL_ROOTS: `${fakeRoot}${path.delimiter}${projectRepo}`,
       ALLOW_AGENTS: "1",
       ALLOW_WRITES: "1",
       ALLOW_SHELL: "1",
@@ -673,6 +678,7 @@ test("Back-to-Tree reloads active session cwd instead of showing stale root entr
     const u = new URL(req.url || "/", "http://127.0.0.1");
     void router.handle(req, res, u);
   });
+  srv.on("upgrade", (req, socket, head) => router.handleUpgrade(req, socket, head));
   await new Promise((r) => srv.listen(0, "127.0.0.1", r));
   t.after(async () => {
     router.close();
@@ -691,10 +697,6 @@ test("Back-to-Tree reloads active session cwd instead of showing stale root entr
   assert.equal(loginRes.status, 200);
   const cookiePair = (loginRes.headers.get("set-cookie") || "").split(";", 1)[0];
 
-  const browser = await pw.chromium.launch({ headless: true });
-  t.after(async () => {
-    await browser.close();
-  });
   const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const eq = cookiePair.indexOf("=");
   await ctx.addCookies([
@@ -709,6 +711,13 @@ test("Back-to-Tree reloads active session cwd instead of showing stale root entr
   const page = await ctx.newPage();
   const rootUrl = `${origin}/remote/chat/${encodeURIComponent(config.state.deviceId)}/antigravity/session/${sidRoot}`;
   const projUrl = `${origin}/remote/chat/${encodeURIComponent(config.state.deviceId)}/antigravity/session/${sidProj}`;
+  await page.addInitScript(({ projCwd, openPath }) => {
+    let key = projCwd.replace(/\\/g, "/").replace(/\/+$/, "");
+    if (key.startsWith("//?/")) key = key.slice(4);
+    if (/^[a-z]:/i.test(key)) key = key.toLowerCase();
+    const context = { cwd: projCwd, filesSub: "", openFilePath: openPath, openFileRelPath: "src/public-index.css", fileViewMode: "source", updatedAt: Date.now() };
+    localStorage.setItem("lmcp_ui_workspace_ctx", JSON.stringify([[`cwd:${key}`, context], [`proj:${key}`, context]]));
+  }, { projCwd: projectRepo, openPath: targetFile });
 
   // 1. Open root session first so fakeRoot entries ("Windows", "Program Files") are loaded in filesEntries
   await page.goto(rootUrl, { waitUntil: "domcontentloaded" });
@@ -719,24 +728,7 @@ test("Back-to-Tree reloads active session cwd instead of showing stale root entr
   await page.reload({ waitUntil: "domcontentloaded" });
   await page.waitForSelector('.wb-file-row[data-name="Windows"]', { timeout: 10000 });
 
-  // 2. Seed saved openFilePath for creatorOS project, then switch to creatorOS session
-  await page.evaluate(
-    ({ projCwd, openPath }) => {
-      const key = projCwd.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
-      const map = JSON.parse(localStorage.getItem("lmcp_ui_workspace_ctx_v1") || "{}");
-      map[key] = {
-        cwd: projCwd,
-        filesSub: "",
-        openFilePath: openPath,
-        openFileRelPath: "src/public-index.css",
-        fileViewMode: "source",
-        updatedAt: Date.now(),
-      };
-      localStorage.setItem("lmcp_ui_workspace_ctx_v1", JSON.stringify(map));
-    },
-    { projCwd: projectRepo, openPath: targetFile }
-  );
-
+  // 2. Restore the seeded project file when switching sessions.
   // Navigate in-app by clicking the creatorOS session item (preserves in-memory state.filesEntries!)
   const projSessionItem = page.locator(`.session-item[data-id="antigravity:${sidProj}"]`);
   if ((await projSessionItem.count()) > 0) {

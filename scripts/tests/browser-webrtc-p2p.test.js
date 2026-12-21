@@ -1,3 +1,4 @@
+import { skipOrFailPlaywright } from "./helpers/playwright-gate.js";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -997,7 +998,7 @@ test("WebRTC P2P DataChannel direct file & image transport: JSON code file, bina
 test("Playwright Chromium E2E: real RTCPeerConnection upgrades to LAN Direct, streams terminal & RPC, 0ms falls back to Cloud Relay on drop, and stays calm when UDP/WebRTC is blocked", async (t) => {
   const pyBin = resolvePythonPlaywrightBin();
   if (!pyBin) {
-    t.skip("Python playwright package is unavailable in this environment");
+    skipOrFailPlaywright(t, "Python playwright package is unavailable in this environment");
     return;
   }
 
@@ -1261,7 +1262,7 @@ with sync_playwright() as p:
 
   const pyRes = await runPythonAsync(pyBin, ["-c", pyScript, origin, ctrlOrigin, secret, session.fullId], 90000);
   if (pyRes.stdout.includes("NO_BROWSER")) {
-    t.skip("No Chromium/Edge/Chrome browser binary available for Playwright");
+    skipOrFailPlaywright(t, "No Chromium/Edge/Chrome browser binary available for Playwright");
     return;
   }
   assert.equal(pyRes.status, 0, `Playwright WebRTC E2E failed:\nSTDOUT:\n${pyRes.stdout}\nSTDERR:\n${pyRes.stderr}`);

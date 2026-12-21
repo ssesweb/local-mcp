@@ -1,3 +1,4 @@
+import { skipOrFailPlaywright } from "./helpers/playwright-gate.js";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -75,7 +76,7 @@ function runPythonAsync(bin, args, timeoutMs = 120000) {
 test("Desktop 01 Connect & Peer Collaboration modal Playwright gate (zh/en/ja, zero height jump, AirDrop lease/stop)", async (t) => {
   const pyBin = resolvePythonPlaywrightBin();
   if (!pyBin) {
-    t.skip("Python playwright package is unavailable in this environment");
+    skipOrFailPlaywright(t, "Python playwright package is unavailable in this environment");
     return;
   }
 
@@ -160,6 +161,8 @@ with sync_playwright() as p:
                 update: [],
                 remove: [],
                 ping: [],
+                permissions: [],
+                scans: [],
             }};
             let mockState = {{
                 phase: "standby",
@@ -197,6 +200,8 @@ with sync_playwright() as p:
                     allowShell: false,
                     allowGui: false,
                     allowAgents: true,
+                    autoScanDrives: false,
+                    manualAllowedRoots: ["C:/repo"],
                     allowedRoots: ["C:/repo"],
                     skillsDirectories: [],
                     skillExposure: {{ enabled: true, mode: "all" }},
@@ -223,6 +228,7 @@ with sync_playwright() as p:
                 }},
             }};
             window.__peerCalls = calls;
+            window.__getMockState = () => JSON.parse(JSON.stringify(mockState));
             window.__setMockPeersState = (next) => {{
                 mockPeersState = JSON.parse(JSON.stringify(next));
                 for (const cb of peerListeners) cb({{ type: "peer_updated" }});
@@ -329,6 +335,16 @@ with sync_playwright() as p:
                     if (action === "updateSetting" || action === "updateDesktopSettings") {{
                         mockState.settings = {{ ...mockState.settings, ...payload }};
                         for (const cb of stateListeners) cb(JSON.parse(JSON.stringify(mockState)));
+                        return JSON.parse(JSON.stringify(mockState));
+                    }}
+                    if (action === "updatePermissionsBatch") {{
+                        calls.permissions.push(payload.permissions || {{}});
+                        mockState.permissions = {{ ...mockState.permissions, ...(payload.permissions || {{}}) }};
+                        return JSON.parse(JSON.stringify(mockState));
+                    }}
+                    if (action === "setAutoScanDrives") {{
+                        calls.scans.push(payload);
+                        mockState.settings.autoScanDrives = Boolean(payload.enabled);
                         return JSON.parse(JSON.stringify(mockState));
                     }}
                     if (action === "getLogs") return {{ records: [], totalCount: 0, truncated: false, omittedCount: 0 }};
@@ -588,6 +604,22 @@ with sync_playwright() as p:
         assert any(u.get("permission") == "readonly" for u in final_calls["update"])
         assert final_calls["remove"] == ["peer_joined_1"]
         assert "mac_1" in final_calls["ping"]
+        page.click('[data-open-access-config="true"]')
+        page.click('[data-settings-tab="perms"]')
+        page.wait_for_selector('[data-perm-tier="readonly"]')
+        custom_labels = {"zh": "自定义", "en": "Custom", "ja": "カスタム"}
+        assert custom_labels[lang_code] in page.locator('[data-perm-tier="readonly"]').locator('xpath=ancestor::section[1]').inner_text(), f"[{lang_code}] custom permissions mislabeled"
+        page.click('[data-perm-tier="readonly"]')
+        page.wait_for_function("() => window.__peerCalls.permissions.length === 1")
+        first = page.evaluate("window.__peerCalls.permissions[0]")
+        assert first['ALLOW_AGENTS'] is False and first['ALLOW_WRITES'] is False and first['ALLOW_SHELL'] is False
+        page.click('[data-perm-tier="full"]')
+        page.wait_for_function("() => window.__peerCalls.permissions.length === 2")
+        second = page.evaluate("window.__peerCalls.permissions[1]")
+        assert second['ALLOW_AGENTS'] is True and second['ALLOW_WRITES'] is True and second['ALLOW_SHELL'] is True
+        assert page.evaluate("window.__peerCalls.scans.length") == 0, 'permission toggle must not change auto scan'
+        snap = page.evaluate("window.__getMockState()")
+        assert snap['settings']['autoScanDrives'] is False and snap['settings']['manualAllowedRoots'] == ['C:/repo'] and snap['allowedRoots'] == ['C:/repo']
         assert errors == [], f"[{lang_code}] desktop runtime errors: {errors}"
         ctx.close()
 
@@ -601,7 +633,7 @@ print("DESKTOP_OK")
   const res = await runPythonAsync(pyBin, [pyFile, origin]);
   assert.equal(res.status, 0, `Desktop Playwright failed: ${res.stderr}\n${res.stdout}`);
   if (String(res.stdout).includes("NO_BROWSER")) {
-    t.skip("No Chromium/Edge/Chrome browser available for Playwright");
+    skipOrFailPlaywright(t, "No Chromium/Edge/Chrome browser available for Playwright");
     return;
   }
   assert.match(res.stdout, /DESKTOP_OK/);
@@ -610,7 +642,7 @@ print("DESKTOP_OK")
 test("Web /remote/chat Device Selector progressive disclosure, remote device switching, and UI layout gate (zh/en/ja)", async (t) => {
   const pyBin = resolvePythonPlaywrightBin();
   if (!pyBin) {
-    t.skip("Python playwright package is unavailable in this environment");
+    skipOrFailPlaywright(t, "Python playwright package is unavailable in this environment");
     return;
   }
 
@@ -929,7 +961,10 @@ with sync_playwright() as p:
     p1.on("pageerror", lambda e: errs1.append(str(e)))
     p1.goto(f"{origin}/remote/chat", wait_until="domcontentloaded")
     p1.wait_for_selector(".session-pane", timeout=10000)
-    assert p1.locator("#device-switcher-trigger").count() == 0, "Single device mode must hide #device-switcher-trigger"
+    assert p1.locator("#device-switcher-trigger").is_visible(), "Single device must retain the top switcher"
+    p1.click("#device-switcher-trigger")
+    assert p1.locator("#device-switcher-popover .device-switcher-option").count() == 1
+    p1.click("#device-switcher-trigger")
     check_page_gate(p1, "single-1440")
     assert errs1 == [], f"single-mode errors: {errs1}"
     ctx_single.close()
@@ -962,7 +997,7 @@ with sync_playwright() as p:
                 assert "Lab-Server" in pop_txt and "中转" in pop_txt and "等待重连" in pop_txt, f"Unexpected offline row: {pop_txt}"
 
                 # Switch to remote Studio-Mac
-                page.click('[data-device-id="mac_peer_2"]', timeout=5000)
+                page.click('#device-switcher-popover .device-switcher-option[data-device-id="mac_peer_2"]', timeout=5000)
                 page.wait_for_function("() => window.location.pathname.includes('/remote/chat/mac_peer_2')", timeout=10000)
                 page.wait_for_function("() => document.body.innerText.includes('Remote Mac session prompt')", timeout=10000)
                 assert "/bootstrap" in get_calls()["macUiHits"]
@@ -997,7 +1032,7 @@ with sync_playwright() as p:
 
                     # Switch to waiting-to-reconnect Lab-Server -> gentle banner, zero crash
                     page.click("#device-switcher-trigger", timeout=5000)
-                    page.click('[data-device-id="linux_wait_3"]', timeout=5000)
+                    page.click('#device-switcher-popover .device-switcher-option[data-device-id="linux_wait_3"]', timeout=5000)
                     page.wait_for_selector(".peer-status-banner.is-reconnecting", timeout=10000)
 
             assert errs == [], f"{lang_code}-{label} page errors: {errs}"
@@ -1013,7 +1048,7 @@ print("WEB_OK")
   const res = await runPythonAsync(pyBin, [pyFile, origin, cookiePair], 45000);
   assert.equal(res.status, 0, `Web Playwright failed: ${res.stderr}\n${res.stdout}`);
   if (String(res.stdout).includes("NO_BROWSER")) {
-    t.skip("No Chromium/Edge/Chrome browser available for Playwright");
+    skipOrFailPlaywright(t, "No Chromium/Edge/Chrome browser available for Playwright");
     return;
   }
   assert.match(res.stdout, /WEB_OK/);

@@ -452,7 +452,8 @@ test("Codex, Claude, OpenCode, DSH, ZCode, WorkBuddy, Gemini, Pi, and Desktop ID
   await ocEnv.dispatch({ prompt: "oc env", cwd: workDir });
   assert.equal(ocSpawns[1].args[ocSpawns[1].args.indexOf("-m") + 1], "anthropic/claude-sonnet-4-5");
 
-  // 4. DSH: profiles/desktop/cordis.patch.yml inheritance + pushMessage model passthrough
+  // 4. DSH: profiles/desktop/cordis.patch.yml inheritance + pushMessage model passthrough on dsh_http,
+  //    while dsh_cli headless fallback omits unsupported --model (Issue #61, DSH 0.3.0-rc.4)
   const dshDesktopDir = path.join(home, ".dsh", "profiles", "desktop");
   await mkdir(dshDesktopDir, { recursive: true });
   await writeFile(
@@ -460,8 +461,44 @@ test("Codex, Claude, OpenCode, DSH, ZCode, WorkBuddy, Gemini, Pi, and Desktop ID
     "plugins:\n  agent-default-model:\n    model: deepseek-reasoner\n",
     "utf8"
   );
+  const dshRpcCalls = [];
+  const dshHttp = createDshAdapter({
+    findBin: () => "dsh",
+    homeDir: home,
+    env: { DEEPSEEK_API_KEY: "sk-dsh-test" },
+    cuaClient: NO_CUA_CLIENT,
+    checkQuarantine: NO_QUARANTINE,
+    probeServer: async () => ({ baseUrl: "http://127.0.0.1:19876", authority: "127.0.0.1:19876", cookie: "dsh-auth-test=1" }),
+    fetchImpl: async (url, init) => {
+      const body = JSON.parse(init.body);
+      dshRpcCalls.push({ method: body.method, args: body.payload?.args });
+      if (body.method === "workspace/list") {
+        return new Response(JSON.stringify({ type: "server-response", result: { ok: true, value: { items: [] } } }), { status: 200 });
+      }
+      if (body.method === "workspace/create") {
+        return new Response(JSON.stringify({ type: "server-response", result: { ok: true, value: { workspaceId: "ws-1" } } }), { status: 200 });
+      }
+      if (body.method === "session/create") {
+        return new Response(JSON.stringify({ type: "server-response", result: { ok: true, value: { sessionId: "session-dsh-http-1" } } }), { status: 200 });
+      }
+      if (body.method === "session/list") {
+        return new Response(JSON.stringify({ type: "server-response", result: { ok: true, value: { items: [{ sessionId: "session-dsh-http-1", cwd: workDir }] } } }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ type: "server-response", result: { ok: true, value: {} } }), { status: 200 });
+    },
+  });
+  await dshHttp.dispatch({ prompt: "dsh native", cwd: workDir });
+  const dshCreateCall = dshRpcCalls.find((c) => c.method === "session/create");
+  const dshPromptCall1 = dshRpcCalls.find((c) => c.method === "session/prompt");
+  assert.equal(dshCreateCall?.args?.request?.model, "deepseek-reasoner");
+  assert.equal(dshPromptCall1?.args?.request?.model, "deepseek-reasoner");
+
+  await dshHttp.pushMessage({ targetId: "session-dsh-http-1", message: "follow up", model: "deepseek-chat", cwd: workDir });
+  const dshPromptCall2 = dshRpcCalls.filter((c) => c.method === "session/prompt")[1];
+  assert.equal(dshPromptCall2?.args?.request?.model, "deepseek-chat");
+
   const dshSpawns = [];
-  const dshNative = createDshAdapter({
+  const dshCliFallback = createDshAdapter({
     findBin: () => "dsh",
     homeDir: home,
     env: { DEEPSEEK_API_KEY: "sk-dsh-test" },
@@ -472,10 +509,10 @@ test("Codex, Claude, OpenCode, DSH, ZCode, WorkBuddy, Gemini, Pi, and Desktop ID
       return { pid: process.pid };
     },
   });
-  await dshNative.dispatch({ prompt: "dsh native", cwd: workDir });
-  assert.equal(dshSpawns[0].args[dshSpawns[0].args.indexOf("--model") + 1], "deepseek-reasoner");
-  await dshNative.pushMessage({ targetId: "dsh-sess-1", message: "follow up", model: "deepseek-chat", cwd: workDir });
-  assert.equal(dshSpawns[1].args[dshSpawns[1].args.indexOf("--model") + 1], "deepseek-chat");
+  await dshCliFallback.dispatch({ prompt: "dsh native", cwd: workDir });
+  assert.equal(dshSpawns[0].args.includes("--model"), false);
+  await dshCliFallback.pushMessage({ targetId: "dsh-sess-1", message: "follow up", model: "deepseek-chat", cwd: workDir });
+  assert.equal(dshSpawns[1].args.includes("--model"), false);
 
   // 5. ZCode: nested config.defaultModelSelection catalog + explicit preferredEffort overrides existing reasoningLevel
   const zcodeV2Dir = path.join(home, ".zcode", "v2");

@@ -1,6 +1,8 @@
 import { CONTROL_SECURITY_SCHEMES, okResult, toolMeta } from "../core/protocol.js";
 import { buildRemoteSessionUrl, buildRemoteWorkbenchLinks } from "../core/remote-links.js";
 import { isHandoffAnchorRef, readHandoffSnapshot, resolveDefaultHandoffDir } from "../ui/handoff.js";
+import { resolveAndReadSession } from "../agents/session-read.js";
+import { readBotCatalog, resolveBotDataDir } from "../bots/catalog.js";
 
 function withTaskRemoteLinks(result, { config, authContext, fallbackEngine = "" } = {}) {
   if (!result || typeof result !== "object") return result;
@@ -31,7 +33,7 @@ function requireAgentReadCapability(auth, config, authContext) {
   auth.requireReadAuth(authContext);
 }
 
-export function createAgentTools({ config, auth, agentHub, getAgentHub = null, ensureRoomService = null }) {
+export function createAgentTools({ config, auth, agentHub, getAgentHub = null, ensureRoomService = null, getSessionController = null }) {
   const resolveHub = async () => (typeof getAgentHub === "function" ? getAgentHub() : agentHub);
   const resolveRoomService = async (hub) => {
     if (hub?.roomService) return hub.roomService;
@@ -39,6 +41,22 @@ export function createAgentTools({ config, auth, agentHub, getAgentHub = null, e
       return await ensureRoomService();
     }
     return null;
+  };
+  let fallbackSessionCtl = null;
+  const resolveSessionController = async (hub) => {
+    if (typeof getSessionController === "function") {
+      return await getSessionController();
+    }
+    if (hub?.sessionController) return hub.sessionController;
+    if (fallbackSessionCtl) return fallbackSessionCtl;
+    const { createSessionController } = await import("../ui/sessions/controller.js");
+    fallbackSessionCtl = createSessionController({
+      config,
+      agentHub: hub,
+      enableTurnIndexer: false,
+      enableBackgroundSync: false,
+    });
+    return fallbackSessionCtl;
   };
   return [
     {
@@ -75,8 +93,37 @@ export function createAgentTools({ config, auth, agentHub, getAgentHub = null, e
         const raw = await hub.listAgents(args, { caller: authContext?.caller });
         const links = buildRemoteWorkbenchLinks({ config, authContext });
         const rooms = hub?.roomService ? hub.roomService.listRooms() : [];
+        let bots = [];
+        let botDiscoveryUnavailable = false;
+        if (authContext?.kind !== "peer") {
+          try {
+            bots = await readBotCatalog(
+              resolveBotDataDir({ config, homeDir: hub?.homeDir, env: hub?.env || process.env }),
+              { query: args?.query, engine: args?.engine, project: args?.project }
+            );
+          } catch { botDiscoveryUnavailable = true; }
+        }
+        const terms = String(args?.query || "").toLowerCase().split(/\s+/).filter(Boolean);
+        const registered = (Array.isArray(raw?.registered) ? raw.registered : []).filter((agent) => {
+          const haystack = `${agent.agentId || ""} ${agent.engine || ""} ${agent.role || ""} ${agent.workspace || ""}`.toLowerCase();
+          return terms.every((term) => haystack.includes(term));
+        }).map((agent) => ({ ...agent, kind: "agent" }));
+        const discoveredSessions = (Array.isArray(raw?.discoveredSessions) ? raw.discoveredSessions : []).map((session) => {
+          if (authContext?.kind !== "peer") return session;
+          const { preview, matchSnippet, ...metadata } = session;
+          return metadata;
+        });
+        const sessions = discoveredSessions.map((session) => ({ ...session, kind: "session" }));
+        const maxItems = Math.max(1, Math.min(Number(args?.limit) || 12, 30));
+        const combined = [...bots, ...registered, ...sessions];
         const result = {
           ...raw,
+          discoveredSessions,
+          bots: bots.slice(0, maxItems),
+          totalBots: bots.length,
+          ...(botDiscoveryUnavailable ? { botDiscoveryUnavailable: true } : {}),
+          agents: combined.slice(0, maxItems),
+          agentsTruncated: combined.length > maxItems,
           ...(rooms.length > 0 ? { rooms } : {}),
           workbenchUrl: links.workbenchUrl,
           sessionUrlTemplate: links.sessionUrlTemplate,
@@ -247,11 +294,11 @@ export function createAgentTools({ config, auth, agentHub, getAgentHub = null, e
     {
       name: "agent_notify",
       title: "Notify agent or inbox",
-      description: "Send, steer, or interrupt agent sessions, read inbox, access room context, or queue async ask_user questions.",
+      description: "Send, steer, or interrupt sessions, read session history, inbox, or room context, or queue async ask_user questions.",
       inputSchema: {
         type: "object",
         properties: {
-          action: { type: "string", enum: ["send", "steer", "interrupt", "inbox", "room_read", "room_post", "ask_user"] },
+          action: { type: "string", enum: ["send", "steer", "interrupt", "inbox", "session_read", "room_read", "room_post", "ask_user"] },
           to_agent: { type: "string" },
           engine: { type: "string" },
           message: { type: "string" },
@@ -297,9 +344,26 @@ export function createAgentTools({ config, auth, agentHub, getAgentHub = null, e
           });
           return okResult(JSON.stringify(res), res);
         }
+        if (action === "session_read") {
+          requireAgentReadCapability(auth, config, authContext);
+          const hub = await resolveHub();
+          const res = await resolveAndReadSession({
+            target: args.to_agent || "",
+            engine: args.engine || "",
+            limit: args.limit,
+            anchor: args.anchor || "",
+            agentHub: hub,
+            getSessionController: () => resolveSessionController(hub),
+            config,
+            authContext,
+          });
+          return okResult(JSON.stringify(res), res);
+        }
         if (action === "room_read") {
           requireAgentReadCapability(auth, config, authContext);
+          const externalRoomRead = authContext?.kind === "peer" && authContext?.contactType === "contact" && authContext?.externalRoomPost === true;
           if (args?.anchor && isHandoffAnchorRef(args.anchor)) {
+            if (externalRoomRead) throw new Error("Handoff snapshots are private.");
             const handoffDir = resolveDefaultHandoffDir(agentHub?.homeDir || config?.state?.homedir);
             const snap = readHandoffSnapshot(args.anchor, { handoffDir });
             if (!snap) throw new Error(`Handoff snapshot not found: ${args.anchor}`);
@@ -314,15 +378,32 @@ export function createAgentTools({ config, auth, agentHub, getAgentHub = null, e
             anchor: args.anchor || "",
             limit: args.limit || 20,
           });
+          if (externalRoomRead) {
+            rs.resolveExternalRoomMember(res.room?.id || "", authContext.peerDeviceId || "", "");
+            const safe = { ok: true, room: { id: res.room.id, title: res.room.title }, anchor: res.anchor, targetSeq: res.targetSeq,
+              roster: res.roster.map(({ alias, displayName, nickname, kind, role }) => ({ alias, displayName, nickname, kind, role })),
+              messages: res.messages.map(({ id, seq, senderAlias, role, kind, content, createdAt }) => ({ id, seq, senderAlias, role, kind, content, createdAt })) };
+            return okResult(JSON.stringify(safe), safe);
+          }
           return okResult(JSON.stringify(res), res);
         }
         if (action === "room_post") {
-          auth.requireCapability("ALLOW_AGENTS", config.state.allowAgents, args.control_pin, authContext);
+          const externalRoomPost = authContext?.kind === "peer" && authContext?.permission === "readonly" &&
+            authContext?.contactType === "contact" && authContext?.externalRoomPost === true;
+          if (externalRoomPost) {
+            if (!config.state.allowAgents) throw new Error("ALLOW_AGENTS is disabled in LocalMCP settings.");
+          } else {
+            auth.requireCapability("ALLOW_AGENTS", config.state.allowAgents, args.control_pin, authContext);
+          }
           const hub = await resolveHub();
           const rs = await resolveRoomService(hub);
           if (!rs) throw new Error("Room service is unavailable.");
+          const externalMember = externalRoomPost
+            ? rs.resolveExternalRoomMember(args.room_id || "", authContext.peerDeviceId || "", args.from_agent || "")
+            : null;
           const res = await rs.postAgentMessage(args.room_id || "", {
-            alias: args.from_agent || authContext?.caller?.id || "agent",
+            ...(externalMember ? { memberId: externalMember.id } : {}),
+            alias: externalMember?.alias || args.from_agent || authContext?.caller?.id || "agent",
             content: args.message || "",
             taskId: args.task_id || "",
             source: "room_post",

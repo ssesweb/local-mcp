@@ -1,3 +1,4 @@
+import { skipOrFailPlaywright } from "./helpers/playwright-gate.js";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -122,6 +123,7 @@ test("engine-icons covers all LocalMCP ACP/ecosystem engines, aliases, clean spr
   assert.equal(resolveEngineIconId("omp"), "ohmypi");
   assert.equal(resolveEngineIconId("minimax-code"), "minimax");
   assert.equal(resolveEngineIconId("mistral-vibe"), "mistral");
+  assert.equal(resolveEngineIconId("grok-bot"), "grokbot");
   assert.equal(resolveEngineIconId("unknown-custom-engine-xyz"), "fallback");
   assert.equal(hasKnownEngineIcon("unknown-custom-engine-xyz"), false);
 
@@ -145,8 +147,15 @@ test("engine-icons covers all LocalMCP ACP/ecosystem engines, aliases, clean spr
 
   // Monochrome icons keep adaptive currentColor.
   assert.equal(getEngineIconSpec("opencode").isMono, true);
-  assert.equal(getEngineIconSpec("cursor").isMono, true);
+  assert.equal(getEngineIconSpec("cursor").isMono, false);
   assert.match(getEngineIconSpec("opencode").body, /currentColor/);
+  for (const id of ["zcode", "grokbot", "workbuddy"]) {
+    assert.match(getEngineIconSpec(id).body, /<image[^>]+href="data:image\/(?:png|svg\+xml);base64,/);
+  }
+  assert.notEqual(getEngineIconSpec("grokbot").body, getEngineIconSpec("grok").body);
+  for (const id of ["easyclaw", "kimiclaw", "maxclaw", "gjc"]) {
+    assert.match(getEngineIconSpec(id).body, /<image[^>]+href="data:image\/png;base64,/);
+  }
 });
 
 test("Contacts and Group Member Picker render official engine brand icons and clean unknown fallback", () => {
@@ -155,7 +164,7 @@ test("Contacts and Group Member Picker render official engine brand icons and cl
       { engine: "antigravity", available: true },
       { engine: "codex", available: true, canStopDesktop: true },
       { engine: "claude", available: false, canLaunch: true, installed: true },
-      { engine: "my-custom-agent", available: false, installed: false },
+      { engine: "my-custom-agent", available: true, installed: true },
     ],
     engineLabel: (e) => UI_COPY.engines[e] || e,
   });
@@ -187,7 +196,7 @@ test("Contacts and Group Member Picker render official engine brand icons and cl
 test("Playwright gate: composer model btn removes CPU icon, handoff/switchers render brand icons cleanly in light & dark themes", async (t) => {
   const pyBin = resolvePythonPlaywrightBin();
   if (!pyBin) {
-    t.skip("Python playwright package is unavailable in this environment");
+    skipOrFailPlaywright(t, "Python playwright package is unavailable in this environment");
     return;
   }
 
@@ -297,6 +306,9 @@ test("Playwright gate: composer model btn removes CPU icon, handoff/switchers re
     { engine: "claude", available: true, cliReady: true, running: true, transport: "rpc" },
     { engine: "opencode", available: true, cliReady: true, running: true, transport: "acp" },
     { engine: "gemini", available: true, cliReady: true, running: true, transport: "acp" },
+    { engine: "zcode", available: true, cliReady: true, running: true, transport: "zcode_cli" },
+    { engine: "grokbot", available: true, cliReady: true, running: true, transport: "acp" },
+    { engine: "workbuddy", available: true, cliReady: true, running: true, transport: "codebuddy_cli" },
     { engine: "my-custom-engine", available: true, cliReady: true, running: true, transport: "custom" },
   ];
 
@@ -594,6 +606,10 @@ def run_check(browser, vw, vh, theme):
         assert it["iconEngine"] and it["iconW"] >= 14, f"Draft dropdown item missing brand icon: {it}"
 
     # 6. Pixel-verify that <use href="#lmcp-eng-antigravity">, codex, and opencode paint visible non-flat pixels
+    page.locator('[data-combo-popover="draft-engine"]').evaluate("""async el => {
+      await Promise.all(el.getAnimations().map(animation => animation.finished.catch(() => {})));
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    }""")
     ag_icon_loc = page.locator('[data-combo-popover="draft-engine"] .combo-item[data-engine="antigravity"] .engine-brand-icon').first
     cx_icon_loc = page.locator('[data-combo-popover="draft-engine"] .combo-item[data-engine="codex"] .engine-brand-icon').first
     oc_icon_loc = page.locator('[data-combo-popover="draft-engine"] .combo-item[data-engine="opencode"] .engine-brand-icon').first
@@ -604,6 +620,10 @@ def run_check(browser, vw, vh, theme):
     assert len(cx_png) > 150, f"Codex rendered icon PNG looks blank ({len(cx_png)} bytes)"
     assert len(oc_png) > 90, f"OpenCode rendered icon PNG looks blank ({len(oc_png)} bytes)"
     assert ag_png != cx_png and cx_png != oc_png, "Distinct engines must paint distinct icon bitmaps"
+    for engine in ('zcode', 'grokbot', 'workbuddy'):
+        icon = page.locator(f'[data-combo-popover="draft-engine"] .combo-item[data-engine="{engine}"] .engine-brand-icon').first
+        assert icon.count() == 1, f"Missing {engine} in draft engine menu"
+        assert len(icon.screenshot()) > 100, f"{engine} icon appears blank"
 
     assert not errors, f"Console/page errors ({vw}x{vh} {theme}): {errors}"
     ctx.close()

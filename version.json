@@ -1,56 +1,96 @@
 {
-  "version": "0.2.11",
-  "releasedAt": "2026-12-15",
+  "version": "0.3.0",
+  "releasedAt": "2026-12-19",
   "releasePage": "https://github.com/ssesweb/local-mcp/releases/latest",
   "notes": [
-    "根治长期常驻运行后台高频磁盘写入与 WAL 暴涨问题（#26）：修复 15 秒会话轮询时全量无差别 UPSERT 与 FTS5 三元组索引重复重建导致的百 GB 级写盘放大，在 ui-db.js、step-details.js、detail-loader.js、snapshot-store.js 与桌面设置/前端存储写入层全面落地内容指纹短路、按需差量更新及流式节流合并",
-    "SQLite WAL 容量治理与空闲零写入：设置 8 MiB WAL 自动截断上限并清理过期 step_details，大幅降低长期后台常驻对 SSD 寿命与笔记本续航的负担"
+    "三端统一极简 4-Tab 架构与视觉升级：桌面端、Web 远程工作台（/remote/chat）与 Android 统一收敛为「接入 / 消息 / 通讯录 / 设置」四入口，全面覆盖 7 视口响应式、统一暖金品牌标识、离线内嵌 70 款官方引擎品牌图标、双指捏合图片灯箱、GitHub 风格 Markdown 与移动端下拉刷新",
+    "原生 Kotlin Android 客户端正式随版齐发：提供签名正式版 APK 与桌面/网页 9 语扫码下载入口，支持后台保活、弱网发送幂等对账、相机拍照与 1MB+ 自适应视频压缩上传、双渠道去重通知与 3 档免打扰开关及应用内自更新",
+    "多设备 P2P 直连、单链接文件分享与多智能体协同：支持局域网与 WebRTC P2P 直连热切换、单链接 P2P 优先临时文件分享（/f/<token> 与设置→临时文件管理）、跨会话群聊与对话内真实 AI 互聊回执，以及 agent_notify(action=session_read) / mesh read 深链与跨设备快速读取干净会话上下文",
+    "全 9 语体系与 4 步首次上手引导：客户端界面、三端更新说明、GitHub Releases、官网版本页与 9 份精简 README 全面覆盖 9 种语言；全新 4 步新手引导与 9 语固定域名（Cloudflare / Tailscale Funnel / FRP）交互动图教程",
+    "67+ 引擎深度兼容与关键修复：支持全引擎动态模型发现与元信息展示、Codex Desktop 原生标题同步/队列引导与空草稿过滤（#63）、DSH 审批 RPC 与 Cookie 缓存及非默认盘符识别（#61/#62，PR #64）、Windows .cmd 模型探测修复（#65）与子代理列表钻取",
+    "公网安全加固与高速镜像下载：升级 @modelcontextprotocol/sdk 至 1.32.3 与 zod 至 4.6.7（生产依赖审计 0 漏洞）、收紧公网代理可信来源边界防止转发头伪造，并接入 EdgeOne 国内源 + Cloudflare R2 国际源 + GitHub 三源 SHA-256 校验下载"
   ],
   "notesI18n": {
     "zh": [
-      "根治长期常驻运行后台高频磁盘写入与 WAL 暴涨问题（#26）：修复 15 秒会话轮询时全量无差别 UPSERT 与 FTS5 三元组索引重复重建导致的百 GB 级写盘放大，在 ui-db.js、step-details.js、detail-loader.js、snapshot-store.js 与桌面设置/前端存储写入层全面落地内容指纹短路、按需差量更新及流式节流合并",
-      "SQLite WAL 容量治理与空闲零写入：设置 8 MiB WAL 自动截断上限并清理过期 step_details，大幅降低长期后台常驻对 SSD 寿命与笔记本续航的负担"
+      "三端统一极简 4-Tab 架构与视觉升级：桌面端、Web 远程工作台（/remote/chat）与 Android 统一收敛为「接入 / 消息 / 通讯录 / 设置」四入口，全面覆盖 7 视口响应式、统一暖金品牌标识、离线内嵌 70 款官方引擎品牌图标、双指捏合图片灯箱、GitHub 风格 Markdown 与移动端下拉刷新",
+      "原生 Kotlin Android 客户端正式随版齐发：提供签名正式版 APK 与桌面/网页 9 语扫码下载入口，支持后台保活、弱网发送幂等对账、相机拍照与 1MB+ 自适应视频压缩上传、双渠道去重通知与 3 档免打扰开关及应用内自更新",
+      "多设备 P2P 直连、单链接文件分享与多智能体协同：支持局域网与 WebRTC P2P 直连热切换、单链接 P2P 优先临时文件分享（/f/<token> 与设置→临时文件管理）、跨会话群聊与对话内真实 AI 互聊回执，以及 agent_notify(action=session_read) / mesh read 深链与跨设备快速读取干净会话上下文",
+      "全 9 语体系与 4 步首次上手引导：客户端界面、三端更新说明、GitHub Releases、官网版本页与 9 份精简 README 全面覆盖 9 种语言；全新 4 步新手引导与 9 语固定域名（Cloudflare / Tailscale Funnel / FRP）交互动图教程",
+      "67+ 引擎深度兼容与关键修复：支持全引擎动态模型发现与元信息展示、Codex Desktop 原生标题同步/队列引导与空草稿过滤（#63）、DSH 审批 RPC 与 Cookie 缓存及非默认盘符识别（#61/#62，PR #64）、Windows .cmd 模型探测修复（#65）与子代理列表钻取",
+      "公网安全加固与高速镜像下载：升级 @modelcontextprotocol/sdk 至 1.32.3 与 zod 至 4.6.7（生产依赖审计 0 漏洞）、收紧公网代理可信来源边界防止转发头伪造，并接入 EdgeOne 国内源 + Cloudflare R2 国际源 + GitHub 三源 SHA-256 校验下载"
     ],
     "zh-Hant": [
-      "根治長期常駐執行背景高頻磁碟寫入與 WAL 暴漲問題（#26）：修復 15 秒工作階段輪詢時全量無差別 UPSERT 與 FTS5 三元組索引重複重建導致的百 GB 級寫盤放大，在 ui-db.js、step-details.js、detail-loader.js、snapshot-store.js 與桌面設定/前端儲存寫入層全面落地內容指紋短路、按需差量更新及串流節流合併",
-      "SQLite WAL 容量治理與閒置零寫入：設定 8 MiB WAL 自動截斷上限並清理過期 step_details，大幅降低長期背景常駐對 SSD 壽命與筆電續航的負擔"
+      "三端統一極簡 4-Tab 架構與視覺升級：桌面端、Web 遠端工作台（/remote/chat）與 Android 統一收斂為「接入 / 訊息 / 通訊錄 / 設定」四入口，全面涵蓋 7 視口響應式、統一暖金品牌識別、離線內嵌 70 款官方引擎品牌圖示、雙指縮放燈箱、GitHub 風格 Markdown 與行動端下拉重新整理",
+      "原生 Kotlin Android 用戶端正式隨版齊發：提供簽章正式版 APK 與桌面/網頁 9 語掃碼下載入口，支援背景保活、弱網傳送冪等對帳、相機拍照與 1MB+ 自適應影片壓縮上傳、雙渠道去重通知與 3 檔免打擾開關及應用內自動更新",
+      "多裝置 P2P 直連、單連結檔案分享與多智能體協同：支援區域網路與 WebRTC P2P 直連熱切換、單連結 P2P 優先暫存檔案分享（/f/<token> 與設定→暫存檔案管理）、跨會話群聊與對話內真實 AI 互聊回執，以及 agent_notify(action=session_read) / mesh read 深鏈與跨裝置快速讀取乾淨會話脈絡",
+      "全 9 語體系與 4 步首次上手引導：用戶端介面、三端更新說明、GitHub Releases、官網版本頁與 9 份精簡 README 全面支援 9 種語言；全新 4 步新手引導與 9 語固定網域（Cloudflare / Tailscale Funnel / FRP）互動動圖教學",
+      "67+ 引擎深度相容與關鍵修復：支援全引擎動態模型發現與中繼資訊展示、Codex Desktop 原生標題同步/佇列引導與空白草稿過濾（#63）、DSH 審批 RPC 與 Cookie 快取及非預設磁碟路徑辨識（#61/#62，PR #64）、Windows .cmd 模型探測修復（#65）與子代理列表鑽取",
+      "公網安全加固與高速鏡像下載：升級 @modelcontextprotocol/sdk 至 1.32.3 與 zod 至 4.6.7（生產依賴稽核 0 漏洞）、收緊公網代理可信來源邊界防範偽造轉發標頭，並接入 EdgeOne 國內源 + Cloudflare R2 國際源 + GitHub 三源 SHA-256 校驗下載"
     ],
     "en": [
-      "Eliminate background high-frequency disk writes and WAL bloat (#26): fixed the 15s session sync loop that unconditionally re-upserted all cached sessions and rebuilt FTS5 trigram indexes; added row/turn/step content-fingerprint short-circuits, diff-only updates, streaming write coalescing, and atomic config/storage dedup across ui-db.js, step-details.js, detail-loader.js, snapshot-store.js, and desktop/web persistence",
-      "SQLite WAL size governance and near-zero idle writes: configured an 8 MiB WAL size limit with dirty-only TRUNCATE checkpoints and stale step_details pruning to protect SSD endurance and battery life during long-running sessions"
+      "Unified 4-Tab Architecture & Visual Refresh: Aligned Desktop, Web Workbench (/remote/chat), and Android around 4 core tabs (Connect / Messages / Contacts / Settings), with 7-viewport responsiveness, unified warm-gold brand icon, 70 embedded offline official engine brand icons, pinch-zoom image lightbox, GitHub-style Markdown, and mobile pull-to-refresh",
+      "Native Kotlin Android App Ships with Stable: Signed stable APK with 9-locale QR download entry in Desktop and Web, foreground keep-alive, idempotent weak-network message reconciliation, camera & 1MB+ adaptive video compression, dual-channel deduplicated notifications with 3-mode toggle, and in-app self-updates",
+      "Multi-Device P2P, Single-Link File Sharing & Agent Mesh: Seamless LAN and WebRTC P2P direct switching, single-link P2P-first temporary file sharing (/f/<token> with Settings -> Temporary Files), cross-session group chats with inline agent-to-agent receipts, plus agent_notify(action=session_read) and mesh read for clean session context via deep links or across devices",
+      "Full 9-Language Experience & 4-Step Onboarding: Client UI, multi-surface release notes, GitHub Releases, localmcp.net changelogs, and 9 slimmed READMEs all natively support 9 languages; brand-new 4-step onboarding and 9-locale interactive demos for fixed domains (Cloudflare / Tailscale Funnel / FRP)",
+      "67+ Engine Compatibility & Key Fixes: Cross-engine dynamic model discovery with badges/descriptions, Codex Desktop native title sync, queue steering & empty draft filtering (#63), DSH approval RPC, auth cookie caching & non-default drive discovery (#61/#62, PR #64), Windows .cmd model probe fix (#65), and subagent list drill-down",
+      "Public-Network Hardening & Multi-Mirror Downloads: Upgraded @modelcontextprotocol/sdk to 1.32.3 and zod to 4.6.7 (0 production audit vulnerabilities), locked trusted origin boundaries against forged forwarded headers, and added SHA-256 verified downloads across EdgeOne, Cloudflare R2, and GitHub"
     ],
     "ja": [
-      "長期常駐時のバックグラウンド高頻度ディスク書き込みと WAL 肥大化を根本解消（#26）：15秒ごとのセッション同期で全件無差別 UPSERT および FTS5 トライグラム索引再構築が繰り返されていた問題を修正し、ui-db.js・step-details.js・detail-loader.js・snapshot-store.js と設定/ストレージ保存層にコンテンツ指紋ショートサーキット・差分更新・ストリーミング書き込み統合を導入",
-      "SQLite WAL 容量制御とアイドル時ゼロ書き込み：8 MiB の WAL サイズ上限と変更時のみの TRUNCATE チェックポイントおよび古い step_details の整理を実装し、常駐時の SSD 負荷とバッテリー消費を大幅に低減"
+      "3プラットフォーム統一4タブ設計とビジュアル刷新：デスクトップ・Webワークベンチ（/remote/chat）・Androidを「接続 / メッセージ / 連絡先 / 設定」の4タブに統一し、7ビューポート対応、暖金ブランドアイコン、70種のオフライン公式エンジンアイコン、ピンチズーム画像ライトボックス、GitHub風Markdown、引っ張って更新を搭載",
+      "純Kotlin製Androidクライアントを安定版として同時リリース：署名済み正式APKと9言語QRダウンロード導線を提供し、バックグラウンド維持、弱電波時の冪等送信、カメラ撮影と1MB超動画の適応圧縮、重複排除付き2系統通知・3段階設定、アプリ内自動更新に対応",
+      "マルチデバイスP2P・単一リンクファイル共有・マルチエージェント連携：LAN/WebRTC P2P高速切替、単一リンクP2P優先の一時ファイル共有（/f/<token>）、会話内エージェント間メッセージ表示、ディープリンクや他端末から整理済み履歴を取得できる agent_notify(action=session_read) / mesh read を実装",
+      "全9言語対応と4ステップ初回ガイド：クライアントUI、各端末の更新案内、GitHub Releases、公式サイト更新履歴、9言語READMEを完全9言語化；Cloudflare / Tailscale Funnel / FRP固定ドメインを含む9言語操作デモ付き4ステップガイドを刷新",
+      "67+エンジン互換性強化と主要修正：全エンジン動的モデル検出、Codex Desktopネイティブタイトル同期・キュー誘導・空下書き除外（#63）、DSH承認RPC・Cookieキャッシュ・別ドライブ検出（#61/#62・PR #64）、Windows .cmdモデル取得修正（#65）、サブエージェント一覧ドリルダウンを追加",
+      "公開ネットワーク保護と高速ミラー配信：@modelcontextprotocol/sdk 1.32.3およびzod 4.6.7へ更新（本番監査脆弱性ゼロ）、転送ヘッダー偽装を防ぐ信頼オリジン境界を強化し、EdgeOne・Cloudflare R2・GitHubの3系統SHA-256検証ダウンロードに対応"
     ],
     "es": [
-      "Eliminación de escrituras de disco de alta frecuencia y crecimiento desmedido del WAL en segundo plano (#26): se corrigió el bucle de sincronización cada 15 s que reescribía todas las sesiones en caché y reconstruía los índices FTS5; se incorporaron atajos por huella de contenido, actualizaciones diferenciales, consolidación de escrituras en flujo y deduplicación atómica en ui-db.js, step-details.js, detail-loader.js, snapshot-store.js y la persistencia de escritorio/web",
-      "Control de tamaño de SQLite WAL y escrituras casi nulas en reposo: se estableció un límite de 8 MiB para el WAL con puntos de control TRUNCATE solo ante cambios y limpieza de step_details obsoletos para cuidar el SSD y la batería"
+      "Arquitectura unificada de 4 pestañas y renovación visual: Escritorio, Workbench Web (/remote/chat) y Android convergen en 4 pestañas (Conectar / Mensajes / Contactos / Ajustes), con diseño adaptable de 7 vistas, icono dorado unificado, 70 iconos oficiales de motores sin conexión, visor de imágenes con zoom táctil, Markdown estilo GitHub y deslizar para actualizar",
+      "App nativa Kotlin para Android incluida en versión estable: APK estable firmado con descarga QR en 9 idiomas desde escritorio y web, servicio silencioso en segundo plano, envío idempotente en red débil, cámara y compresión adaptable de vídeo >1 MB, notificaciones deduplicadas de doble canal y autoactualización",
+      "P2P multidispositivo, compartición en un enlace y malla de agentes: Cambio fluido entre LAN y WebRTC P2P, compartición temporal P2P con un enlace (/f/<token>), chats grupales con recibos reales entre agentes en línea y agent_notify(action=session_read) / mesh read para leer historial limpio mediante enlaces profundos o entre dispositivos",
+      "Experiencia completa en 9 idiomas y guía inicial de 4 pasos: Interfaz, notas de versión en clientes, GitHub Releases, localmcp.net y los 9 README disponibles en 9 idiomas; nueva guía de 4 pasos con demos interactivas para dominios fijos (Cloudflare / Tailscale Funnel / FRP)",
+      "Compatibilidad con 67+ motores y correcciones clave: Descubrimiento dinámico de modelos multi-motor, sincronización de títulos, guiado por cola y filtrado de borradores vacíos de Codex (#63), RPC de aprobación DSH con caché de cookies y detección en otros discos (#61/#62, PR #64), corrección de sonda .cmd en Windows (#65) y lista de subagentes",
+      "Refuerzo de seguridad pública y descargas con espejos rápidos: Actualización de @modelcontextprotocol/sdk a 1.32.3 y zod a 4.6.7 (0 vulnerabilidades de producción), origen confiable estricto contra cabeceras falsificadas y descargas verificadas por SHA-256 en EdgeOne, Cloudflare R2 y GitHub"
     ],
     "ko": [
-      "장기 상주 실행 시 백그라운드 고빈도 디스크 쓰기 및 WAL 비대화 근본 해결(#26): 15초 세션 폴링마다 전체 캐시 세션을 무조건 UPSERT하고 FTS5 트라이그램 인덱스를 재구축하던 문제를 수정하고, ui-db.js·step-details.js·detail-loader.js·snapshot-store.js 및 데스크톱/웹 저장 계층에 콘텐츠 지문 단락, 차분 업데이트, 스트리밍 쓰기 병합을 적용",
-      "SQLite WAL 용량 제어 및 유휴 상태 무쓰기 최적화: 8 MiB WAL 상한과 변경 시에만 실행되는 TRUNCATE 체크포인트, 만료된 step_details 정리를 도입해 장기 백그라운드 실행 중 SSD 수명과 배터리 소모를 크게 절감"
+      "3단말 통합 4-Tab 아키텍처 및 UI 전면 개편: 데스크톱·웹 워크벤치(/remote/chat)·Android를 연결/메시지/연락처/설정 4개 탭으로 통일하고, 7종 뷰포트 반응형, 웜골드 브랜드 아이콘, 70종 오프라인 공식 엔진 아이콘, 핀치 줌 이미지 라이트박스, GitHub 스타일 Markdown, 당겨서 새로고침을 제공",
+      "네이티브 Kotlin Android 앱 정식 동시 출시: 서명된 정식 APK와 9개 언어 QR 다운로드 진입점을 제공하며 백그라운드 유지, 약한 네트워크 멱등 전송, 카메라 및 1MB+ 동영상 적응형 압축, 이중 채널 중복 제거 알림과 3단계 설정, 앱 내 자체 업데이트를 지원",
+      "멀티 디바이스 P2P·단일 링크 파일 공유·에이전트 협업: LAN/WebRTC P2P 직접 전환, 단일 링크 P2P 우선 임시 파일 공유(/f/<token>), 대화 내 에이전트 간 실제 메시지/회신 표시, 딥링크·원격 기기에서 깔끔한 대화 맥락을 읽는 agent_notify(action=session_read) 및 mesh read 추가",
+      "전면 9개 언어 지원 및 4단계 초기 가이드: 앱 UI, 클라이언트 업데이트 안내, GitHub Releases, 공식 사이트 변경 이력, 9개 언어 README를 모두 9개 언어로 정렬하고 Cloudflare/Tailscale Funnel/FRP 고정 도메인 4단계 인터랙티브 가이드를 전면 개편",
+      "67+ 엔진 호환성 및 핵심 버그 수정: 전 엔진 동적 모델 탐지, Codex Desktop 기본 제목 동기화·큐 유도·빈 초안 필터링(#63), DSH 승인 RPC·쿠키 캐시·비기본 드라이브 탐지(#61/#62, PR #64), Windows .cmd 모델 조회 수정(#65) 및 서브에이전트 목록 탐색 반영",
+      "공용 네트워크 보안 강화 및 고속 미러 다운로드: @modelcontextprotocol/sdk 1.32.3 및 zod 4.6.7 업그레이드(운영 의존성 취약점 0건), 위조 프록시 헤더 차단을 위한 신뢰 출처 경계 강화, EdgeOne·Cloudflare R2·GitHub 3중 SHA-256 검증 다운로드 적용"
     ],
     "fr": [
-      "Suppression des écritures disque haute fréquence et du gonflement WAL en arrière-plan (#26) : correction de la boucle de synchronisation toutes les 15 s qui réécrivait toutes les sessions en cache et reconstruisait les index FTS5 ; ajout de court-circuits par empreinte de contenu, de mises à jour différentielles, de regroupement des écritures en flux et de déduplication atomique dans ui-db.js, step-details.js, detail-loader.js, snapshot-store.js et la persistance bureau/web",
-      "Maîtrise de la taille du WAL SQLite et écritures quasi nulles au repos : limite WAL à 8 MiB avec points de contrôle TRUNCATE uniquement si modifié et purge des step_details obsolètes pour préserver le SSD et l'autonomie"
+      "Architecture unifiée à 4 onglets et refonte visuelle : Bureau, Workbench Web (/remote/chat) et Android convergent vers 4 onglets (Connexion / Messages / Contacts / Paramètres) avec mise en page 7 formats, icône dorée unifiée, 70 icônes officielles de moteurs hors ligne, visionneuse zoom pincement, Markdown GitHub et glisser-pour-actualiser",
+      "Application Android Kotlin native livrée en version stable : APK signé avec téléchargement QR en 9 langues depuis le bureau et le web, maintien en arrière-plan, envoi idempotent sur réseau instable, caméra et compression vidéo adaptative >1 Mo, notifications dédupliquées à double canal et mise à jour intégrée",
+      "P2P multi-appareils, partage en un lien et maillage d'agents : Bascule directe LAN et WebRTC P2P, partage temporaire P2P en un lien (/f/<token>), discussions de groupe avec échanges inter-agents en direct et agent_notify(action=session_read) / mesh read pour lire un historique propre via lien profond ou à distance",
+      "Expérience complète en 9 langues et guide en 4 étapes : Interface, notes de version clients, GitHub Releases, localmcp.net et les 9 README traduits en 9 langues ; nouveau guide initial en 4 étapes avec démos interactives pour les domaines fixes (Cloudflare / Tailscale Funnel / FRP)",
+      "Compatibilité 67+ moteurs et correctifs clés : Découverte dynamique des modèles multi-moteurs, synchronisation des titres, guidage par file et filtrage des brouillons vides Codex (#63), RPC d'approbation DSH avec cache de cookies et lecteurs secondaires (#61/#62, PR #64), correctif .cmd Windows (#65) et liste des sous-agents",
+      "Durcissement réseau public et miroirs rapides : Mise à jour de @modelcontextprotocol/sdk 1.32.3 et zod 4.6.7 (0 vulnérabilité en production), origine de confiance stricte contre les en-têtes falsifiés et téléchargements vérifiés SHA-256 via EdgeOne, Cloudflare R2 et GitHub"
     ],
     "de": [
-      "Behebung häufiger Hintergrund-Festplattenzugriffe und unkontrollierten WAL-Wachstums (#26): Die 15-Sekunden-Synchronisationsschleife, die alle zwischengespeicherten Sitzungen neu schrieb und FTS5-Indizes neu aufbaute, wurde korrigiert; Inhalts-Fingerprints, Differenz-Updates, gebündelte Stream-Schreibvorgänge und atomare Deduplizierung wurden in ui-db.js, step-details.js, detail-loader.js, snapshot-store.js sowie der Desktop-/Web-Persistenz eingeführt",
-      "SQLite-WAL-Größenbegrenzung und nahezu keine Schreibzugriffe im Leerlauf: 8-MiB-WAL-Limit mit änderungsbasierten TRUNCATE-Checkpoints und Bereinigung veralteter step_details zum Schutz von SSD-Lebensdauer und Akkulaufzeit"
+      "Einheitliche 4-Tab-Architektur & visuelles Upgrade: Desktop, Web-Workbench (/remote/chat) und Android nutzen dieselben 4 Tabs (Verbinden / Nachrichten / Kontakte / Einstellungen) mit 7-Viewport-Layout, warmgoldenem Markenicon, 70 offiziellen Offline-Engine-Icons, Pinch-Zoom-Lightbox, GitHub-Markdown und Pull-to-Refresh",
+      "Native Kotlin-Android-App jetzt regulär enthalten: Signierte Stable-APK mit 9-sprachigem QR-Download in Desktop und Web, Hintergrund-Keep-Alive, idempotenter Nachrichtenübermittlung bei schwachem Netz, Kamera & adaptiver Videokompression ab 1 MB, deduplizierten Doppelkanal-Benachrichtigungen und In-App-Updates",
+      "Multi-Geräte-P2P, Ein-Link-Dateifreigabe & Agent-Mesh: Nahtloser Wechsel zwischen LAN und WebRTC P2P, P2P-priorisierte temporäre Ein-Link-Freigabe (/f/<token>), Gruppenchats mit direkten Agent-zu-Agent-Quittungen sowie agent_notify(action=session_read) / mesh read für bereinigte Sitzungsverläufe per Deep-Link oder geräteübergreifend",
+      "Vollständig in 9 Sprachen & 4-Schritte-Einrichtung: Client-UI, Versionshinweise, GitHub Releases, localmcp.net und alle 9 kompakten READMEs in 9 Sprachen; überarbeitete 4-Schritte-Anleitung mit 9-sprachigen Demos für feste Domains (Cloudflare / Tailscale Funnel / FRP)",
+      "67+ Engines & zentrale Bugfixes: Dynamische Modellsuche über alle Engines, Codex-Desktop-Titelsynchronisation, Queue-Steuerung & Filterung leerer Entwürfe (#63), DSH-Freigabe-RPC, Cookie-Cache & Erkennung alternativer Laufwerke (#61/#62, PR #64), Windows-.cmd-Modellabfrage-Fix (#65) und Subagent-Listenansicht",
+      "Härtung für öffentliche Netze & schnelle Spiegel: Update auf @modelcontextprotocol/sdk 1.32.3 und zod 4.6.7 (0 Produktions-Sicherheitslücken), strikte Trusted-Origin-Grenze gegen gefälschte Proxy-Header sowie SHA-256-geprüfte Downloads über EdgeOne, Cloudflare R2 und GitHub"
     ],
     "pt": [
-      "Eliminação de gravações em disco de alta frequência e crescimento excessivo do WAL em segundo plano (#26): corrigido o loop de sincronização de 15 s que regravava todas as sessões em cache e reconstruía os índices FTS5; adicionados atalhos por impressão digital de conteúdo, atualizações diferenciais, agrupamento de gravações em fluxo e deduplicação atômica em ui-db.js, step-details.js, detail-loader.js, snapshot-store.js e na persistência desktop/web",
-      "Controle de tamanho do WAL do SQLite e gravações quase nulas em ociosidade: limite de 8 MiB para o WAL com checkpoints TRUNCATE apenas quando há alterações e limpeza de step_details antigos para preservar o SSD e a bateria"
+      "Arquitetura unificada de 4 abas e renovação visual: Desktop, Workbench Web (/remote/chat) e Android unificados em 4 abas (Conectar / Mensagens / Contatos / Configurações), com layout responsivo em 7 viewports, ícone dourado unificado, 70 ícones oficiais de motores offline, lightbox com zoom por pinça, Markdown estilo GitHub e puxar para atualizar",
+      "App nativo Kotlin para Android incluído na versão estável: APK estável assinado com download via QR em 9 idiomas no desktop e na web, serviço silencioso em segundo plano, envio idempotente em rede instável, câmera e compressão adaptativa de vídeo >1 MB, notificações deduplicadas de canal duplo e autoatualização",
+      "P2P multidispositivo, compartilhamento em um link e malha de agentes: Troca direta entre LAN e WebRTC P2P, compartilhamento temporário P2P por link único (/f/<token>), grupos com recibos reais entre agentes na conversa e agent_notify(action=session_read) / mesh read para contexto limpo via deep link ou entre dispositivos",
+      "Experiência completa em 9 idiomas e guia inicial em 4 etapas: Interface, notas de versão nos clientes, GitHub Releases, localmcp.net e os 9 READMEs enxutos em 9 idiomas; novo guia de 4 etapas com demos interativas para domínios fixos (Cloudflare / Tailscale Funnel / FRP)",
+      "Compatibilidade com 67+ motores e correções-chave: Descoberta dinâmica de modelos multimotor, sincronização de títulos, guia por fila e filtro de rascunhos vazios do Codex (#63), RPC de aprovação DSH com cache de cookies e detecção em outros discos (#61/#62, PR #64), correção de sonda .cmd no Windows (#65) e lista de subagentes",
+      "Reforço de segurança pública e espelhos rápidos: Atualização de @modelcontextprotocol/sdk para 1.32.3 e zod para 4.6.7 (0 vulnerabilidades em produção), fronteira de origem confiável contra cabeçalhos forjados e downloads verificados por SHA-256 via EdgeOne, Cloudflare R2 e GitHub"
     ]
   },
   "downloads": {
-    "winSetup": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.11/LocalMCP-0.2.11-win-x64.msi",
-    "winPortable": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.11/LocalMCP-0.2.11-win-x64-portable.zip",
-    "macZip": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.11/LocalMCP-0.2.11-mac-arm64.zip",
-    "macDmg": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.11/LocalMCP-0.2.11-mac-arm64.dmg",
-    "appDeltaZip": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.11/LocalMCP-0.2.11-app.zip",
-    "appManifest": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.11/LocalMCP-app-manifest.json",
-    "checksums": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.11/SHA256SUMS.txt"
+    "winSetup": "https://github.com/ssesweb/local-mcp/releases/download/v0.3.0/LocalMCP-0.3.0-win-x64.msi",
+    "winPortable": "https://github.com/ssesweb/local-mcp/releases/download/v0.3.0/LocalMCP-0.3.0-win-x64-portable.zip",
+    "macZip": "https://github.com/ssesweb/local-mcp/releases/download/v0.3.0/LocalMCP-0.3.0-mac-arm64.zip",
+    "macDmg": "https://github.com/ssesweb/local-mcp/releases/download/v0.3.0/LocalMCP-0.3.0-mac-arm64.dmg",
+    "appDeltaZip": "https://github.com/ssesweb/local-mcp/releases/download/v0.3.0/LocalMCP-0.3.0-app.zip",
+    "appManifest": "https://github.com/ssesweb/local-mcp/releases/download/v0.3.0/LocalMCP-app-manifest.json",
+    "checksums": "https://github.com/ssesweb/local-mcp/releases/download/v0.3.0/SHA256SUMS.txt"
   }
 }

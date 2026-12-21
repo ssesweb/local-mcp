@@ -15,11 +15,11 @@
   3. **支柱 3｜跨用户轻度智能体协调**：支持不同用户各自的智能体基于 `localmcp://` 轻度邀请与作用域边界进行跨用户协作，在触达敏感或跨界动作时弹出轻度权限提醒卡片（`允许本次` / `本会话放行` / `拒绝`），兼顾安全与流畅体验。
 - **三端统一极简交互架构（Electron 桌面端 / Web / Android 薄壳）**：
   - **共享前端与 4 个核心一级入口**：Electron 桌面端、Web（`/remote/chat`）与 Android 超薄原生壳共用同一套响应式前端与统一信息架构，主导航 1:1 对齐为 4 个核心一级入口：
-    - `接入`：桌面端承接对外服务接入舞台；Android 端与 Web 端承接当前链路状态、扫码/局域网自动发现、多设备原位热切以及 Android 本机节点能力扩展位（面向后续无障碍等手机受控能力）。
+    - `接入`：桌面端承接对外服务接入舞台；Android 端与 Web 端承接当前设备的链路状态和连接信息、扫码/局域网自动发现，以及 Android 本机节点能力扩展位（面向后续无障碍等手机受控能力）。
     - `消息`：集中承接内部多 Agent 互聊、跨用户协作群、外部 MCP 实时动态与置顶轻度权限提醒。
-    - `通讯录`：集中管理我的设备与 Agent 及外部联系人 Agent。
+    - `通讯录`：集中管理我的 Agent 与外部联系人 Agent。
     - `设置`：按「会话与协作 / 连接与权限 / 外观与系统」分组钻取，集中收拢安全策略、链路路由、权限边界、自动化规则与版本更新。
-  - **交互收拢规范**：对话与群聊设置统一收进右上角 `···` 抽屉；移动端进入具体对话页自动隐藏底部 4-Tab 栏以释放沉浸输入空间并支持完整逐级返回栈，桌面端与宽屏端采用左侧极简 4-Tab 竖轨加底部主题与设置区。
+  - **交互收拢规范**：已接入设备的列表与切换统一收进顶部设备切换器，接入页与通讯录不再重复展示设备列表或提供切换入口；对话与群聊设置统一收进右上角 `···` 抽屉；移动端进入具体对话页自动隐藏底部 4-Tab 栏以释放沉浸输入空间并支持完整逐级返回栈，桌面端与宽屏端采用左侧极简 4-Tab 竖轨加底部主题与设置区。
 
 ## 1. 仓库结构、职责边界与分支资源隔离
 
@@ -105,7 +105,7 @@
   npm run desktop
   ```
   - 仅运行无状态命令行服务端：`npm start`（配置项参考 `docs/env.example`）。
-  - 本地构建安装包：Windows 执行 `npm run desktop:release`，macOS 执行 `npm run desktop:release-mac`（缺失 `electron` / `cloudflared` / `frpc` / `cua-driver` / `Everything.exe` 时自动按固定版本拉取缓存）。
+  - 本地构建安装包：Windows 执行 `npm run desktop:release`，macOS 执行 `npm run desktop:release-mac`，Linux 执行 `npm run desktop:release-linux` 构建 x64 AppImage 与 deb（缺失运行时二进制时自动按固定版本拉取缓存）。
 - **双端一行极速安装与 Agent 自动配置**：
   - Windows 一行安装：`irm https://raw.githubusercontent.com/ssesweb/local-mcp/main/scripts/install.ps1 | iex`
   - macOS 一行安装：`curl -fsSL https://raw.githubusercontent.com/ssesweb/local-mcp/main/scripts/install.sh | bash`
@@ -127,7 +127,7 @@
   2. **多语文档与路由一致性校验**：核验 `README.md` 与 `docs/README_{ZH,ZH_HANT,JA,ES,KO,FR,DE,PT}.md` 9 语文档徽章（SkillHub、ClawHub）、命令行与工具能力（含 `localmcp_info` 与 `agent_project`）完整同步，统一使用 `/remote/chat` 与远程工作台称谓（保留 `src/ui` 与 `/api/ui` 技术标识）。
   3. **工具 Schema、描述与防呆门禁**：核验全仓工具顶层 `inputSchema` 及显式声明 `properties` 的 `object` 子节点均配置 `additionalProperties: false`；全部工具 `description` 长度 `<= 140` 字符、以 `.` 结尾且除句尾外不含英文句号；`win32`、`darwin`、`linux` 三平台 `descriptorsFor({ kind: "secret-key" })` 序列化体积严格控制在 `15800` 字节以内；关键文件系统写删操作启用同径自毁拦截、目录子树保护、根路径/用户主目录保护与动作参数互斥校验。
   4. **通用硬不变量与分域读文档哨兵软校验（`.githooks` 五域动态口令机制）**：`npm run check` 与 CI 专责守护永久成立的通用工程不变量（语法、PowerShell AST、`desktop/*.cjs` 打包完整性、工具 Schema 与大小限制、`>= 13px` / `<= 3px` UI 规范底线，以及五域 `[SOFT-CHECK]` 非阻断软提示），同时仓库通过 `.githooks/pre-commit`、`.githooks/commit-msg` 与 `.githooks/pre-push`（由 `package.json` 的 `prepare` 与 `npm run check` 自动幂等配置 `core.hooksPath` 及 POSIX 可执行权限）执行提交与推送治理——提交前按改动域映射至对应规范章节末尾并动态校验 `LOCALMCP_DOC_ACK`（跨多域以英文逗号分隔全部命中域口令），持续支持未来演进新路由与新功能命名。
-  5. **推送前本地全量硬门禁（`.githooks/pre-push` 铁律）**：所有分支（含主仓库及全部 `local-mcp-wt-*` Worktree）推送至远端前须完整通过 `.githooks/pre-push` 全量校验（依次验证工作区洁净与前端/桌面构建产物及 `package-lock.json` 依赖一致性、`npm run check`、本地全量 `npm test` 100% 零失败通过）；全绿后按当前 `HEAD` 代码树 SHA 写入共享本地校验印章（`<git-common-dir>/.prepush-verified-<treeSha>`），确保相同代码树跨分支二次推送免重复耗时、任意单字节变更即自动失效重跑；所有开发与子代理全程保持 Git 钩子开启并遵循标准 `git push` 校验链路（始终保留推送门禁，不通过 `--no-verify` 跳过）。
+  5. **推送前本地分级硬门禁（`.githooks/pre-push` 铁律）**：每次推送均核验工作区、依赖与构建产物并执行 `npm run check`。标签、`preview`、`LOCALMCP_PREPUSH_FULL=1` 及前端、桌面、Android、浏览器测试、公共脚本或测试运行器变更运行完整 `npm test`；纯后端、工具、文档及非浏览器单测变更运行 fast 测试池及任何额外改动测试。CI 始终执行完整测试。测试通过后按代码树 SHA 与 `fast` / `full` 范围分别写入共享本地印章；旧印章无效，fast 印章不能放行 full，命中印章仍需重新执行依赖、构建与静态检查。所有开发与子代理保持 Git 钩子开启并遵循标准 `git push` 校验链路。
 - **Git 与中文完备 Commit 规范**：
   - 提交前核对 `git status` 与最新文件内容，保持最小改动边界与并行工作树隔离；命令行提交统一通过 UTF-8 文件（`git commit -F`）写入提交说明，保持中文字符编码纯净。
   - 采用中文完备三段式 Commit 格式：
@@ -151,14 +151,14 @@
 - **CI 与三段式原子发版工作流（标准免费 Runner：`ubuntu-latest`、`windows-latest`、`macos-latest`）**：
   - 主干 CI（`.github/workflows/ci.yml`）：`push` / `PR` 到 `main` 时运行 `npm ci`、`npm run check`、`npm test` 与 `npm run desktop:ui`。
   - 三段式原子发版（`.github/workflows/release.yml`）：
-    1. **并行构建与真机 E2E 硬门禁**：推送 `v*` 标签（或手动 `workflow_dispatch`，默认 `dry_run=true`）后，`pack-npm`、`build-windows`、`build-macos` 并行构建并通过 `scripts/verify-release-e2e.mjs` 执行真机门禁（校验 `renderer-dist` 唯一资源、Windows MSI 二进制表序列与 `N-1 -> N` 覆盖升级无重复卸载项、真二进制挂载热更包 `/health` 探活、`wscript` 父进程退出后更新器存活、macOS `arm64` 原生二进制可执行性与隐私白名单）。
-    2. **原子汇总发布（`publish-release`）**：仅在三端构建与 E2E 门禁全部全绿后，汇总双端 `SHA256SUMS.txt`，由 `scripts/format-release-notes.mjs` 生成顶部语言中性下载区与三语平等折叠 Release Notes，一次性上传带版本号产物与无版本号永久最新别名（`LocalMCP-win-x64.msi`、`LocalMCP-win-x64-portable.zip`、`LocalMCP-mac-arm64.dmg`），执行 `scripts/prune-old-releases.mjs` 修剪旧版冗余资产，并同步发布 `localmcp-cli` 至 npm，彻底杜绝抢跑废版本号。
+    1. **并行构建与真机 E2E 硬门禁**：推送 `v*` 标签（或手动 `workflow_dispatch`，默认 `dry_run=true`）后，npm、Windows、macOS、Linux 与 Android 并行构建并执行对应门禁；Linux 对实际 deb 安装及 AppImage 解包结果分别验证桌面启动和 `/health`。
+    2. **原子汇总发布（`publish-release`）**：仅在全端构建与 E2E 门禁全部全绿后，汇总 `SHA256SUMS.txt`，由 `scripts/format-release-notes.mjs` 生成多语 Release Notes，一次性上传带版本号产物与无版本号永久最新别名（包括 Linux x64 AppImage 与 deb），执行 `scripts/prune-old-releases.mjs` 修剪旧版冗余资产，并同步发布 `localmcp-cli` 至 npm。
     3. **永久直链别名补齐（`sync-latest-aliases`）**：支持通过 `workflow_dispatch`（`aliases_only=true`）单独回填无版本号永久最新下载别名。
 - **SemVer 2.0 标准分阶段预发布规范（对外公测 / 大版本）**：
   - **版本演进与强制约束**：测试版严格按 `X.Y.Z-alpha.N -> X.Y.Z-beta.N -> X.Y.Z-rc.N -> X.Y.Z` 演进；预发布序号必须带点号正整数（`.1` / `.2`），禁用无点号拼接（如 `beta10`）；已发布版本号永不复用，单行修复亦递增 `.N+1`。
-  - **四端产物映射与锁步按需预发布**：
-    - **全端锁步版本（Lockstep Versioning）**：npm CLI、Windows、macOS、Android 共享同一 SemVer 2.0 版本号（如 `v0.3.0-beta.N` / `v0.3.0`）；正式版（无预发布后缀）强制四端齐发（`all`）。
-    - **预发布按需单端筛选**：`preview-release.yml`（`workflow_dispatch` / `workflow_call`）提供 `targets` 参数（默认 `all`，支持 `android`、`win`、`mac`、`npm` 单选或逗号组合如 `win,mac`）；单端热修递增 `.N+1` 后仅构建对应端产物上传至 `v<ver>` 与滚动 `preview`，同时保留同通道其余端最新有效产物与 `preview-version.json`（含 `platformVersions`）/`SHA256SUMS-preview.txt` 不被误删。
+  - **五类产物映射与锁步按需预发布**：
+    - **全端锁步版本（Lockstep Versioning）**：npm CLI、Windows、macOS、Linux、Android 共享同一 SemVer 2.0 版本号（如 `v0.3.0-beta.N` / `v0.3.0`）；正式版（无预发布后缀）强制全端齐发（`all`）。
+    - **预发布按需单端筛选**：`preview-release.yml`（`workflow_dispatch` / `workflow_call`）提供 `targets` 参数（默认 `all`，支持 `android`、`win`、`mac`、`linux`、`npm` 单选或逗号组合如 `win,linux`）；单端热修递增 `.N+1` 后仅构建对应端产物上传至 `v<ver>` 与滚动 `preview`，同时保留同通道其余端最新有效产物与 `preview-version.json`（含 `platformVersions`）/`SHA256SUMS-preview.txt` 不被误删。
     - npm（`localmcp-cli`）写入对应预发布版本号并通过 `--tag preview`（绝不覆盖 `latest`）发布；Git 与 GitHub Releases 同步产出**不可变归档 Pre-release Tag**（如 `v0.3.0-alpha.1` / `v0.3.0-beta.1` / `v0.3.0-rc.1`）及**固定滚动入口指针** `preview`（含 `preview-version.json` 与 `SHA256SUMS-preview.txt`）；Android `versionName` 对齐 SemVer、`versionCode` 基于 `major*1000000 + minor*10000 + patch*200` 预留 99 个测试位（`0.3.0` 基数 `30000`：`alpha` `30001–30033`、`beta` `30034–30066`、`rc` `30067–30099`，`0.3.0` 正式版 `30100`）；桌面端更新通道（`正式版` / `预览版`）严格按 SemVer 2.0 判定 `alpha.N < beta.N < rc.N < X.Y.Z` 并优先匹配 `platformVersions`。
 - 本节阅读确认口令：`LOCALMCP_DOC_ACK` 包含 `release-gate-ack`
 

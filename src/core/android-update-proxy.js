@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import releaseMirror from "./release-mirror.cjs";
 import systemProxy from "./system-proxy.cjs";
 import updateDownload from "./update-download.cjs";
+import updateState from "./update-state.cjs";
 
 export const ANDROID_UPDATE_REPO = "ssesweb/local-mcp";
 export const ANDROID_UPDATE_MAX_APK_BYTES = 8 * 1024 * 1024;
@@ -485,7 +486,7 @@ export function createAndroidUpdateProxy({
     throw lastErr || new ProxyError("Upstream fetch failed", { code: "UPSTREAM_FETCH_FAILED", statusCode: 502 });
   }
 
-  async function fetchManifest(rawChannel, { bypassCache = false } = {}) {
+  async function fetchChannelManifest(rawChannel, { bypassCache = false } = {}) {
     const channel = normalizeAndroidUpdateChannel(rawChannel, { defaultChannel: null });
     if (!channel) {
       throw new ProxyError("Invalid update channel; expected preview or stable", {
@@ -536,6 +537,19 @@ export function createAndroidUpdateProxy({
 
     manifestCache.set(channel, { manifest, fetchedAt: nowMs });
     return { ...manifest };
+  }
+
+  async function fetchManifest(rawChannel, options = {}) {
+    const channel = normalizeAndroidUpdateChannel(rawChannel, { defaultChannel: null });
+    if (channel !== "preview") return fetchChannelManifest(rawChannel, options);
+    const results = await Promise.allSettled([
+      fetchChannelManifest("preview", options),
+      fetchChannelManifest("stable", options),
+    ]);
+    const manifests = results.filter((result) => result.status === "fulfilled").map((result) => result.value);
+    if (!manifests.length) throw results[0].reason;
+    manifests.sort((a, b) => b.versionCode - a.versionCode || updateState.compareSemver(b.versionName, a.versionName));
+    return manifests[0];
   }
 
   async function fetchApk(rawChannel) {

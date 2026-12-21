@@ -1,5 +1,7 @@
+import { skipOrFailPlaywright } from "./helpers/playwright-gate.js";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -26,6 +28,131 @@ import { createUiRouter } from "../../src/ui/api.js";
 import { buildAcpHandoffPromptBlocks, readHandoffSnapshot, supportsProtocolContextHook } from "../../src/ui/handoff.js";
 import { createSessionController } from "../../src/ui/sessions.js";
 import { openUiDb } from "../../src/ui/ui-db.js";
+
+test("readonly group messages allow humans while rejecting agent routing before side effects", async (t) => {
+  const events = [];
+  let attachmentReads = 0;
+  let resolveAttachmentImpl = async () => [];
+  let dispatchCalls = 0;
+  const config = { state: { allowAgents: false, deviceId: "readonly-test-device", serverName: "Test" } };
+  const service = createRoomService({
+    config,
+    agentHub: { dispatchTask: async () => { dispatchCalls += 1; throw new Error("unexpected dispatch"); } },
+    attachmentStore: { resolveAttachments: async () => { attachmentReads += 1; return resolveAttachmentImpl(); } },
+    onEvent: (event) => events.push(event),
+    enableScheduleTimer: false,
+  });
+  t.after(() => service.close());
+
+  const room = service.createRoom({ title: "Human and Agent" }).room;
+  service.addHumanMember(room.id, { alias: "alice", displayName: "Alice" });
+  service.bindExistingSessionMember(room.id, { alias: "bot", engine: "codex", sessionId: "readonly-bot", role: "master" });
+  const humanPost = await service.postHumanMessage(room.id, { content: "@alice hello" });
+  assert.equal(humanPost.message.content, "@alice hello");
+  assert.deepEqual(humanPost.dispatches, []);
+  assert.equal(service.repo.listMessages(room.id).length, 1);
+
+  const humansOnly = service.createRoom({ title: "Humans only" }).room;
+  const noAgentPost = await service.postHumanMessage(humansOnly.id, { content: "ordinary human conversation" });
+  assert.equal(noAgentPost.message.content, "ordinary human conversation");
+  assert.deepEqual(noAgentPost.dispatches, []);
+
+  const assertRejectedWithoutSideEffects = async (content) => {
+    const messages = service.repo.listMessages(room.id);
+    const chains = service.repo.listActiveChains(room.id);
+    const storedRoom = service.repo.getRoom(room.id);
+    const triggers = service.repo.listTriggers(room.id);
+    const beforeAttachmentReads = attachmentReads;
+    events.length = 0;
+    await assert.rejects(service.postHumanMessage(room.id, { content, attachments: [{ id: "ignored" }] }), /ALLOW_AGENTS/);
+    assert.deepEqual(service.repo.listMessages(room.id), messages);
+    assert.deepEqual(service.repo.listActiveChains(room.id), chains);
+    assert.deepEqual(service.repo.getRoom(room.id), storedRoom);
+    assert.deepEqual(service.repo.listTriggers(room.id), triggers);
+    assert.equal(attachmentReads, beforeAttachmentReads);
+    assert.deepEqual(events, []);
+    assert.equal(dispatchCalls, 0);
+  };
+  await assertRejectedWithoutSideEffects("@bot review");
+  await assertRejectedWithoutSideEffects("@alice @bot review");
+  await assertRejectedWithoutSideEffects("@all review");
+  await assertRejectedWithoutSideEffects("unmentioned default master");
+
+  service.createTrigger(room.id, { name: "keyword", triggerType: "keyword_regex_slash", config: { keywords: ["urgent"] }, action: { targetAlias: "bot" } });
+  await assertRejectedWithoutSideEffects("@alice urgent");
+  service.createTrigger(room.id, { name: "fallback", triggerType: "mention_or_master", config: { fallbackToMaster: true }, action: {} });
+  await assertRejectedWithoutSideEffects("@alice hello again");
+
+  const raceRoom = service.createRoom({ title: "Permission race" }).room;
+  service.addHumanMember(raceRoom.id, { alias: "alice", displayName: "Alice" });
+  service.bindExistingSessionMember(raceRoom.id, { alias: "bot", engine: "codex", sessionId: "race-bot", role: "master" });
+  let unblock;
+  resolveAttachmentImpl = () => new Promise((resolve) => { unblock = resolve; });
+  config.state.allowAgents = true;
+  const beforeRaceMessages = service.repo.listMessages(raceRoom.id);
+  const beforeRaceChains = service.repo.listActiveChains(raceRoom.id);
+  events.length = 0;
+  const pending = service.postHumanMessage(raceRoom.id, { content: "@bot review", attachments: [{ id: "race" }] });
+  assert.equal(typeof unblock, "function");
+  config.state.allowAgents = false;
+  unblock([]);
+  await assert.rejects(pending, /ALLOW_AGENTS/);
+  assert.deepEqual(service.repo.listMessages(raceRoom.id), beforeRaceMessages);
+  assert.deepEqual(service.repo.listActiveChains(raceRoom.id), beforeRaceChains);
+  assert.deepEqual(events, []);
+  assert.equal(dispatchCalls, 0);
+
+  // A trigger enabled while attachments resolve must also be evaluated before writing.
+  const pendingHuman = service.postHumanMessage(raceRoom.id, { content: "@alice hello", attachments: [{ id: "race" }] });
+  service.createTrigger(raceRoom.id, { name: "late fallback", triggerType: "mention_or_master", config: { fallbackToMaster: true }, action: {} });
+  const beforeTrigger = service.repo.listTriggers(raceRoom.id);
+  events.length = 0;
+  unblock([]);
+  await assert.rejects(pendingHuman, /ALLOW_AGENTS/);
+  assert.deepEqual(service.repo.listMessages(raceRoom.id), beforeRaceMessages);
+  assert.deepEqual(service.repo.listActiveChains(raceRoom.id), beforeRaceChains);
+  assert.deepEqual(service.repo.listTriggers(raceRoom.id), beforeTrigger);
+  assert.deepEqual(events, []);
+  assert.equal(dispatchCalls, 0);
+});
+
+test("legacy rooms resolve a missing owner without preflight writes", async (t) => {
+  const rawDb = openUiDb(":memory:");
+  assert.equal(rawDb.rooms.getOwnerProfile({ createIfMissing: false }), null);
+  assert.ok(rawDb.rooms.getOwnerProfile().ownerId);
+  rawDb.close();
+
+  for (const allowAgents of [false, true]) {
+    const config = { state: { allowAgents, deviceId: "legacy-test-device", serverName: "Test" } };
+    let dispatchCalls = 0;
+    const service = createRoomService({
+      config,
+      agentHub: { dispatchTask: async () => { dispatchCalls += 1; throw new Error("unexpected dispatch"); } },
+      enableScheduleTimer: false,
+    });
+    t.after(() => service.close());
+    service.saveOwnerProfile({ alias: "legacyowner", displayName: "Legacy Owner" });
+    const room = service.createRoom({ title: "Legacy room" }).room;
+    service.bindExistingSessionMember(room.id, { alias: "bot", engine: "codex", sessionId: "legacy-bot", role: "master" });
+    const owner = service.repo.listMembers(room.id).find((member) => member.kind === "human" && member.role === "owner");
+    assert.ok(owner);
+    service.repo.removeMember(owner.id);
+    const beforeMembers = service.repo.listMembers(room.id);
+    if (!allowAgents) {
+      const beforeRoom = service.repo.getRoom(room.id);
+      await assert.rejects(service.postHumanMessage(room.id, { content: "@bot review" }), /ALLOW_AGENTS/);
+      assert.deepEqual(service.repo.listMembers(room.id), beforeMembers, "rejected preflight must not restore owner");
+      assert.deepEqual(service.repo.getRoom(room.id), beforeRoom);
+      assert.equal(service.repo.listMessages(room.id).length, 0);
+      assert.equal(service.repo.listActiveChains(room.id).length, 0);
+    }
+    const result = await service.postHumanMessage(room.id, { content: "@legacyowner hello" });
+    assert.deepEqual(result.dispatches, []);
+    assert.equal(result.message.content, "@legacyowner hello");
+    assert.ok(service.repo.listMembers(room.id).some((member) => member.kind === "human" && member.role === "owner"));
+    assert.equal(dispatchCalls, 0);
+  }
+});
 
 function createMockAgentProvider(engineName, onDispatch) {
   let seq = 0;
@@ -929,6 +1056,40 @@ test("Policy-Acked Full Capability (restrictedSandbox=false default) and async d
   assert.ok(service2.getGlobalPolicy().policyMd.includes("Custom Team Policy"));
 });
 
+test("handoff claims survive restart and refuse a second dispatch when outcome is unknown", (t) => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "lmcp-handoff-claim-"));
+  const dbPath = path.join(root, "ui.sqlite");
+  let db = openUiDb(dbPath);
+  t.after(() => { db?.close(); rmSync(root, { recursive: true, force: true }); });
+  assert.equal(db.chains.claimHandoff("antigravity:source", "request-1", "fingerprint-1").claimed, true);
+  assert.equal(db.chains.claimHandoff("antigravity:source", "request-2", "fingerprint-2").claimed, false);
+  db.close();
+  db = openUiDb(dbPath);
+  const recovered = db.chains.getHandoffRequest("antigravity:source");
+  assert.equal(recovered.state, "dispatching");
+  assert.equal(recovered.requestId, "request-1");
+  assert.equal(db.chains.claimHandoff("antigravity:source", "request-1", "fingerprint-1").claimed, false);
+  db.chains.completeHandoff("antigravity:source", "request-1", { ok: true, nextSessionKey: "codex:next" });
+  assert.equal(db.chains.getHandoffRequest("antigravity:source").result.nextSessionKey, "codex:next");
+});
+
+test("handoff list folds idle segments but keeps running segments visible", (t) => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "lmcp-chain-list-"));
+  const db = openUiDb(path.join(root, "ui.sqlite"));
+  t.after(() => { db.close(); rmSync(root, { recursive: true, force: true }); });
+  const base = { cwd: root, title: "Conversation", updatedAt: new Date().toISOString(), mtimeMs: Date.now() };
+  const old = { ...base, id: "antigravity:old", engine: "antigravity", sessionId: "old", status: "ready" };
+  const next = { ...base, id: "codex:new", engine: "codex", sessionId: "new", status: "running" };
+  db.upsertSessions([old]);
+  db.chains.appendLink({ prevSessionKey: old.id, prevSessionId: "old", prevEngine: old.engine, nextSessionKey: next.id, nextSessionId: "new", nextEngine: next.engine });
+  assert.deepEqual(db.querySessions([], {}).sessions.map((s) => s.id), [old.id], "missing target must not hide the source");
+  db.upsertSessions([next]);
+  assert.deepEqual(db.querySessions([], {}).sessions.map((s) => s.id), [next.id]);
+  assert.deepEqual(new Set(db.querySessions([], { q: "Conversation" }).sessions.map((s) => s.id)), new Set([old.id, next.id]), "search retains segment history");
+  db.upsertSessions([{ ...old, status: "running" }]);
+  assert.deepEqual(new Set(db.querySessions([], {}).sessions.map((s) => s.id)), new Set([old.id, next.id]));
+});
+
 test("Cross-Engine In-Thread Handoff: ACP paired snapshot, Hook-first vs 1-line shortcut, @handoff recall, SQLite session_chains & tail routing", async (t) => {
   const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "lmcp-handoff-"));
   const home = path.join(tmpRoot, "home");
@@ -1016,13 +1177,56 @@ test("Cross-Engine In-Thread Handoff: ACP paired snapshot, Hook-first vs 1-line 
 
   // 1. Handoff from Antigravity -> Codex (foreground native shortcut mode)
   const fromKey = `antigravity:${agSid}`;
-  const res = await ctl.handoffSession({
+  const agProvider = hub.providers.get("antigravity");
+  let liveStatus = null;
+  let liveDetail = { sessionId: agSid, runStatus: "IDLE", idle: true, activeBackgroundTasks: [], pendingSubagentIds: [] };
+  agProvider.getAllLiveStatuses = async () => liveStatus;
+  agProvider.getLiveInteraction = async () => liveDetail;
+  const handoffArgs = {
     fromSessionId: fromKey,
     targetEngine: "codex",
     targetModel: "gpt-5.4",
     prompt: "Finish rate-limit retry in auth.js",
+    requestId: "handoff-test-1",
+  };
+  await assert.rejects(ctl.handoffSession(handoffArgs), /状态未知/);
+  agProvider.getAllLiveStatuses = async () => { throw new Error("offline"); };
+  await assert.rejects(ctl.handoffSession(handoffArgs), /无法确认源会话状态/);
+  agProvider.getAllLiveStatuses = async () => liveStatus;
+  liveStatus = { bySessionId: new Map([[agSid, { running: true, idle: false }]]) };
+  await assert.rejects(ctl.handoffSession(handoffArgs), /仍在执行/);
+  liveStatus = { bySessionId: new Map([[agSid, { waiting: true, idle: true }]]) };
+  await assert.rejects(ctl.handoffSession(handoffArgs), /等待处理/);
+  liveStatus = { bySessionId: new Map([[agSid, { idle: true, running: false, waiting: false }]]) };
+  liveDetail = { sessionId: agSid, runStatus: "IDLE", idle: true };
+  await assert.rejects(ctl.handoffSession(handoffArgs), /状态未知/);
+  liveDetail = { sessionId: "other", runStatus: "IDLE", idle: true, activeBackgroundTasks: [], pendingSubagentIds: [] };
+  await assert.rejects(ctl.handoffSession(handoffArgs), /状态未知/);
+  liveDetail = { sessionId: agSid, runStatus: "IDLE", idle: true, activeBackgroundTasks: [{ taskId: "background" }], pendingSubagentIds: [] };
+  await assert.rejects(ctl.handoffSession(handoffArgs), /仍在执行/);
+  liveDetail = { sessionId: agSid, runStatus: "IDLE", idle: true, activeBackgroundTasks: [], pendingSubagentIds: ["subagent"] };
+  await assert.rejects(ctl.handoffSession(handoffArgs), /仍在执行/);
+  liveDetail = { sessionId: agSid, runStatus: "IDLE", idle: true, activeBackgroundTasks: [], pendingSubagentIds: [] };
+  const listTasks = hub.store.listTasks.bind(hub.store);
+  hub.store.listTasks = (opts) => [...listTasks(opts), { targetAgent: fromKey, status: "working" }];
+  await assert.rejects(ctl.handoffSession(handoffArgs), /仍在执行/);
+  hub.store.listTasks = listTasks;
+  const res = await ctl.handoffSession({
+    ...handoffArgs,
   });
   assert.equal(res.ok, true);
+  const countAfterHandoff = dispatched.length;
+  const replay = await ctl.handoffSession(handoffArgs);
+  assert.equal(replay.deduplicated, true);
+  assert.equal(replay.nextSessionKey, res.nextSessionKey);
+  assert.equal(dispatched.length, countAfterHandoff);
+  await assert.rejects(ctl.handoffSession({ ...handoffArgs, requestId: "another-request" }), /已有交接记录/);
+  await assert.rejects(ctl.handoffSession({
+    fromSessionId: res.nextSessionKey,
+    targetEngine: "antigravity",
+    prompt: "Continue",
+    requestId: "unverifiable-source",
+  }), /无法确认当前引擎会话已空闲/);
   assert.equal(res.handoff.deliveryMode, "shortcut");
   assert.ok(res.handoff.shortId.length >= 6);
   assert.equal(
@@ -1097,12 +1301,27 @@ test("Cross-Engine In-Thread Handoff: ACP paired snapshot, Hook-first vs 1-line 
   reopenDb = openUiDb(dbPath);
   const chainRow = reopenDb.chains.getChainForSession(fromKey);
   assert.ok(chainRow && chainRow.tailSessionKey === res.nextSessionKey);
+  assert.equal(reopenDb.chains.getHandoffRequest(fromKey).state, "completed");
+  const pendingArgs = { fromSessionId: "antigravity:pending", targetEngine: "codex", prompt: "Continue", requestId: "request-pending" };
+  const pendingFingerprint = createHash("sha256").update(JSON.stringify(["codex", "", "", "", "Continue"])).digest("hex");
+  reopenDb.chains.claimHandoff(pendingArgs.fromSessionId, pendingArgs.requestId, pendingFingerprint);
+  const restarted = createSessionController({ config, agentHub: hub, homeDir: home, dbPath, enableBackgroundSync: false });
+  try {
+    const restored = await restarted.handoffSession(handoffArgs);
+    assert.equal(restored.deduplicated, true);
+    assert.equal(restored.nextSessionKey, res.nextSessionKey);
+    assert.equal(dispatched.length, countAfterHandoff + 1);
+    await assert.rejects(restarted.handoffSession(pendingArgs), /结果尚未确认/);
+    assert.equal(dispatched.length, countAfterHandoff + 1);
+  } finally {
+    restarted.close();
+  }
 });
 
 test("Group Mesh Playwright 7-viewport real browser layout, zero overflow, >=13px font, <=3px radius, and tri-column interaction", async (t) => {
   const pyBin = resolvePythonPlaywrightBin();
   if (!pyBin) {
-    t.skip("Python playwright package is unavailable in this environment");
+    skipOrFailPlaywright(t, "Python playwright package is unavailable in this environment");
     return;
   }
 
@@ -1113,6 +1332,10 @@ test("Group Mesh Playwright 7-viewport real browser layout, zero overflow, >=13p
   const agLogs = path.join(home, ".gemini", "antigravity", "brain", agSid, ".system_generated", "logs");
   mkdirSync(agLogs, { recursive: true });
   mkdirSync(repo, { recursive: true });
+  const roomCwd = path.join(repo, "room-workspace");
+  mkdirSync(roomCwd, { recursive: true });
+  const roomPreviewPath = path.join(roomCwd, "room-preview-test.md");
+  writeFileSync(roomPreviewPath, "ROOM_PREVIEW_84_CONTENT\n", "utf8");
   writeFileSync(
     path.join(agLogs, "transcript.jsonl"),
     [
@@ -1172,12 +1395,16 @@ test("Group Mesh Playwright 7-viewport real browser layout, zero overflow, >=13p
     audit,
     agentHub: hub,
     homeDir: home,
-    dbPath: "",
+    dbPath: path.join(tmpRoot, "ui.sqlite"),
     enableRoomScheduleTimer: false,
   });
 
+  const agProvider = hub.providers.get("antigravity");
+  agProvider.getAllLiveStatuses = async () => ({ bySessionId: new Map([[agSid, { idle: true }]]) });
+  agProvider.getLiveInteraction = async (sessionId) => ({ sessionId, runStatus: "IDLE", idle: true, activeBackgroundTasks: [], pendingSubagentIds: [] });
+
   // Pre-seed a room with Master + Worker bound to real Antigravity session + 1 sample Bot message for drilldown test
-  const seeded = router.roomService.createRoom({ title: "Mesh Squad", cwd: repo });
+  const seeded = router.roomService.createRoom({ title: "Mesh Squad", cwd: roomCwd });
   const m1 = router.roomService.bindExistingSessionMember(seeded.room.id, {
     alias: "lead",
     engine: "antigravity",
@@ -1192,7 +1419,7 @@ test("Group Mesh Playwright 7-viewport real browser layout, zero overflow, >=13p
   });
   await router.roomService.postAgentMessage(seeded.room.id, {
     memberId: m1.id,
-    content: "Stage 1 complete. Click telemetry strip to inspect full tool stream.",
+    content: `Stage 1 complete. Click telemetry strip to inspect full tool stream. [Preview file](${pathToFileURL(roomPreviewPath).href}) [Relative preview](./room-preview-test.md)`,
     telemetry: { toolCount: 3, durationMs: 1420 },
   });
   await router.roomService.createPendingQuestion({
@@ -1218,7 +1445,7 @@ test("Group Mesh Playwright 7-viewport real browser layout, zero overflow, >=13p
     await hub.close();
     srv.closeAllConnections?.();
     await new Promise((r) => srv.close(r));
-    rmSync(tmpRoot, { recursive: true, force: true });
+    rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
   const origin = `http://127.0.0.1:${srv.address().port}`;
@@ -1310,6 +1537,34 @@ with sync_playwright() as p:
     page.wait_for_selector(f'.room-list-item[data-room-id="{room_id}"]', timeout=5000)
     page.click(f'.room-list-item[data-room-id="{room_id}"]')
     page.wait_for_selector('.room-header-trigger', timeout=5000)
+    page.wait_for_selector('.room-msg-agent [data-action="open-file-link"]', timeout=5000)
+    before_scroll = page.locator('#timeline-region').evaluate('(el) => el.scrollTop')
+    page.locator('.room-msg-agent [data-action="open-file-link"]').first.click()
+    page.wait_for_selector('[data-rendered-tab="files"]', timeout=8000)
+    try:
+        page.wait_for_function("() => document.querySelector('[data-rendered-tab=files]')?.textContent.includes('ROOM_PREVIEW_84_CONTENT')", timeout=8000)
+    except Exception:
+        diag = page.locator('#right-pane-region').inner_text(timeout=1000)
+        raise AssertionError(f"File preview failed: {diag}; errors={errors}; http_errors={http_errors}")
+    for vw, vh in ((375,812), (768,1024), (1024,768), (1180,820), (1440,900), (2560,1080), (812,375)):
+        page.set_viewport_size({"width": vw, "height": vh})
+        page.wait_for_timeout(150)
+        assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1"), f"Room file preview overflow at {vw}x{vh}"
+        info = page.locator('[data-action="room-show-info"]').bounding_box()
+        assert info and info['x'] >= -1 and info['y'] >= -1 and info['x'] + info['width'] <= vw + 1 and info['y'] + info['height'] <= vh + 1, f"Room info control outside viewport {vw}x{vh}: {info}"
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.click('[data-action="room-show-info"]')
+    page.wait_for_selector('[data-rendered-tab="room-info"]', timeout=5000)
+    page.locator('.room-msg-agent [data-action="open-file-link"]').nth(1).click()
+    page.wait_for_function("() => document.querySelector('[data-rendered-tab=files]')?.textContent.includes('ROOM_PREVIEW_84_CONTENT')", timeout=8000)
+    page.click('[data-action="room-show-info"]')
+    page.wait_for_selector('[data-rendered-tab="room-info"]', timeout=5000)
+    page.click('[data-action="room-show-file-preview"]')
+    page.wait_for_selector('[data-rendered-tab="files"]', timeout=5000)
+    assert 'ROOM_PREVIEW_84_CONTENT' in page.locator('[data-rendered-tab="files"]').inner_text()
+    page.click('[data-action="room-show-info"]')
+    page.wait_for_selector('[data-rendered-tab="room-info"]', timeout=5000)
+    assert abs(page.locator('#timeline-region').evaluate('(el) => el.scrollTop') - before_scroll) <= 2, 'Room timeline shifted during preview switching'
     # Minimalist WeChat/QQ-clean header: idle room MUST NOT display a permanent red stop button or noisy 0/10 chain counter
     assert page.locator('.room-kill-btn').count() == 0, "Idle room header must not render a permanent stop button"
     assert page.locator('.room-quick-chips').count() == 0, "Group composer must not render bulky room-quick-chips strip"
@@ -1492,7 +1747,7 @@ with sync_playwright() as p:
 
   const pyRes = await runPythonAsync(pyBin, ["-c", pyScript, origin, cookiePair, seeded.room.id], 120000);
   if (String(pyRes.stdout || "").includes("NO_BROWSER")) {
-    t.skip("Playwright Chromium/Edge/Chrome browser binary is unavailable in this environment");
+    skipOrFailPlaywright(t, "Playwright Chromium/Edge/Chrome browser binary is unavailable in this environment");
     return;
   }
   assert.equal(pyRes.status, 0, `Group Mesh 7-viewport Playwright gate failed:\nSTDOUT:\n${pyRes.stdout}\nSTDERR:\n${pyRes.stderr}`);
@@ -2102,6 +2357,12 @@ test("Slow Cross-Engine Handoff: backend prewarm, clientMsgId idempotency, progr
     prewarmCount += 1;
     return { ok: true, warmed: true };
   };
+  const agProvider = createMockAgentProvider("antigravity", () => ({ completeImmediately: true, summary: "ag ok" }));
+  let sourceBusy = false;
+  agProvider.getAllLiveStatuses = async () => ({
+    bySessionId: new Map([[agSid, sourceBusy ? { running: true } : { idle: true }], [agSid2, { idle: true }]]),
+  });
+  agProvider.getLiveInteraction = async (sessionId) => ({ sessionId, runStatus: "IDLE", idle: true, activeBackgroundTasks: [], pendingSubagentIds: [] });
   const hub = createAgentHub({
     baseDir: config.state.artifactDir,
     homeDir: home,
@@ -2110,7 +2371,7 @@ test("Slow Cross-Engine Handoff: backend prewarm, clientMsgId idempotency, progr
     resolveAllowedCwd: async (p) => p || repo,
     audit: async () => {},
     providers: new Map([
-      ["antigravity", createMockAgentProvider("antigravity", () => ({ completeImmediately: true, summary: "ag ok" }))],
+      ["antigravity", agProvider],
       ["codex", codexProvider],
     ]),
   });
@@ -2156,6 +2417,22 @@ test("Slow Cross-Engine Handoff: backend prewarm, clientMsgId idempotency, progr
   });
   assert.equal(loginRes.status, 200);
   const cookie = String(loginRes.headers.get("set-cookie") || "").split(";")[0];
+
+  // Both handoff entry points expose the same stable code and legacy Chinese message.
+  sourceBusy = true;
+  for (const [endpoint, payload] of [
+    ["handoff", { fromSessionId: `antigravity:${agSid}`, targetEngine: "codex", prompt: "Continue", clientMsgId: "busy-handoff" }],
+    ["send", { id: `antigravity:${agSid}`, targetEngine: "codex", prompt: "Continue", clientMsgId: "busy-send" }],
+  ]) {
+    const response = await fetch(`${baseUrl}/api/ui/sessions/${endpoint}`, {
+      method: "POST", headers: { "content-type": "application/json", cookie }, body: JSON.stringify(payload),
+    });
+    const data = await response.json();
+    assert.equal(response.status, 400);
+    assert.equal(data.code, "HANDOFF_SOURCE_BUSY");
+    assert.match(data.error, /源会话/);
+  }
+  sourceBusy = false;
 
   // 1. Prewarm endpoint queues provider.prewarm immediately
   const pwRes = await fetch(`${baseUrl}/api/ui/engines/prewarm`, {
@@ -2229,6 +2506,7 @@ with sync_playwright() as p:
     ctx = browser.new_context(viewport={"width": 375, "height": 812})
     ctx.add_cookies([{"name": ck_name, "value": ck_val, "url": base_url}])
     page = ctx.new_page()
+    page.add_init_script("localStorage.setItem('lmcp_ui_lang', 'en')")
     errors = []
     prewarm_hits = []
     page.on("pageerror", lambda e: errors.append(str(e)))
@@ -2240,13 +2518,34 @@ with sync_playwright() as p:
     # Open model switcher and pick Codex handoff -> triggers prewarm immediately
     page.click('#composer-form [data-combo="composer-model"]')
     page.wait_for_selector('[data-action="pick-handoff-engine"][data-engine="codex"]', timeout=5000)
+    for vw, vh in ((375, 812), (768, 1024), (1024, 768), (1180, 820), (1440, 900), (2560, 1080), (812, 375)):
+        page.set_viewport_size({"width": vw, "height": vh})
+        page.wait_for_timeout(150)
+        notice = page.locator('.composer-cross-engine-notice')
+        assert notice.count() == 1 and notice.inner_text().strip(), f"Missing handoff warning at {vw}x{vh}"
+        bounds = page.locator('[data-combo-popover="composer-model"]').bounding_box()
+        assert bounds and bounds["x"] >= -1 and bounds["y"] >= -1 and bounds["x"] + bounds["width"] <= vw + 1 and bounds["y"] + bounds["height"] <= vh + 1, f"Handoff menu out of bounds at {vw}x{vh}: {bounds}"
+        assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1"), f"Horizontal overflow at {vw}x{vh}"
+    page.set_viewport_size({"width": 375, "height": 812})
     page.click('[data-action="pick-handoff-engine"][data-engine="codex"]')
     page.wait_for_selector('.composer-model-btn.is-handoff-armed', timeout=4000)
     page.wait_for_timeout(120)
     assert len(prewarm_hits) >= 1, "Expected prewarm request when arming handoff engine"
 
-    # Submit prompt and assert INSTANT optimistic UI (<400ms, while 900ms backend handoff is still inflight!)
+    # A rejected handoff restores the prompt for a safe retry.
+    page.route('**/api/ui/sessions/handoff', lambda route: route.fulfill(status=409, content_type='application/json', body='{"ok":false,"code":"HANDOFF_SOURCE_UNVERIFIED","error":"无法确认源会话状态"}'))
     page.fill('#composer-input', 'Please review my crop UX now')
+    page.click('#composer-form button[type="submit"]')
+    page.wait_for_function("() => document.getElementById('composer-input')?.value === 'Please review my crop UX now'", timeout=5000)
+    page.get_by_text("The source conversation's idle state could not be confirmed. Handoff was stopped.").wait_for(timeout=5000)
+    page.unroute('**/api/ui/sessions/handoff')
+    page.route('**/api/ui/sessions/handoff', lambda route: route.fulfill(status=409, content_type='application/json', body='{"ok":false,"code":"HANDOFF_FUTURE","error":"Original fallback"}'))
+    page.click('#composer-form button[type="submit"]')
+    page.wait_for_function("() => document.getElementById('composer-input')?.value === 'Please review my crop UX now'", timeout=5000)
+    page.get_by_text('Something went wrong; please try again').wait_for(timeout=5000)
+    page.unroute('**/api/ui/sessions/handoff')
+
+    # Submit prompt and assert INSTANT optimistic UI (<400ms, while 900ms backend handoff is still inflight!)
     page.click('#composer-form button[type="submit"]')
     page.wait_for_selector('.handoff-divider-btn.is-optimistic', timeout=400)
     opt_state = page.evaluate("""() => ({
@@ -2264,6 +2563,7 @@ with sync_playwright() as p:
 
     # Wait for slow backend handoff (~900ms) to confirm -> optimistic divider upgrades cleanly & draft stays empty
     page.wait_for_selector('.handoff-divider-btn:not(.is-optimistic)', timeout=8000)
+    page.locator('#toast-stack').get_by_text('Background tasks may still run, and another client may wake the previous conversation.').wait_for(timeout=5000)
     confirmed_state = page.evaluate("""() => {
         const users = Array.from(document.querySelectorAll('.turn-user .turn-user-bubble')).map((el) => el.innerText.trim());
         return {

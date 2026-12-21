@@ -4,9 +4,9 @@ on:
   workflow_call:
     inputs:
       version_base:
-        description: "Target SemVer base (e.g. 0.3.0 -> 0.3.0-beta.1)"
+        description: "Target SemVer base (e.g. 0.3.1 -> 0.3.1-beta.1)"
         type: string
-        default: "0.3.0"
+        default: "0.3.1"
       prerelease_stage:
         description: "SemVer 2.0 prerelease stage when prerelease_version is omitted (alpha | beta | rc)"
         type: string
@@ -16,7 +16,7 @@ on:
         type: string
         default: ""
       targets:
-        description: "Target platforms to build & publish (all, or comma-separated subset: android,win,mac,npm)"
+        description: "Target platforms to build & publish (all, or comma-separated subset: android,win,mac,linux,npm)"
         type: string
         default: "all"
       dry_run:
@@ -45,6 +45,9 @@ on:
       run_mac:
         description: "Whether macOS build is enabled"
         value: ${{ jobs.prepare.outputs.run_mac }}
+      run_linux:
+        description: "Whether Linux desktop build is enabled"
+        value: ${{ jobs.prepare.outputs.run_linux }}
       run_npm:
         description: "Whether npm CLI pack/publish is enabled"
         value: ${{ jobs.prepare.outputs.run_npm }}
@@ -57,9 +60,9 @@ on:
   workflow_dispatch:
     inputs:
       version_base:
-        description: "Target SemVer base (e.g. 0.3.0 -> 0.3.0-beta.N)"
+        description: "Target SemVer base (e.g. 0.3.1 -> 0.3.1-beta.N)"
         type: string
-        default: "0.3.0"
+        default: "0.3.1"
       prerelease_stage:
         description: "SemVer 2.0 prerelease stage when prerelease_version is omitted"
         type: choice
@@ -73,7 +76,7 @@ on:
         type: string
         default: ""
       targets:
-        description: "Target platforms (all, android, win, mac, npm, or comma-separated e.g. android,win)"
+        description: "Target platforms (all, android, win, mac, linux, npm, or comma-separated e.g. linux,win)"
         type: string
         default: "all"
       dry_run:
@@ -104,6 +107,7 @@ jobs:
       run_android: ${{ steps.meta.outputs.run_android }}
       run_win: ${{ steps.meta.outputs.run_win }}
       run_mac: ${{ steps.meta.outputs.run_mac }}
+      run_linux: ${{ steps.meta.outputs.run_linux }}
       run_npm: ${{ steps.meta.outputs.run_npm }}
       android_version_code: ${{ steps.meta.outputs.android_version_code }}
       source_version: ${{ steps.meta.outputs.source_version }}
@@ -150,10 +154,11 @@ jobs:
               mac: "mac",
               macos: "mac",
               darwin: "mac",
+              linux: "linux",
               npm: "npm",
               cli: "npm",
             };
-            const order = ["android", "win", "mac", "npm"];
+            const order = ["android", "win", "mac", "linux", "npm"];
             const selected = new Set();
             if (!raw || raw === "all") {
               order.forEach((t) => selected.add(t));
@@ -165,7 +170,7 @@ jobs:
                 }
                 const norm = alias[tok];
                 if (!norm) {
-                  console.error(`Invalid targets token "${tok}": expected all, android, win, mac, npm`);
+                  console.error(`Invalid targets token "${tok}": expected all, android, win, mac, linux, npm`);
                   process.exit(1);
                 }
                 selected.add(norm);
@@ -181,6 +186,7 @@ jobs:
               android: selected.has("android"),
               win: selected.has("win"),
               mac: selected.has("mac"),
+              linux: selected.has("linux"),
               npm: selected.has("npm"),
             }));
           ')"
@@ -188,10 +194,11 @@ jobs:
           RUN_ANDROID="$(printf '%s' "$TARGET_META" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(String(d.android));")"
           RUN_WIN="$(printf '%s' "$TARGET_META" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(String(d.win));")"
           RUN_MAC="$(printf '%s' "$TARGET_META" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(String(d.mac));")"
+          RUN_LINUX="$(printf '%s' "$TARGET_META" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(String(d.linux));")"
           RUN_NPM="$(printf '%s' "$TARGET_META" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(String(d.npm));")"
 
           EXPLICIT_VER="${INPUT_PRERELEASE_VERSION#v}"
-          BASE_VER="${INPUT_VERSION_BASE:-0.3.0}"
+          BASE_VER="${INPUT_VERSION_BASE:-0.3.1}"
           STAGE="${INPUT_PRERELEASE_STAGE:-beta}"
 
           if [ -n "$EXPLICIT_VER" ]; then
@@ -258,6 +265,7 @@ jobs:
           echo "run_android=${RUN_ANDROID}" >> "$GITHUB_OUTPUT"
           echo "run_win=${RUN_WIN}" >> "$GITHUB_OUTPUT"
           echo "run_mac=${RUN_MAC}" >> "$GITHUB_OUTPUT"
+          echo "run_linux=${RUN_LINUX}" >> "$GITHUB_OUTPUT"
           echo "run_npm=${RUN_NPM}" >> "$GITHUB_OUTPUT"
           echo "android_version_code=${ANDROID_VER_CODE}" >> "$GITHUB_OUTPUT"
           echo "source_version=${PKG_VER}" >> "$GITHUB_OUTPUT"
@@ -515,12 +523,29 @@ jobs:
           node-version: "24"
           cache: npm
 
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python Playwright
+        run: python -m pip install playwright==1.66.1
+
       - name: Install dependencies
         run: npm ci
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Install Playwright Chromium
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/localmcp-playwright-browsers
+        run: |
+          npx playwright install chromium
+          python -m playwright install chromium
+
       - name: Build UI, Web bundle, check syntax, and run unit tests
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/localmcp-playwright-browsers
         run: |
           npm run desktop:ui
           npm run ui:web
@@ -632,12 +657,29 @@ jobs:
         with:
           node-version: "24"
 
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python Playwright
+        run: python3 -m pip install playwright==1.66.1
+
       - name: Install dependencies
         run: npm ci
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Install Playwright Chromium
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/localmcp-playwright-browsers
+        run: |
+          npx playwright install chromium
+          python3 -m playwright install chromium
+
       - name: Build UI, Web bundle, check syntax, and run unit tests
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/localmcp-playwright-browsers
         shell: bash
         run: |
           set -euo pipefail
@@ -647,11 +689,12 @@ jobs:
           TEST_HOME="$(mktemp -d)"
           trap 'rm -rf "$TEST_HOME"' EXIT
           NODE_BIN_DIR="$(dirname "$(command -v node)")"
+          PYTHON_BIN_DIR="$(dirname "$(command -v python3)")"
           env \
             HOME="$TEST_HOME" \
             XDG_CONFIG_HOME="$TEST_HOME/.config" \
             LOCALMCP_STATE_DIR="$TEST_HOME/.local-mcp" \
-            PATH="${NODE_BIN_DIR}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+            PATH="${NODE_BIN_DIR}:${PYTHON_BIN_DIR}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
             NO_PROXY="127.0.0.1,localhost,::1" \
             no_proxy="127.0.0.1,localhost,::1" \
             HTTP_PROXY="" HTTPS_PROXY="" ALL_PROXY="" \
@@ -741,9 +784,48 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
+  build-linux:
+    needs: [prepare]
+    if: ${{ needs.prepare.outputs.run_linux == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+      - run: sudo apt-get update && sudo apt-get install -y xz-utils
+      - run: npm ci
+      - run: npm run desktop:release-linux
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LOCALMCP_BUILD_VERSION: ${{ needs.prepare.outputs.preview_version }}
+      - name: Verify and stage Linux preview installers
+        env:
+          VER: ${{ needs.prepare.outputs.preview_version }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-out
+          for ext in AppImage deb; do
+            test -s "dist-release/LocalMCP-${VER}-linux-x64.${ext}"
+            cp "dist-release/LocalMCP-${VER}-linux-x64.${ext}" "release-out/LocalMCP-preview-linux-x64.${ext}"
+          done
+          dpkg-deb --info release-out/LocalMCP-preview-linux-x64.deb
+          (cd release-out && sha256sum LocalMCP-* > SHA256SUMS-linux.txt && sha256sum -c SHA256SUMS-linux.txt)
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth
+          bash scripts/verify-linux-release.sh release-out/LocalMCP-preview-linux-x64.AppImage release-out/LocalMCP-preview-linux-x64.deb "$VER"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: preview-linux
+          path: release-out/*
+          if-no-files-found: error
+          retention-days: 14
+
   publish-preview:
-    needs: [prepare, build-android, pack-npm, build-windows, build-macos]
-    if: ${{ always() && inputs.dry_run != true && needs.prepare.result == 'success' && (needs.prepare.outputs.run_android != 'true' || needs.build-android.result == 'success') && (needs.prepare.outputs.run_npm != 'true' || needs.pack-npm.result == 'success') && (needs.prepare.outputs.run_win != 'true' || needs.build-windows.result == 'success') && (needs.prepare.outputs.run_mac != 'true' || needs.build-macos.result == 'success') }}
+    needs: [prepare, build-android, pack-npm, build-windows, build-macos, build-linux]
+    if: ${{ always() && inputs.dry_run != true && needs.prepare.result == 'success' && (needs.prepare.outputs.run_android != 'true' || needs.build-android.result == 'success') && (needs.prepare.outputs.run_npm != 'true' || needs.pack-npm.result == 'success') && (needs.prepare.outputs.run_win != 'true' || needs.build-windows.result == 'success') && (needs.prepare.outputs.run_mac != 'true' || needs.build-macos.result == 'success') && (needs.prepare.outputs.run_linux != 'true' || needs.build-linux.result == 'success') }}
     name: Publish Archive Pre-release & Rolling Preview (GitHub Pre-release)
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -783,6 +865,13 @@ jobs:
           name: preview-macos
           path: verified-artifacts/preview-macos
 
+      - name: Download verified Linux preview artifact
+        if: ${{ needs.prepare.outputs.run_linux == 'true' }}
+        uses: actions/download-artifact@v8
+        with:
+          name: preview-linux
+          path: verified-artifacts/preview-linux
+
       - name: Download verified npm preview artifact
         if: ${{ needs.prepare.outputs.run_npm == 'true' }}
         uses: actions/download-artifact@v8
@@ -800,6 +889,7 @@ jobs:
           RUN_ANDROID: ${{ needs.prepare.outputs.run_android }}
           RUN_WIN: ${{ needs.prepare.outputs.run_win }}
           RUN_MAC: ${{ needs.prepare.outputs.run_mac }}
+          RUN_LINUX: ${{ needs.prepare.outputs.run_linux }}
           RUN_NPM: ${{ needs.prepare.outputs.run_npm }}
           ANDROID_VERSION_CODE: ${{ needs.prepare.outputs.android_version_code }}
           SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
@@ -841,6 +931,11 @@ jobs:
           if [ "${RUN_MAC}" = "true" ]; then
             cp verified-artifacts/preview-macos/LocalMCP-preview-mac-arm64.dmg "archive-assets/LocalMCP-${PREVIEW_VERSION}-mac-arm64.dmg"
             cp verified-artifacts/preview-macos/LocalMCP-preview-mac-arm64.zip "archive-assets/LocalMCP-${PREVIEW_VERSION}-mac-arm64.zip"
+          fi
+          if [ "${RUN_LINUX}" = "true" ]; then
+            for ext in AppImage deb; do
+              cp "verified-artifacts/preview-linux/LocalMCP-preview-linux-x64.${ext}" "archive-assets/LocalMCP-${PREVIEW_VERSION}-linux-x64.${ext}"
+            done
           fi
 
           if compgen -G "archive-assets/LocalMCP-*" >/dev/null; then
@@ -886,6 +981,9 @@ jobs:
             cp verified-artifacts/preview-macos/LocalMCP-preview-mac-arm64.dmg publish-assets/
             cp verified-artifacts/preview-macos/LocalMCP-preview-mac-arm64.zip publish-assets/
           fi
+          if [ "${RUN_LINUX}" = "true" ]; then
+            cp verified-artifacts/preview-linux/LocalMCP-preview-linux-x64.* publish-assets/
+          fi
 
           node -e '
             const fs = require("node:fs");
@@ -916,6 +1014,11 @@ jobs:
               map.delete("LocalMCP-preview-mac-arm64.dmg");
               map.delete("LocalMCP-preview-mac-arm64.zip");
               parseFile("verified-artifacts/preview-macos/SHA256SUMS-mac.txt");
+            }
+            if (process.env.RUN_LINUX === "true") {
+              map.delete("LocalMCP-preview-linux-x64.AppImage");
+              map.delete("LocalMCP-preview-linux-x64.deb");
+              parseFile("verified-artifacts/preview-linux/SHA256SUMS-linux.txt");
             }
             const lines = Array.from(map.entries())
               .sort((a, b) => a[0].localeCompare(b[0]))
@@ -969,6 +1072,7 @@ jobs:
           RUN_ANDROID="${RUN_ANDROID}" \
           RUN_WIN="${RUN_WIN}" \
           RUN_MAC="${RUN_MAC}" \
+          RUN_LINUX="${RUN_LINUX}" \
           RUN_NPM="${RUN_NPM}" \
           SOURCE_VERSION="${SOURCE_VERSION}" \
           SHORT_SHA="${SHORT_SHA}" \
@@ -1009,11 +1113,13 @@ jobs:
             const runAndroid = process.env.RUN_ANDROID === "true";
             const runWin = process.env.RUN_WIN === "true";
             const runMac = process.env.RUN_MAC === "true";
+            const runLinux = process.env.RUN_LINUX === "true";
             const runNpm = process.env.RUN_NPM === "true";
             const builtTargets = [];
             if (runAndroid) builtTargets.push("android");
             if (runWin) builtTargets.push("win");
             if (runMac) builtTargets.push("mac");
+            if (runLinux) builtTargets.push("linux");
             if (runNpm) builtTargets.push("npm");
 
             let prevTag = "";
@@ -1083,6 +1189,10 @@ jobs:
               archiveDownloads.macDmg = `${dl}/LocalMCP-${pv}-mac-arm64.dmg`;
               archiveDownloads.macZip = `${dl}/LocalMCP-${pv}-mac-arm64.zip`;
             }
+            if (runLinux) {
+              archiveDownloads.linuxAppImage = `${dl}/LocalMCP-${pv}-linux-x64.AppImage`;
+              archiveDownloads.linuxDeb = `${dl}/LocalMCP-${pv}-linux-x64.deb`;
+            }
             if (runAndroid) {
               archiveDownloads.androidApk = `${dl}/LocalMCP-${pv}-android.apk`;
             }
@@ -1135,6 +1245,9 @@ jobs:
               ...(runAndroid
                 ? { androidApk: `${dl}/LocalMCP-${pv}-android.apk` }
                 : { ...(prevDl.androidApk ? { androidApk: prevDl.androidApk } : {}) }),
+              ...(runLinux
+                ? { linuxAppImage: `${dl}/LocalMCP-${pv}-linux-x64.AppImage`, linuxDeb: `${dl}/LocalMCP-${pv}-linux-x64.deb` }
+                : { ...(prevDl.linuxAppImage ? { linuxAppImage: prevDl.linuxAppImage } : {}), ...(prevDl.linuxDeb ? { linuxDeb: prevDl.linuxDeb } : {}) }),
               checksums: `${process.env.REPO_URL}/releases/download/preview/SHA256SUMS-preview.txt`,
               sha256: rollingShaMap,
             };
@@ -1147,6 +1260,7 @@ jobs:
               platformVersions: {
                 win: runWin ? pv : (prevPlatformVers.win || prevDefaultVer),
                 mac: runMac ? pv : (prevPlatformVers.mac || prevDefaultVer),
+                ...(runLinux ? { linux: pv } : (prevPlatformVers.linux ? { linux: prevPlatformVers.linux } : {})),
                 android: runAndroid ? pv : (prevPlatformVers.android || prevDefaultVer),
                 npm: runNpm ? pv : (prevPlatformVers.npm || prevDefaultVer),
               },

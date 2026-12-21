@@ -1,3 +1,4 @@
+import { skipOrFailPlaywright } from "./helpers/playwright-gate.js";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
@@ -385,8 +386,23 @@ async function startNodeInstance(t, { name, deviceId, secret, sessionId, initial
   });
   peerGateway.attach({ uiRouter });
 
+  let legacyConnectionInfo = false;
   const srv = http.createServer(async (req, res) => {
     const url = new URL(req.url || "/", "http://127.0.0.1");
+    if (url.pathname === "/health") {
+      res.writeHead(200, { "content-type": "application/json", "access-control-allow-origin": "*" });
+      res.end(JSON.stringify({ ok: true, deviceId: config.state.deviceId }));
+      return;
+    }
+    if (url.pathname === "/test/legacy-on" || url.pathname === "/test/legacy-off") {
+      legacyConnectionInfo = url.pathname.endsWith("legacy-on");
+      res.writeHead(204).end();
+      return;
+    }
+    if (legacyConnectionInfo && (url.pathname === "/api/peers/inbound/ui/connection-info" || url.pathname === "/api/ui/connection-info")) {
+      res.writeHead(404, { "content-type": "application/json" }).end('{"error":"Not Found"}');
+      return;
+    }
     if (peerGateway.handleInboundHttpRequest && (await peerGateway.handleInboundHttpRequest(req, res, url))) {
       return;
     }
@@ -441,6 +457,8 @@ async function startNodeInstance(t, { name, deviceId, secret, sessionId, initial
     origin,
     workspace,
     peerStore,
+    setLegacyConnectionInfo: (value) => { legacyConnectionInfo = Boolean(value); },
+    setPublicMcpUrl: (value) => { config.state.publicMcpUrl = String(value || ""); },
     pushedMessages,
     stop,
   };
@@ -510,6 +528,64 @@ test("Mobile Hub-and-Spoke transitive forwarding: single hub Bearer token lists,
     "x-localmcp-client": "mobile-app",
     authorization: `Bearer ${hubBearer}`,
   };
+
+  // A full peer invitation alone does not establish common ownership.
+  const infoUrl = `${nodeA.origin}/api/peers/${nodeB.deviceId}/ui/connection-info`;
+  const beforeTrust = await fetch(infoUrl, { headers: mobileHeaders });
+  assert.equal(beforeTrust.status, 403);
+  assert.equal((await beforeTrust.json()).code, "OWNER_DEVICE_NOT_CONFIRMED");
+  const confirm = await fetch(`${nodeB.origin}/api/peers/${nodeA.deviceId}`, {
+    method: "PATCH",
+    headers: { "x-secret-key": nodeB.secret, "content-type": "application/json" },
+    body: JSON.stringify({ ownerAccess: true }),
+  });
+  assert.equal(confirm.status, 200);
+  assert.equal((await confirm.json()).peer.ownerAccess, true);
+  const forwardedInfo = await fetch(infoUrl, { headers: mobileHeaders });
+  assert.equal(forwardedInfo.status, 200);
+  assert.match(forwardedInfo.headers.get("cache-control") || "", /no-store/);
+  const targetInfo = await forwardedInfo.json();
+  assert.equal(targetInfo.deviceId, nodeB.deviceId);
+  assert.equal(targetInfo.secretKey, nodeB.secret);
+  assert.equal(new URL(targetInfo.url).origin, nodeB.origin);
+
+  nodeB.setPublicMcpUrl("");
+  const noPublicTarget = await (await fetch(infoUrl, { headers: mobileHeaders })).json();
+  assert.equal(noPublicTarget.secretKey, nodeB.secret);
+  if (noPublicTarget.url) assert.notEqual(new URL(noPublicTarget.url).origin, nodeA.origin);
+  nodeB.setPublicMcpUrl(`${nodeB.origin}/mcp`);
+
+  nodeB.setLegacyConnectionInfo(true);
+  const oldTarget = await fetch(infoUrl, { headers: mobileHeaders });
+  assert.equal(oldTarget.status, 404);
+  assert.equal(oldTarget.headers.get("x-localmcp-peer-device"), nodeB.deviceId);
+  nodeB.setLegacyConnectionInfo(false);
+
+  const peerToken = nodeB.peerStore.getPeerCredentials(nodeA.deviceId).outboundToken;
+  const peerLogin = await fetch(`${nodeA.origin}/api/ui/login`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-localmcp-client": "mobile-app" },
+    body: JSON.stringify({ peerToken, peerDeviceId: nodeB.deviceId }),
+  });
+  assert.equal(peerLogin.status, 200);
+  const peerSession = (await peerLogin.json()).token;
+  const peerProxy = await fetch(infoUrl, { headers: { authorization: `Bearer ${peerSession}` } });
+  assert.equal(peerProxy.status, 403);
+
+  const downgrade = await fetch(`${nodeB.origin}/api/peers/${nodeA.deviceId}`, {
+    method: "PATCH",
+    headers: { "x-secret-key": nodeB.secret, "content-type": "application/json" },
+    body: JSON.stringify({ permission: "readonly" }),
+  });
+  assert.equal(downgrade.status, 200);
+  assert.equal((await downgrade.json()).peer.ownerAccess, false);
+  const restore = await fetch(`${nodeB.origin}/api/peers/${nodeA.deviceId}`, {
+    method: "PATCH",
+    headers: { "x-secret-key": nodeB.secret, "content-type": "application/json" },
+    body: JSON.stringify({ permission: "full" }),
+  });
+  assert.equal((await restore.json()).peer.ownerAccess, false);
+  assert.equal((await fetch(infoUrl, { headers: mobileHeaders })).status, 403);
 
   // 3. CORS preflight & GET /api/ui/peers discovers both Hub A and Remote B
   const peersPreflight = await fetch(`${nodeA.origin}/api/ui/peers`, {
@@ -686,7 +762,7 @@ test("Mobile Hub-and-Spoke transitive forwarding: single hub Bearer token lists,
 test("Android embedded shell Playwright E2E: single-hub login discovers remote peer, switches via Contacts without secondary pairing, sends message, and survives peer offline", async (t) => {
   const pyBin = resolvePythonPlaywrightBin();
   if (!pyBin) {
-    t.skip("Python playwright package is unavailable in this environment");
+    skipOrFailPlaywright(t, "Python playwright package is unavailable in this environment");
     return;
   }
 
@@ -737,6 +813,20 @@ test("Android embedded shell Playwright E2E: single-hub login discovers remote p
   const { token: hubToken } = await loginRes.json();
   assert.ok(hubToken);
 
+  const untrustedRequests = [];
+  async function startWrongHealth(body) {
+    const server = http.createServer((req, res) => {
+      untrustedRequests.push({ path: req.url, authorization: String(req.headers.authorization || "") });
+      res.writeHead(200, { "content-type": "application/json", "access-control-allow-origin": "*" });
+      res.end(JSON.stringify(body));
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    t.after(() => new Promise((resolve) => { server.closeAllConnections?.(); server.close(resolve); }));
+    return `http://127.0.0.1:${server.address().port}`;
+  }
+  const mismatchOrigin = await startWrongHealth({ ok: true, deviceId: "different-device" });
+  const missingOrigin = await startWrongHealth({ ok: true });
+
   const pyScript = `
 import json
 import os
@@ -749,6 +839,11 @@ hub_id = sys.argv[3]
 hub_token = sys.argv[4]
 remote_id = sys.argv[5]
 remote_sid = sys.argv[6]
+remote_secret = sys.argv[7]
+remote_origin = sys.argv[8]
+mismatch_origin = sys.argv[9]
+missing_origin = sys.argv[10]
+hub_secret = sys.argv[11]
 
 MIME_MAP = {
     ".html": "text/html; charset=utf-8",
@@ -774,6 +869,15 @@ with sync_playwright() as p:
         print("NO_BROWSER")
         sys.exit(0)
 
+    owner_ctx = browser.new_context(viewport={"width": 390, "height": 844})
+    owner_page = owner_ctx.new_page()
+    owner_page.on('dialog', lambda dialog: dialog.accept())
+    owner_page.goto(f"{remote_origin}/remote/chat?secret-key={remote_secret}", wait_until="domcontentloaded")
+    owner_page.wait_for_selector('#mobile-bottom-nav [data-mobile-tab="connect"]', timeout=15000)
+    owner_page.click('#mobile-bottom-nav [data-mobile-tab="connect"]')
+    owner_page.click('#device-switcher-trigger')
+    owner_page.wait_for_selector(f'#device-switcher-popover [data-action="peer-toggle-owner-access"][data-device-id="{hub_id}"]', timeout=10000)
+
     ctx = browser.new_context(viewport={"width": 390, "height": 844}, has_touch=True, is_mobile=True)
     try:
         ctx.grant_permissions(["local-network-access"])
@@ -791,21 +895,26 @@ with sync_playwright() as p:
     }
     ctx.add_init_script(f"""
         (() => {{
-            localStorage.setItem('lmcp_ui_lang', 'zh');
+            localStorage.setItem('lmcp_ui_lang', 'en');
             const hubRec = {json.dumps(hub_record)};
-            window.__bridgeEvents = {{ connectCalls: [], authExpiredCalls: [], selectCalls: [] }};
+            const wrongRecords = [
+                {{ deviceId: 'dev_mismatch', alias: 'Wrong Device', origin: {json.dumps(mismatch_origin)}, lanCandidates: [{json.dumps(mismatch_origin)}], token: 'sensitive-mismatch-token' }},
+                {{ deviceId: 'dev_missing', alias: 'Missing Device ID', origin: {json.dumps(missing_origin)}, lanCandidates: [{json.dumps(missing_origin)}], token: 'sensitive-missing-token' }},
+            ];
+            window.__bridgeEvents = {{ connectCalls: [], authExpiredCalls: [], selectCalls: [], copied: [] }};
             window.mcpMobile = {{
                 getPlatform: () => 'android',
                 getAppVersion: () => '0.2.10',
                 getAppVersionCode: () => 210,
                 getApiBaseUrl: () => hubRec.origin,
                 getAuthToken: () => hubRec.token,
-                listDevicesJson: () => JSON.stringify([hubRec]),
+                listDevicesJson: () => JSON.stringify([hubRec, ...wrongRecords]),
                 getActiveDeviceJson: () => JSON.stringify(hubRec),
                 selectDevice: (id, orig) => {{ window.__bridgeEvents.selectCalls.push([id, orig]); return false; }},
                 openConnectScreen: (reason) => {{ window.__bridgeEvents.connectCalls.push(String(reason || '')); }},
                 onAuthExpired: (reason) => {{ window.__bridgeEvents.authExpiredCalls.push(String(reason || '')); }},
                 onTokenRenewed: () => true,
+                writeClipboardText: (value) => {{ window.__bridgeEvents.copied.push(value); return true; }},
                 consumePendingRouteJson: () => '',
                 syncTheme: () => {{}},
                 hapticTick: () => {{}},
@@ -833,12 +942,16 @@ with sync_playwright() as p:
 
     page = ctx.new_page()
     errors = []
+    console_errors = []
+    expected_responses = []
     req_diag = []
     page.on("pageerror", lambda e: errors.append(f"pageerror: {e}"))
-    page.on("console", lambda m: errors.append(f"console: {m.text}") if m.type == "error" else None)
+    page.on("console", lambda m: console_errors.append({"text": m.text, "url": m.location.get("url", "")}) if m.type == "error" else None)
     page.on("request", lambda r: req_diag.append(f"REQ {r.method} {r.url}") if "/api/" in r.url or "assets" in r.url else None)
     page.on("requestfailed", lambda r: req_diag.append(f"FAIL {r.url}: {r.failure}"))
     page.on("response", lambda r: req_diag.append(f"RESP {r.status} {r.url}") if r.status >= 400 or "/api/" in r.url else None)
+    info_url = f"{hub_origin}/api/peers/{remote_id}/ui/connection-info"
+    page.on("response", lambda r: expected_responses.append(r.status) if r.url == info_url and r.status in (403, 404) else None)
 
     page.goto("https://appassets.androidplatform.net/remote/chat", wait_until="domcontentloaded")
     try:
@@ -851,22 +964,71 @@ with sync_playwright() as p:
     switcher_text = page.inner_text("#device-switcher-trigger")
     assert "Desktop-Hub-A" in switcher_text, f"Expected Hub A in switcher: {switcher_text}"
 
-    # 2. Open Contacts tab, see Remote B without secondary pairing, click Remote B
-    page.click('#mobile-bottom-nav [data-mobile-tab="contacts"]')
-    remote_btn_sel = f'[data-action="select-peer-device"][data-device-id="{remote_id}"]'
-    page.wait_for_selector(remote_btn_sel, timeout=5000)
-    page.click(remote_btn_sel)
-
-    # 3. Switching from Contacts jumps directly into Remote B's Messages tab & shows Remote B's session
+    # An unconfirmed peer shows the specific English explanation before its owner grants access.
+    page.click('#mobile-bottom-nav [data-mobile-tab="connect"]')
+    for wrong_origin in (mismatch_origin, missing_origin):
+        page.evaluate("""([id, origin]) => {
+          const original = window.mcpMobile.listDevicesJson;
+          if (!window.__originalListDevicesJson) window.__originalListDevicesJson = original;
+          window.mcpMobile.listDevicesJson = () => JSON.stringify(JSON.parse(window.__originalListDevicesJson()).map(
+            d => d.deviceId === id ? {...d, origin, publicUrl: '', lanCandidates: [origin]} : d));
+        }""", [hub_id, wrong_origin])
+        with page.expect_response(lambda response: response.url == wrong_origin + '/health', timeout=5000):
+            page.click(f'[data-action="connect-copy-device-key"][data-device-id="{hub_id}"]')
+        page.wait_for_function("() => document.body.textContent.includes('Device connection information is unavailable')")
+        assert page.evaluate("window.__bridgeEvents.copied.length") == 0, 'mismatched endpoint copied a key'
+    page.evaluate("() => window.mcpMobile.listDevicesJson = window.__originalListDevicesJson")
+    page.click('#device-switcher-trigger')
+    page.click(f'#device-switcher-popover .device-switcher-option[data-action="select-peer-device"][data-device-id="{remote_id}"]')
     page.wait_for_selector(f'.session-item[data-session-key="{remote_sid}"]', timeout=10000)
     page.click('#mobile-bottom-nav [data-mobile-tab="connect"]')
-    page.wait_for_selector(f'[data-tab-panel="connect"] [data-action="select-peer-device"][data-device-id="{remote_id}"]', timeout=5000)
-    assert not page.locator('#device-switcher-trigger').is_visible(), 'Connect must not show the duplicate device bar'
+    page.click(f'[data-action="connect-copy-device-key"][data-device-id="{remote_id}"]')
+    page.wait_for_function("() => document.body.textContent.includes('Confirm your device on the target first')")
+    assert page.evaluate("window.__bridgeEvents.copied.length") == 0, 'unconfirmed target copied a key'
+    owner_page.click(f'#device-switcher-popover [data-action="peer-toggle-owner-access"][data-device-id="{hub_id}"]')
+    owner_page.click('#device-switcher-trigger')
+    owner_page.wait_for_selector(f'#device-switcher-popover [data-action="peer-toggle-owner-access"][data-device-id="{hub_id}"][data-enabled="1"]', timeout=10000)
+    owner_ctx.close()
+
+    # Contacts contains no duplicate device switcher.
+    page.click('#mobile-bottom-nav [data-mobile-tab="contacts"]')
+    assert page.locator('[data-tab-panel="contacts"] [data-action="select-peer-device"]').count() == 0
+    assert page.locator('#device-switcher-trigger').is_visible()
+
+    page.click('#mobile-bottom-nav [data-mobile-tab="connect"]')
+    page.request.post(remote_origin + '/test/legacy-on')
+    page.click(f'[data-action="connect-copy-device-key"][data-device-id="{remote_id}"]')
+    page.wait_for_function("() => document.body.textContent.includes('Update the target device first')")
+    assert page.evaluate("window.__bridgeEvents.copied.length") == 0, 'legacy target copied incorrect information'
+    page.request.post(remote_origin + '/test/legacy-off')
+    wrong_info_hits = []
+    def wrong_info(route):
+        wrong_info_hits.append(route.request.url)
+        route.fulfill(status=200, content_type='application/json', body=json.dumps({"deviceId": hub_id, "secretKey": "wrong-key", "url": hub_origin}))
+    page.route(info_url, wrong_info)
+    with page.expect_response(info_url):
+        page.click(f'[data-action="connect-copy-device-key"][data-device-id="{remote_id}"]')
+    page.wait_for_function("() => document.body.textContent.includes('Device connection information is unavailable')")
+    assert len(wrong_info_hits) == 1 and page.evaluate("window.__bridgeEvents.copied.length") == 0, 'wrong target identity copied a key'
+    page.unroute(info_url, wrong_info)
+    page.click(f'[data-action="connect-copy-device-key"][data-device-id="{remote_id}"]')
+    page.wait_for_function("() => window.__bridgeEvents.copied.length === 1")
+    page.click(f'[data-action="connect-copy-device-url"][data-device-id="{remote_id}"]')
+    page.wait_for_function("() => window.__bridgeEvents.copied.length === 2")
+    values = page.evaluate("window.__bridgeEvents.copied")
+    assert values[0] == remote_secret and values[1].startswith(remote_origin + '/mcp?'), 'wrong peer connection details'
+    assert page.locator('#device-switcher-trigger').is_visible(), 'Connect must retain the top switcher'
     assert page.locator(f'[data-tab-panel="connect"] [data-action="connect-remove-saved-device"][data-device-id="{hub_id}"]').count() == 0, 'Current native hub must not be removable'
-    page.click(f'[data-tab-panel="connect"] .mobile-contact-main-btn[data-action="connect-switch-saved-device"][data-device-id="{hub_id}"]')
+    page.click('#device-switcher-trigger')
+    assert page.locator(f'#device-switcher-popover [data-action="connect-remove-saved-device"][data-device-id="{hub_id}"]').count() == 0, 'Native hub must not be removable after switching to a peer'
+    page.click(f'#device-switcher-popover .device-switcher-option[data-action="connect-switch-saved-device"][data-device-id="{hub_id}"]')
     page.wait_for_function("() => document.querySelector('#device-switcher-trigger')?.textContent.includes('Desktop-Hub-A')", timeout=10000)
     page.click('#mobile-bottom-nav [data-mobile-tab="connect"]')
-    page.click(f'[data-tab-panel="connect"] [data-action="select-peer-device"][data-device-id="{remote_id}"]')
+    page.click(f'[data-action="connect-copy-device-key"][data-device-id="{hub_id}"]')
+    page.wait_for_function("() => window.__bridgeEvents.copied.length === 3")
+    assert page.evaluate("window.__bridgeEvents.copied[2]") == hub_secret, 'matching saved device did not copy its own key'
+    page.click('#device-switcher-trigger')
+    page.click(f'#device-switcher-popover .device-switcher-option[data-action="select-peer-device"][data-device-id="{remote_id}"]')
     page.wait_for_selector(f'.session-item[data-session-key="{remote_sid}"]', timeout=10000)
     page.click(f'.session-item[data-session-key="{remote_sid}"]')
     page.wait_for_selector('#timeline-region .turn-assistant', timeout=10000)
@@ -883,7 +1045,16 @@ with sync_playwright() as p:
     bridge_events = page.evaluate("() => window.__bridgeEvents")
     assert len(bridge_events["connectCalls"]) == 0, f"Unexpected openConnectScreen calls: {bridge_events}"
     assert len(bridge_events["authExpiredCalls"]) == 0, f"Unexpected onAuthExpired calls: {bridge_events}"
-    assert not errors, f"Console/page errors during active forwarding: {errors}"
+    assert expected_responses == [403, 404], f"Unexpected connection-info failures: {expected_responses}"
+    allowed_console = {403: 1, 404: 1}
+    unexpected = list(errors)
+    for event in console_errors:
+        code = next((value for value in (403, 404) if f'status of {value}' in event['text']), None)
+        if event['url'] == info_url and code and allowed_console[code] > 0:
+            allowed_console[code] -= 1
+        else:
+            unexpected.append(f"console: {event}")
+    assert not unexpected, f"Console/page errors during active forwarding: {unexpected}"
     print("ANDROID_HUB_FORWARDING_STAGE1_OK")
     browser.close()
 `;
@@ -897,13 +1068,21 @@ with sync_playwright() as p:
     hubToken,
     nodeB.deviceId,
     `codex:${sidB}`,
+    nodeB.secret,
+    nodeB.origin,
+    mismatchOrigin,
+    missingOrigin,
+    nodeA.secret,
   ]);
   if (String(pyRes.stdout || "").includes("NO_BROWSER")) {
-    t.skip("No Chromium/Edge/Chrome browser binary available for Playwright");
+    skipOrFailPlaywright(t, "No Chromium/Edge/Chrome browser binary available for Playwright");
     return;
   }
   assert.equal(pyRes.status, 0, `Android Hub forwarding Playwright E2E failed:\nSTDOUT:\n${pyRes.stdout}\nSTDERR:\n${pyRes.stderr}`);
   assert.match(pyRes.stdout, /ANDROID_HUB_FORWARDING_STAGE1_OK/);
+  assert.ok(untrustedRequests.filter((entry) => entry.path === "/health").length >= 2);
+  assert.ok(untrustedRequests.every((entry) => !entry.authorization), "Bearer token was sent to a mismatched or unidentified device");
+  assert.ok(untrustedRequests.every((entry) => entry.path === "/health"), "Mismatched or unidentified device received a connection-info request");
   assert.equal(nodeB.pushedMessages.some((m) => m.message.includes("Hello Mac-Worker-B from Android Hub!")), true);
 
   // Stage 2: Stop Node B and verify switching to offline Node B shows offline banner cleanly without kicking mobile login
@@ -1002,8 +1181,8 @@ with sync_playwright() as p:
     page.wait_for_selector("#device-switcher-trigger", timeout=10000)
 
     page.click("#device-switcher-trigger")
-    page.wait_for_selector(f'#device-switcher-popover [data-device-id="{remote_id}"]', timeout=5000)
-    page.click(f'#device-switcher-popover [data-device-id="{remote_id}"]')
+    page.wait_for_selector(f'#device-switcher-popover .device-switcher-option[data-device-id="{remote_id}"]', timeout=5000)
+    page.click(f'#device-switcher-popover .device-switcher-option[data-device-id="{remote_id}"]')
 
     page.wait_for_selector("#peer-status-banner-slot .peer-status-banner", timeout=10000)
     banner_txt = page.inner_text("#peer-status-banner-slot")

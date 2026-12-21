@@ -42,6 +42,7 @@ const ECO_CACHE_TTL_MS = 60_000;
 const BG_SYNC_MIN_GAP_MS = 4_000;
 const PROBE_REUSE_BG_MS = 60_000;
 const WAL_CHECKPOINT_INTERVAL_MS = 10 * 60_000;
+export const DOUBAO_CLI_REFRESH_TTL_MS = 30 * 60 * 1000;
 const SNAPSHOT_WORKER_URL = new URL("./snapshot-worker.js", import.meta.url);
 
 function pickSerializableEnv(env) {
@@ -74,6 +75,7 @@ export function createSnapshotStore({
   scheduleTaskInspectReconcile,
   applyLiveStatusOverlay = null,
   isClosed,
+  now = () => Date.now(),
 }) {
   let snapshotCache = null;
   let projectsCache = null;
@@ -86,6 +88,8 @@ export function createSnapshotStore({
   let lastBgSyncFinishedAt = 0;
   let lastProbesAt = 0;
   let lastWalMaintenanceAt = 0;
+  let lastDoubaoCliRefreshAt = 0;
+  let doubaoCliRefreshInflight = false;
 
   function resolveDisabledSpec() {
     const disabledList = (Array.isArray(config.state.disabledSessionEngines) ? config.state.disabledSessionEngines : [])
@@ -155,8 +159,117 @@ export function createSnapshotStore({
           s.source === "workbuddy_sqlite" ||
           s.source === "cursor_sqlite" ||
           s.source === "cursor_transcript" ||
+          s.source === "doubao_cli" ||
+          s.extra?.source === "doubao_cli" ||
           Number(s.totalTurns || 0) > 0)
     );
+  }
+
+  function getDoubaoProviderSessions(disabledSet) {
+    if (disabledSet?.has("doubao")) return [];
+    let raw = [];
+    try {
+      raw = agentHub?.providers?.get?.("doubao")?.listSessions?.() || [];
+    } catch {
+      raw = [];
+    }
+    if (!Array.isArray(raw) || raw.length === 0) return [];
+    const out = [];
+    const seen = new Set();
+    for (const item of raw) {
+      if (!item || typeof item !== "object") continue;
+      const sid = String(item.sessionId || "").trim();
+      if (!sid || seen.has(sid)) continue;
+      const eng = String(item.engine || "doubao").toLowerCase();
+      if (disabledSet?.has(eng)) continue;
+      seen.add(sid);
+      const source = item.source || item.extra?.source || (!item.sourcePath && item.transport !== "acp" ? "doubao_cli" : undefined);
+      out.push({
+        ...item,
+        engine: eng,
+        sessionId: sid,
+        id: item.id || `${eng}:${sid}`,
+        ...(source ? { source } : {}),
+      });
+    }
+    return out;
+  }
+
+  function mergeDoubaoProviderBucket(engineBuckets, disabledSet) {
+    if (disabledSet?.has("doubao")) return engineBuckets;
+    const providerList = getDoubaoProviderSessions(disabledSet);
+    if (providerList.length === 0) return engineBuckets;
+    const buckets = engineBuckets.map(([eng, list]) => [eng, Array.isArray(list) ? [...list] : []]);
+    let doubaoEntry = buckets.find(([eng]) => eng === "doubao");
+    if (!doubaoEntry) {
+      doubaoEntry = ["doubao", []];
+      buckets.push(doubaoEntry);
+    }
+    const bySid = new Map();
+    for (const s of doubaoEntry[1]) {
+      if (s?.sessionId) bySid.set(String(s.sessionId), s);
+    }
+    for (const cliItem of providerList) {
+      const prev = bySid.get(cliItem.sessionId);
+      if (prev) {
+        const useCliTitle =
+          cliItem.title && (!isFallbackSessionTitle(cliItem.title) || !prev.title || isFallbackSessionTitle(prev.title));
+        const merged = {
+          ...prev,
+          title: useCliTitle ? cliItem.title : prev.title,
+          preview: cliItem.preview || prev.preview || "",
+          cwd: prev.cwd || cliItem.cwd || "",
+          mtimeMs: Math.max(Number(prev.mtimeMs || 0), Number(cliItem.mtimeMs || 0)),
+          updatedAt:
+            Number(cliItem.mtimeMs || 0) > Number(prev.mtimeMs || 0)
+              ? cliItem.updatedAt || new Date(cliItem.mtimeMs).toISOString()
+              : prev.updatedAt,
+          source: prev.source || cliItem.source || (!prev.sourcePath ? "doubao_cli" : undefined),
+        };
+        bySid.set(cliItem.sessionId, merged);
+      } else {
+        bySid.set(cliItem.sessionId, cliItem);
+      }
+    }
+    doubaoEntry[1] = Array.from(bySid.values())
+      .sort((a, b) => (b.mtimeMs || 0) - (a.mtimeMs || 0))
+      .slice(0, MAX_SESSIONS_PER_ENGINE);
+    return buckets;
+  }
+
+  function maybeTriggerDoubaoCliRefresh({ force = false, disabledSet = null } = {}) {
+    if (isClosed() || disabledSet?.has("doubao")) return false;
+    const doubaoProvider = agentHub?.providers?.get?.("doubao");
+    if (typeof doubaoProvider?.refreshProbe !== "function") return false;
+    if (doubaoCliRefreshInflight) return false;
+    const nowMs = now();
+    const shouldRun = Boolean(
+      force || lastDoubaoCliRefreshAt === 0 || nowMs - lastDoubaoCliRefreshAt >= DOUBAO_CLI_REFRESH_TTL_MS
+    );
+    if (!shouldRun) return false;
+    doubaoCliRefreshInflight = true;
+    lastDoubaoCliRefreshAt = nowMs;
+    void Promise.resolve(doubaoProvider.refreshProbe({ force: Boolean(force) }))
+      .then(() => {
+        if (isClosed()) return;
+        const refreshed = doubaoProvider.listSessions?.() || [];
+        if (!Array.isArray(refreshed) || refreshed.length === 0) return;
+        if (uiDb) {
+          scheduleBackgroundSync({ immediate: true });
+        } else {
+          snapshotCache = null;
+          events?.emit?.("change", {
+            type: "sessions_updated",
+            source: "doubao_cli_refresh",
+            time: new Date().toISOString(),
+          });
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        doubaoCliRefreshInflight = false;
+      });
+    return true;
   }
 
   function pruneEmptyVirtualShells(byKey) {
@@ -372,12 +485,13 @@ export function createSnapshotStore({
     projectsOverride = null,
     forceProjects = false,
   }) {
-    const truncatedEngines = engineBuckets
+    const mergedBuckets = mergeDoubaoProviderBucket(engineBuckets, disabledSet);
+    const truncatedEngines = mergedBuckets
       .filter(([, list]) => list.length >= MAX_SESSIONS_PER_ENGINE)
       .map(([eng]) => eng);
 
     const rawList = [
-      ...engineBuckets.flatMap(([, list]) => list),
+      ...mergedBuckets.flatMap(([, list]) => list),
       ...(agentHub.acpManager?.listKnownSessions?.() || [])
         .filter((s) => !disabledSet.has(String(s.engine || "").toLowerCase()))
         .map((s) => ({ ...s, status: normalizeKnownAcpSessionStatus(s.status) })),
@@ -837,7 +951,8 @@ export function createSnapshotStore({
 
   function getSnapshot({ force = false } = {}) {
     const { disabledSig, disabledSet } = resolveDisabledSpec();
-    const now = Date.now();
+    maybeTriggerDoubaoCliRefresh({ force, disabledSet });
+    const nowMs = now();
 
     if (!force && snapshotCache && snapshotCache.disabledSig === disabledSig) {
       if (followUpQueues.size > 0 || hadActiveFollowUpQueues) {
@@ -847,7 +962,7 @@ export function createSnapshotStore({
         hadActiveFollowUpQueues = followUpQueues.size > 0;
       }
       const ttl = uiDb ? SNAPSHOT_FRESH_TTL_MS : SNAPSHOT_INMEM_TTL_MS;
-      const isFresh = !snapshotCache.stale && now - snapshotCache.at < ttl;
+      const isFresh = !snapshotCache.stale && nowMs - snapshotCache.at < ttl;
       if (isFresh) {
         return snapshotCache;
       }
@@ -899,6 +1014,24 @@ export function createSnapshotStore({
             if (ksStatus !== "waiting") cur.pendingPermission = null;
           } else {
             byKey.set(ks.id, { ...ks, status: ksStatus });
+          }
+        }
+      }
+      const doubaoCliList = getDoubaoProviderSessions(disabledSet);
+      if (doubaoCliList.length > 0) {
+        attachReplyCapabilities(doubaoCliList, probeMap, registered);
+        for (const ds of doubaoCliList) {
+          if (!ds?.id) continue;
+          const cur = byKey.get(ds.id);
+          if (!cur) {
+            byKey.set(ds.id, ds);
+          } else {
+            if ((!cur.title || isFallbackSessionTitle(cur.title)) && ds.title && !isFallbackSessionTitle(ds.title)) {
+              cur.title = ds.title;
+            }
+            if (!cur.cwd && ds.cwd) cur.cwd = ds.cwd;
+            if (!cur.preview && ds.preview) cur.preview = ds.preview;
+            if (!cur.source && ds.source) cur.source = ds.source;
           }
         }
       }

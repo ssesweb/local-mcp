@@ -87,6 +87,7 @@ export function parseDoubaoSessionListJson(rawInput) {
         preview: summarizeTitle(titleRaw, ""),
         canReply: true,
         canStop: false,
+        extra: { source: "doubao_cli" },
       })
     );
   }
@@ -154,6 +155,7 @@ export function parseDoubaoExportJson(rawInput, existingMeta = null) {
     canReply: true,
     canStop: false,
     timeline: foldTimelineItems(rawItems, { maxItems: 0, sessionStatus: existingMeta?.status || "ready", cwd }),
+    ...(existingMeta?.source ? { extra: { source: existingMeta.source } } : {}),
   });
 }
 
@@ -321,6 +323,7 @@ export function loadDoubaoSessionDetail(
   if (hit) {
     return {
       ...hit,
+      ...(existingMeta?.source && !hit.source ? { source: existingMeta.source } : {}),
       ...(existingMeta?.title ? { title: existingMeta.title } : {}),
       ...(existingMeta?.timeline ? { timeline: existingMeta.timeline } : {}),
     };

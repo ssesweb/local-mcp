@@ -16,6 +16,7 @@ import {
   sanitizeSessionForShare,
 } from "../../src/core/share-store.js";
 import { createUiRouter } from "../../src/ui/api.js";
+import { createBotStore } from "../../src/bots/store.js";
 
 function makeTempDir(prefix = "lmcp-share-test-") {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -112,6 +113,21 @@ test("createRuntimeConfig defaults ALLOW_PUBLIC_SHARE to true and hot-reloads to
   fs.writeFileSync(envFile, "SECRET_KEY=abcdef123456\nALLOW_PUBLIC_SHARE=1\n", "utf8");
   assert.equal(cfg.reload({ force: true }), true);
   assert.equal(cfg.state.allowPublicShare, true);
+});
+
+test("shared conversation redacts known link credentials in titles and code while preserving ordinary links", async (t) => {
+  const tmp = makeTempDir("lmcp-share-credentials-");
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const config = makeStubConfig(tmp);
+  const text = "https://host.example/mcp?peer-token=peer-secret-456&client=ok\nhttps%3A%2F%2Fhost.example%2Fmcp%3Fsecret-key%3Dencoded-secret-123%26client%3Dok\n```\n" + config.state.secretKey + "\n```\nhttps://example.com/?page=42";
+  const result = await sanitizeSessionForShare({
+    config,
+    detail: { title: `Account ${config.state.secretKey}`, timeline: [{ kind: "assistant", text }] },
+  });
+  const json = JSON.stringify(result);
+  for (const secret of ["peer-secret-456", "encoded-secret-123", config.state.secretKey]) assert.equal(json.includes(secret), false);
+  assert.ok(json.includes("https://example.com/?page=42"));
+  assert.ok(text.includes("peer-secret-456"));
 });
 
 test("sanitizeSessionForShare redacts commands/stdout/paths, blocks .env, and enforces total 10 MB snapshot budget", async (t) => {
@@ -392,7 +408,7 @@ test("HTTP public share routes enforce hard switch, read-only isolation, downloa
     version: "v1",
     status: "ready",
     timeline: [
-      { kind: "user", text: "Build demo" },
+      { kind: "user", text: `Build demo: https://host.example/mcp?secret-key=${cfg.state.secretKey}&client=example` },
       {
         kind: "process_group",
         count: 1,
@@ -411,7 +427,7 @@ test("HTTP public share routes enforce hard switch, read-only isolation, downloa
       },
       {
         kind: "assistant",
-        text: `Artifacts: [hello.js](${pathToFileURL(codeFile).href}#L1) and [preview.html](${pathToFileURL(htmlFile).href})`,
+        text: `Artifacts: [hello.js](${pathToFileURL(codeFile).href}#L1) and [preview.html](${pathToFileURL(htmlFile).href})\n[Peer](https://host.example/mcp?peer-token=peer-secret-456&client=demo)\n\`\`\`\nhttps://host.example/mcp?secret-key=old-secret-789\n\`\`\``,
       },
     ],
   };
@@ -478,7 +494,21 @@ test("HTTP public share routes enforce hard switch, read-only isolation, downloa
   const apiJson = await apiRes.json();
   assert.equal(apiJson.ok, true);
   assert.equal(JSON.stringify(apiJson).includes("XYZ999"), false);
+  for (const secret of [cfg.state.secretKey, "peer-secret-456", "old-secret-789"]) {
+    assert.equal(JSON.stringify(apiJson).includes(secret), false);
+  }
+  assert.match(JSON.stringify(apiJson), /REDACTED/);
+  assert.match(fakeSession.timeline[0].text, new RegExp(cfg.state.secretKey));
   assert.equal(apiJson.share.artifacts.length, 2);
+
+  // Older stored snapshots are sanitized at read time without rewriting them.
+  const snapshotPath = path.join(tmp, "shares", created.share.shareId, "snapshot.json");
+  const oldSnapshot = JSON.parse(fs.readFileSync(snapshotPath, "utf8"));
+  oldSnapshot.timeline[0].text = "https://host.example/mcp?peer-token=legacy-secret-123&client=demo";
+  fs.writeFileSync(snapshotPath, JSON.stringify(oldSnapshot), "utf8");
+  const oldShare = await (await fetch(`${base}/api/share/${shareToken}`)).text();
+  assert.equal(oldShare.includes("legacy-secret-123"), false);
+  assert.ok(fs.readFileSync(snapshotPath, "utf8").includes("legacy-secret-123"));
 
   // 3. Anonymous colleague CANNOT mutate share or call /api/ui/*
   const postShare = await fetch(`${base}/api/share/${shareToken}`, { method: "POST" });
@@ -519,6 +549,9 @@ test("HTTP public share routes enforce hard switch, read-only isolation, downloa
   assert.equal(exportRes.status, 200);
   const exportHtml = await exportRes.text();
   assert.equal(exportHtml.includes("XYZ999"), false);
+  for (const secret of [cfg.state.secretKey, "peer-secret-456", "old-secret-789", "legacy-secret-123"]) {
+    assert.equal(exportHtml.includes(secret), false);
+  }
   assert.equal(exportHtml.includes("export const x = 42"), true);
 
   // 6. Flipping desktop hard switch OFF immediately cuts off all share pages & APIs
@@ -548,6 +581,66 @@ test("HTTP public share routes enforce hard switch, read-only isolation, downloa
   assert.equal(revokeRes.status, 200);
   assert.equal((await fetch(`${base}/s/${shareToken}`)).status, 404);
   assert.equal((await fetch(`${base}/api/share/${shareToken}`)).status, 404);
+
+  // A share created before a Bot binds must stop exposing its history, including
+  // snapshots, artifacts and old segments after a handoff or Bot deletion.
+  const makeShare = async (mode) => (await (await fetch(`${base}/api/ui/shares`, {
+    method: "POST", headers: { "content-type": "application/json", "x-secret-key": cfg.state.secretKey },
+    body: JSON.stringify({ sessionId: "codex:demo", mode, ttlKey: "7d" }),
+  })).json()).share;
+  const live = await makeShare("live");
+  const snapshot = await makeShare("snapshot");
+  assert.ok(live?.token && snapshot?.token);
+  const bots = createBotStore({ dataDir: path.join(tmp, ".local-mcp"), deviceId: cfg.state.deviceId });
+  bots.create({ botId: "private-bot", name: "Private" });
+  const pendingPrivacy = bots.beginPrivateMemory("private-bot");
+  const secondPendingPrivacy = bots.beginPrivateMemory("private-bot");
+  assert.equal((await fetch(`${base}/api/share/${live.token}`)).status, 404);
+  const blockedCreate = await fetch(`${base}/api/ui/shares`, { method: "POST", headers: { "content-type": "application/json", "x-secret-key": cfg.state.secretKey }, body: JSON.stringify({ sessionId: "codex:demo" }) });
+  assert.equal(blockedCreate.status, 409);
+  assert.equal((await blockedCreate.json()).code, "BOT_PRIVACY_PENDING");
+  const shareList = await (await fetch(`${base}/api/ui/shares`, { headers: { "x-secret-key": cfg.state.secretKey } })).json();
+  assert.equal(shareList.publicSharingBlocked, true);
+  assert.equal(shareList.recoveryPath, "/api/ui/bots/privacy");
+  const blockedRefresh = await fetch(`${base}/api/ui/shares/refresh`, { method: "POST", headers: { "content-type": "application/json", "x-secret-key": cfg.state.secretKey }, body: JSON.stringify({ shareId: snapshot.shareId, refreshSnapshot: false }) });
+  assert.equal(blockedRefresh.status, 409);
+  assert.equal((await blockedRefresh.json()).code, "BOT_PRIVACY_PENDING");
+  const blockedExport = await fetch(`${base}/api/ui/shares/export?shareId=${snapshot.shareId}`, { headers: { "x-secret-key": cfg.state.secretKey } });
+  assert.equal(blockedExport.status, 409);
+  assert.equal((await blockedExport.json()).code, "BOT_PRIVACY_PENDING");
+  const privacy = await (await fetch(`${base}/api/ui/bots/privacy`, { headers: { "x-secret-key": cfg.state.secretKey } })).json();
+  assert.equal(privacy.publicSharingBlocked, true);
+  assert.equal(privacy.pending.length, 2);
+  const oldDetail = uiRouter.sessionCtl.getSessionDetail;
+  uiRouter.sessionCtl.resolveSessionTarget = (sid) => sid === "codex:distillation" ? { session: { engine: "codex", sessionId: "distillation" } } : null;
+  let marker = "wrong marker";
+  uiRouter.sessionCtl.getSessionDetail = (sid) => sid === "codex:distillation" ? { session: { timeline: [{ kind: "user", text: marker }] } } : oldDetail(sid);
+  const recover = () => fetch(`${base}/api/ui/bots/privacy/recover`, { method: "POST", headers: { "content-type": "application/json", "x-secret-key": cfg.state.secretKey }, body: JSON.stringify({ pendingId: pendingPrivacy, sessionKey: "codex:distillation" }) });
+  assert.equal((await recover()).status, 400);
+  marker = `[Bot MEMORY JOB ${pendingPrivacy}]`;
+  assert.equal((await recover()).status, 200);
+  assert.equal(bots.isPrivateSession("codex:distillation"), true);
+  assert.equal((await fetch(`${base}/api/share/${live.token}`)).status, 404);
+  bots.recordPrivateSession("private-bot", "codex", "distillation-second", secondPendingPrivacy);
+  assert.equal((await fetch(`${base}/api/share/${live.token}`)).status, 200);
+  bots.switchPointer("private-bot", { deviceId: cfg.state.deviceId, engine: "codex", sessionId: "old" }, 0);
+  bots.switchPointer("private-bot", { deviceId: cfg.state.deviceId, engine: "codex", sessionId: "next" }, 1);
+  bots.close();
+  uiRouter.sessionCtl.sessionChains.getChainForSession = () => ({ allSessionKeys: ["codex:old", "codex:demo"] });
+  fs.rmSync(path.join(tmp, ".local-mcp", "bots", "private-bot"), { recursive: true });
+  for (const item of [live, snapshot]) {
+    assert.equal((await fetch(`${base}/api/share/${item.token}`)).status, 404);
+    assert.equal((await fetch(`${base}/api/share/${item.token}/artifact/a1`)).status, 404);
+    assert.equal((await fetch(`${base}/api/ui/shares/export?shareId=${item.shareId}`, { headers: { "x-secret-key": cfg.state.secretKey } })).status, 404);
+  }
+  const blocked = await fetch(`${base}/api/ui/shares`, {
+    method: "POST", headers: { "content-type": "application/json", "x-secret-key": cfg.state.secretKey },
+    body: JSON.stringify({ sessionId: "codex:demo", mode: "snapshot" }),
+  });
+  assert.equal(blocked.status, 400);
+  uiRouter.sessionCtl.sessionChains.getChainForSession = () => null;
+  fakeSession.timeline.unshift({ kind: "user", text: "[Bot SOUL]\nprivate rule" });
+  assert.equal((await fetch(`${base}/api/share/${live.token}`)).status, 404);
 });
 
 test("offline share HTML auto-collapses long user messages while keeping short ones expanded", async () => {

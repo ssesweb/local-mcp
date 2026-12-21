@@ -1,3 +1,4 @@
+import { skipOrFailPlaywright } from "./helpers/playwright-gate.js";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -389,7 +390,7 @@ test("9-locale copy, catalogs, skill packs, SSR pages, Android resources, and no
 test("Playwright DOM overflow and font/control clipping audit across all 9 languages on Desktop, Web, Mobile, and SSR", async (t) => {
   const pyBin = resolvePythonPlaywrightBin();
   if (!pyBin) {
-    t.skip("Python Playwright not available");
+    skipOrFailPlaywright(t, "Python Playwright not available");
     return;
   }
 
@@ -723,7 +724,7 @@ async def run_all():
                     for route_name, url in (("auth", f"{web_origin}/"), ("join", f"{web_origin}/join"), ("404", f"{web_origin}/missing-route-check")):
                         await page_anon.goto(url, wait_until="load")
                         await page_anon.wait_for_selector("#js-lang-select", timeout=10000)
-                        for loc in long_locales + ["ko", "zh-Hant"]:
+                        for loc in long_locales + ["en", "ko", "zh-Hant"]:
                             await page_anon.select_option("#js-lang-select", loc)
                             await page_anon.wait_for_timeout(25)
                             await check_overflow_and_fonts(page_anon, f"ssr-{route_name}-{loc}-{vp_w}x{vp_h}")
@@ -739,7 +740,7 @@ async def run_all():
                     page.on("pageerror", lambda e: errors.append(f"portal-{vp_w}: {e}"))
                     await page.goto(web_origin + "/", wait_until="load")
                     await page.wait_for_selector("#js-lang-select", timeout=10000)
-                    for loc in long_locales + ["ko", "zh-Hant"]:
+                    for loc in long_locales + ["en", "ko", "zh-Hant"]:
                         await page.select_option("#js-lang-select", loc)
                         await page.wait_for_timeout(25)
                         await check_overflow_and_fonts(page, f"ssr-portal-{loc}-{vp_w}x{vp_h}")
@@ -854,7 +855,7 @@ async def run_all():
                 ctx_mob = await browser.new_context(viewport={"width": 390, "height": 844})
                 try:
                     page_mob = await ctx_mob.new_page()
-                    for loc in long_locales + ["ko", "zh-Hant"]:
+                    for loc in long_locales + ["en", "ko", "zh-Hant"]:
                         await page_mob.add_init_script(f"try{{localStorage.setItem('lmcp_ui_lang', '{loc}');}}catch{{}}")
                         await page_mob.goto(f"{web_origin}/connect.html", wait_until="domcontentloaded")
                         await page_mob.wait_for_timeout(50)
@@ -878,18 +879,18 @@ async def run_all():
 
         tasks = []
         for vp_w, vp_h in ((1280, 800), (960, 700)):
-            check_list = locales if (vp_w == 1280) else long_locales
+            check_list = locales if (vp_w == 1280) else long_locales + ["en"]
             for loc in check_list:
                 tasks.append(audit_desktop(vp_w, vp_h, loc))
         for vp_w, vp_h in ((1280, 800), (390, 844)):
             tasks.append(audit_ssr_anon(vp_w, vp_h))
             tasks.append(audit_ssr_portal(vp_w, vp_h))
-        for loc in long_locales + ["ko", "zh-Hant"]:
+        for loc in long_locales + ["en", "ko", "zh-Hant"]:
             tasks.append(audit_cockpit_mobile(loc))
             tasks.append(audit_cockpit_desktop(loc))
         tasks.append(audit_android_download())
         tasks.append(audit_android_connect())
-        for loc in ("de", "fr"):
+        for loc in ("de", "fr", "en"):
             tasks.append(audit_cockpit_960(loc))
 
         await asyncio.gather(*tasks)
@@ -905,7 +906,7 @@ asyncio.run(run_all())
   writeFileSync(pyFile, pyScript, "utf8");
   const run = await runPythonAsync(pyBin, [pyFile, desktopOrigin, webOrigin, sessionUrl, cookiePair], 150000);
   if (run.stdout.includes("NO_BROWSER")) {
-    t.skip("No Chromium/Edge/Chrome browser binary available for Playwright");
+    skipOrFailPlaywright(t, "No Chromium/Edge/Chrome browser binary available for Playwright");
     return;
   }
   assert.equal(run.status, 0, `i18n Playwright audit failed (exit=${run.status}):\nSTDOUT:\n${run.stdout}\nSTDERR:\n${run.stderr}`);

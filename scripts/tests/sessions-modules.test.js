@@ -58,7 +58,9 @@ import {
   scanCursorSessions,
 } from "../../src/ui/sessions/cursor.js";
 import { parseAntigravityEntries } from "../../src/ui/sessions/antigravity.js";
-import { resolveSessionTaskCalibration } from "../../src/ui/sessions/controller-helpers.js";
+import { hasCleanExitInTaskLog, resolveSessionTaskCalibration } from "../../src/ui/sessions/controller-helpers.js";
+import { parseDoubaoExportJson, parseDoubaoSessionListJson } from "../../src/ui/sessions/doubao.js";
+import { createSnapshotStore, DOUBAO_CLI_REFRESH_TTL_MS } from "../../src/ui/sessions/snapshot-store.js";
 import { createAgentHub, normalizeEngineName, parseEngineSessionTarget } from "../../src/agents/hub.js";
 import { matchDesktopWindow } from "../../src/agents/cua-push.js";
 import { createDesktopIdeAdapter } from "../../src/agents/providers.js";
@@ -410,6 +412,7 @@ test("createSessionController lists sessions, loads details with version caching
   );
 
   const taskMap = new Map();
+  let pushedOptions = null;
   const agentHub = {
     events: new EventEmitter(),
     providers: new Map([
@@ -422,6 +425,7 @@ test("createSessionController lists sessions, loads details with version caching
       ],
     ]),
     probeEngines: () => [{ engine: "gemini", installed: true, available: true, supportsPush: true, foregroundPush: false, queueSupported: false }],
+    pushTask: async (_provider, _task, options) => { pushedOptions = options; return { delivered: true, transport: "gemini_cli" }; },
     store: {
       baseDir: path.join(home, ".local-mcp"),
       listTasks: () => Array.from(taskMap.values()),
@@ -466,6 +470,11 @@ test("createSessionController lists sessions, loads details with version caching
   assert.equal(queued.queued, true);
   assert.equal(queued.queuedCount, 1);
   assert.deepEqual(controller.clearQueue("gemini:g1"), { ok: true });
+  const sent = await controller.sendToSession({ id: "gemini:g1", prompt: "Resume", model: "model-test", effort: "high", mode: "auto_edit", noQueueFallback: true });
+  assert.equal(sent.ok, true);
+  assert.equal(pushedOptions.model, "model-test");
+  assert.equal(pushedOptions.effort, "high");
+  assert.equal(pushedOptions.mode, "auto_edit");
 });
 
 test("controller.stopSession falls back to session-level provider.cancel without activeTaskId and enables canStop for running Antigravity/DSH sessions", async (t) => {
@@ -2807,6 +2816,25 @@ test("Issue #46(c): isOptimisticConfirmedByServer deduplicates user bubble when 
   ];
   assert.equal(isOptimisticConfirmedByServer(opt, staleHistory, "ready"), false);
 
+  // A long Codex history can combine tail-based synthetic IDs with a newly
+  // persisted turn using ordinary IDs. An old high ID must not hide that turn.
+  const mixedOpt = { text: "Background delivery", normText: "Background delivery", baseLastSeq: 1_000_000_012, createdAtMs: now };
+  const mixedTimeline = [
+    { seq: 1_000_000_012, kind: "user", text: "Earlier prompt", time: new Date(now - 60_000).toISOString() },
+    { seq: 1280, kind: "user", text: "Background delivery", time: new Date(now + 200).toISOString() },
+  ];
+  assert.equal(isOptimisticConfirmedByServer(mixedOpt, mixedTimeline, "running"), true);
+  assert.equal(isOptimisticConfirmedByServer(mixedOpt, [mixedTimeline[0], { ...mixedTimeline[1], time: new Date(now - 60_000).toISOString() }], "running"), false);
+  assert.equal(isOptimisticConfirmedByServer(mixedOpt, [mixedTimeline[0], { ...mixedTimeline[1], text: "Background delivery different" }], "running"), false);
+  assert.equal(isOptimisticConfirmedByServer(mixedOpt, [mixedTimeline[0], { ...mixedTimeline[1], text: "Background  delivery" }], "running"), false);
+  assert.equal(isOptimisticConfirmedByServer(mixedOpt, [mixedTimeline[0], { ...mixedTimeline[1], time: "" }], "running"), false);
+  assert.equal(isOptimisticConfirmedByServer(
+    { ...mixedOpt, clientMsgId: "pending-A" },
+    [mixedTimeline[0], { ...mixedTimeline[1], clientMsgId: "other-B" }],
+    "running"
+  ), false, "another client's matching text must not confirm this send");
+  assert.equal(isOptimisticConfirmedByServer({ ...mixedOpt, hasAttachments: true }, mixedTimeline, "running"), false);
+
   // Merged handoff chain timeline: old segment turns (seq 1..10) -> handoff_divider -> new segment seq=1 user turn
   const hofOpt = {
     text: "你能针对上面的内容给我一些建议吗？",
@@ -2823,6 +2851,54 @@ test("Issue #46(c): isOptimisticConfirmedByServer deduplicates user bubble when 
     { seq: 1, kind: "user", text: "你能针对上面的内容给我一些建议吗？", handoffShortId: "5ef22843" },
   ];
   assert.equal(isOptimisticConfirmedByServer(hofOpt, mergedChain, "running"), true);
+});
+
+test("mixed Codex timeline confirms a restored draft without erasing later edits", async () => {
+  const appCode = await readFile(path.resolve("src/ui/public/app.js"), "utf8");
+  const extract = (name) => {
+    const match = appCode.match(new RegExp(`function ${name}\\([\\s\\S]*?\\n\\}`));
+    assert.ok(match, `Missing ${name}`);
+    return match[0];
+  };
+  const setup = new Function(`
+    const state = { selectedId: "codex:test", draftBySession: new Map(), pendingClientMsgBySession: new Map(), confirmedClientMsgIdsBySession: new Map(), optimisticMessagesBySession: new Map() };
+    const document = { getElementById: () => null };
+    const patchComposerSendButton = () => {};
+    ${extract("normalizeOptimisticCompareText")}
+    ${extract("clearRestoredDraftIfUntouched")}
+    ${extract("getSessionOptimisticMessages")}
+    ${extract("setSessionOptimisticMessages")}
+    ${extract("isOptimisticConfirmedByServer")}
+    ${extract("reconcileOptimisticWithServer")}
+    return { state, reconcileOptimisticWithServer };
+  `);
+  const { state, reconcileOptimisticWithServer } = setup();
+  const now = Date.now();
+  const sid = "codex:test";
+  const pending = { clientMsgId: "cm-1", restoredDraft: "Background delivery", baseLastSeq: 1_000_000_012, createdAtMs: now };
+  const detail = { id: sid, status: "running", timeline: [
+    { seq: 1_000_000_012, kind: "user", text: "Earlier prompt", time: new Date(now - 60_000).toISOString() },
+    { seq: 1280, kind: "user", text: "Background delivery", time: new Date(now + 200).toISOString() },
+  ] };
+  state.pendingClientMsgBySession.set(sid, pending);
+  state.draftBySession.set(sid, "Background delivery");
+  reconcileOptimisticWithServer(sid, { ...detail, timeline: [detail.timeline[0], { ...detail.timeline[1], clientMsgId: "other-client" }] });
+  assert.equal(state.draftBySession.get(sid), "Background delivery");
+  assert.equal(state.pendingClientMsgBySession.has(sid), true);
+  state.pendingClientMsgBySession.set(sid, { ...pending, hasAttachments: true });
+  reconcileOptimisticWithServer(sid, detail);
+  assert.equal(state.draftBySession.get(sid), "Background delivery");
+  assert.equal(state.pendingClientMsgBySession.has(sid), true);
+  state.pendingClientMsgBySession.set(sid, pending);
+  reconcileOptimisticWithServer(sid, detail);
+  assert.equal(state.draftBySession.get(sid), "");
+  assert.equal(state.pendingClientMsgBySession.has(sid), false);
+
+  state.pendingClientMsgBySession.set(sid, pending);
+  state.draftBySession.set(sid, "New message being written");
+  reconcileOptimisticWithServer(sid, detail);
+  assert.equal(state.draftBySession.get(sid), "New message being written");
+  assert.equal(state.pendingClientMsgBySession.has(sid), false);
 });
 
 test("detail-loader live task fallback renders prompt & output when fresh Codex rollout file only has session_meta", async (t) => {
@@ -3624,4 +3700,739 @@ test("Desktop embed shell preserves ?embed=desktop across URL sync and compact s
   assert.equal(fmt(new Date(now - 6 * 60_000).toISOString()), "6m");
   assert.equal(fmt(new Date(now - 3 * 3600_000).toISOString()), "3h");
   assert.equal(fmt(new Date(now - 2 * 86400_000).toISOString()), "2d");
+});
+
+test("Issue #62: DSH respondToPermission refuses queue fallback, hides unsupported UI actions, and formats targetAgent cleanly", async (t) => {
+  const ctlHome = await makeTempDir(t, "dsh-perm-fix-");
+  const ctlRepo = path.join(ctlHome, "repo");
+  const sid = "session-12345678-aaaa-bbbb-cccc-111122223333";
+  await mkdir(path.join(ctlRepo, ".git"), { recursive: true });
+  await mkdir(path.join(ctlHome, ".dsh", "sessions", "ws1", sid), { recursive: true });
+  await writeFile(path.join(ctlHome, ".dsh", "sessions", "ws1", sid, "session.v4.jsonl.zstd"), "stub", "utf8");
+  await mkdir(path.join(ctlHome, ".dsh", "storages", "session_projcache", "sessions"), { recursive: true });
+  await writeFile(
+    path.join(ctlHome, ".dsh", "storages", "session_projcache", "sessions", `${sid}.json`),
+    JSON.stringify({ record: { identity: { cwd: ctlRepo }, rows: { title: { val: { title: "DSH Test" } } } } }),
+    "utf8"
+  );
+
+  const pushCalls = [];
+  const fakeDshProvider = {
+    probe: () => ({ engine: "dsh", installed: true, available: true, running: true, transport: "dsh_http", supportsPush: true }),
+    pushMessage: async (opts) => { pushCalls.push(opts); return { delivered: true, transport: "dsh_http", sessionId: sid }; },
+  };
+  const ctlCfg = createRuntimeConfig({ cwd: ctlRepo, env: { SECRET_KEY: "test-secret", ALLOW_AGENTS: "1" } });
+  const ctlHub = createAgentHub({ baseDir: path.join(ctlHome, "hub"), defaultCwd: ctlRepo, homeDir: ctlHome, providers: new Map([["dsh", fakeDshProvider]]) });
+  const { openUiDb } = await import("../../src/ui/ui-db.js");
+  const ctlDb = openUiDb(path.join(ctlHome, "ui.sqlite"));
+  const ctl = sessionsEntry.createSessionController({ config: ctlCfg, agentHub: ctlHub, homeDir: ctlHome, uiDb: ctlDb, enableTurnIndexer: false });
+  t.after(async () => { ctl.close?.(); ctlDb?.close(); await ctlHub.close?.(); });
+
+  const waitingTask = ctlHub.store.createTask({ engine: "dsh", sessionId: sid, targetAgent: "dsh:12345678", status: "input_required", transport: "dsh_http", prompt: "Run status", cwd: ctlRepo });
+  ctlHub.store.updateTask(waitingTask.taskId, { inputRequests: { dsh_approval: { requestId: "req-dsh-1", kind: "approval", toolName: "bash", command: "git status", summary: "bash: git status" } } });
+
+  const item = ctl.listSessions({ view: "legacy" }).sessions.find((s) => s.sessionId === sid);
+  assert.equal(item?.pendingPermission?.engine, "dsh");
+  assert.equal(item?.pendingPermission?.remoteReplySupported, false);
+  assert.deepEqual(item?.pendingPermission?.options, []);
+  assert.equal(item?.pendingPermission?.allowDenyInstruction, false);
+
+  await assert.rejects(() => ctl.respondToPermission({ id: `dsh:${sid}`, taskId: waitingTask.taskId, requestId: "req-dsh-1", allow: true }), /暂不支持/);
+  assert.equal(pushCalls.length, 0);
+  assert.equal(ctlHub.store.listTasks({}).filter((x) => x.prompt === "Yes, proceed." || x.prompt === "No, do not proceed.").length, 0);
+
+  await ctlHub.store.updateTask(waitingTask.taskId, { status: "completed", inputRequests: {} });
+  ctl.listSessions({ view: "legacy", force: true });
+  const follow = await ctl.sendToSession({ id: `dsh:${sid}`, prompt: "follow-up after approval" });
+  assert.equal(ctlHub.store.getTask(follow.taskId)?.targetAgent, "dsh:12345678");
+
+  const permCalls = [];
+  fakeDshProvider.respondToPermission = async (payload) => { permCalls.push(payload); return { ok: true, taskId: payload.taskId, approved: Boolean(payload.allow) }; };
+  const replyRes = await ctl.respondToPermission({ id: `dsh:${sid}`, taskId: waitingTask.taskId, requestId: "req-dsh-1", allow: true });
+  assert.equal(replyRes.ok, true);
+  assert.equal(permCalls.length, 1);
+  assert.equal(permCalls[0].requestId, "req-dsh-1");
+
+  // Verify web UI permission banner hides actions when remoteReplySupported === false while leaving other engines intact
+  const appCode = await readFile(path.resolve("src/ui/public/app.js"), "utf8");
+  const fnMatch = appCode.match(/function renderPermissionBannerMarkup\(detail\) \{[\s\S]*?\n\}/);
+  assert.ok(fnMatch, "Expected renderPermissionBannerMarkup in app.js");
+  const renderBanner = new Function("state", "UI_COPY", "esc", `${fnMatch[0]}\nreturn renderPermissionBannerMarkup;`)(
+    { capabilities: { agents: true }, permissionBusy: false },
+    { session: { permissionTitle: "Permission", permissionCancel: "Cancel", permissionAllowOnce: "Allow" } },
+    (v) => String(v ?? "")
+  );
+  const dshHtml = renderBanner({ id: `dsh:${sid}`, activeTaskId: waitingTask.taskId, pendingPermission: item.pendingPermission });
+  assert.doesNotMatch(dshHtml, /permission-actions/);
+  assert.doesNotMatch(dshHtml, /data-cancelled="1"/);
+  const acpHtml = renderBanner({
+    id: "codex:abc",
+    activeTaskId: "t1",
+    pendingPermission: { engine: "codex", requestId: "r1", title: "Allow?", options: [{ optionId: "allow_once", kind: "allow_once", name: "Allow" }] },
+  });
+  assert.match(acpHtml, /permission-actions/);
+  assert.match(acpHtml, /data-cancelled="1"/);
+});
+
+test("Issue #63: Codex scanner filters session_meta-only and empty SQLite drafts while preserving active sessions", async (t) => {
+  clearSummaryCache();
+  const home = await makeTempDir(t, "codex-empty-draft-");
+  const codexDir = path.join(home, ".codex");
+  const rolloutDir = path.join(codexDir, "sessions", "2026", "12", "19");
+  await mkdir(rolloutDir, { recursive: true });
+
+  const emptyDraftSid = "01a28858-1111-2222-3333-444444444444";
+  const xmlOnlyDraftSid = "01a2884d-1111-2222-3333-444444444444";
+  const archivedSid = "01a28899-1111-2222-3333-444444444444";
+  const activeSid = "01a28903-1111-2222-3333-444444444444";
+  const startingSid = "01a28904-1111-2222-3333-444444444444";
+
+  const draftDir = path.join(home, "Documents", "Codex", "2026-12-19", "new-chat-2");
+  const realDir = path.join(home, "repo-real");
+
+  // 1. Single-line session_meta-only draft (Codex Desktop idle pre-created empty chat)
+  const emptyDraftFile = path.join(rolloutDir, `rollout-2026-12-19T10-00-00-${emptyDraftSid}.jsonl`);
+  await writeFile(
+    emptyDraftFile,
+    `${JSON.stringify({ timestamp: "2026-12-19T10:00:00Z", type: "session_meta", payload: { id: emptyDraftSid, cwd: draftDir, originator: "Codex Desktop", source: "vscode" } })}\n`,
+    "utf8"
+  );
+
+  // 2. session_meta + injected XML-only user message (no real user prompt)
+  const xmlOnlyFile = path.join(rolloutDir, `rollout-2026-12-19T10-01-00-${xmlOnlyDraftSid}.jsonl`);
+  await writeFile(
+    xmlOnlyFile,
+    [
+      JSON.stringify({ timestamp: "2026-12-19T10:01:00Z", type: "session_meta", payload: { id: xmlOnlyDraftSid, cwd: draftDir, originator: "Codex Desktop", source: "vscode" } }),
+      JSON.stringify({ timestamp: "2026-12-19T10:01:01Z", type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "<environment_context><cwd>C:\\temp</cwd></environment_context>" }] } }),
+    ].join("\n") + "\n",
+    "utf8"
+  );
+
+  // 3. Archived session whose jsonl still exists on disk
+  const archivedFile = path.join(rolloutDir, `rollout-2026-12-19T09-00-00-${archivedSid}.jsonl`);
+  await writeFile(
+    archivedFile,
+    [
+      JSON.stringify({ timestamp: "2026-12-19T09:00:00Z", type: "session_meta", payload: { id: archivedSid, cwd: realDir, source: "vscode" } }),
+      JSON.stringify({ timestamp: "2026-12-19T09:00:01Z", type: "event_msg", payload: { type: "user_message", message: "Old archived chat" } }),
+    ].join("\n") + "\n",
+    "utf8"
+  );
+
+  // 4. Valid active session with user prompt
+  const activeFile = path.join(rolloutDir, `rollout-2026-12-19T10-02-00-${activeSid}.jsonl`);
+  await writeFile(
+    activeFile,
+    [
+      JSON.stringify({ timestamp: "2026-12-19T10:02:00Z", type: "session_meta", payload: { id: activeSid, cwd: realDir, source: "vscode" } }),
+      JSON.stringify({ timestamp: "2026-12-19T10:02:01Z", type: "event_msg", payload: { type: "user_message", message: "Fix session scanner spam" } }),
+    ].join("\n") + "\n",
+    "utf8"
+  );
+
+  // 5. Freshly starting session (session_meta + task_started, before assistant output)
+  const startingFile = path.join(rolloutDir, `rollout-2026-12-19T10-03-00-${startingSid}.jsonl`);
+  await writeFile(
+    startingFile,
+    [
+      JSON.stringify({ timestamp: "2026-12-19T10:03:00Z", type: "session_meta", payload: { id: startingSid, cwd: realDir, source: "vscode" } }),
+      JSON.stringify({ timestamp: "2026-12-19T10:03:01Z", type: "event_msg", payload: { type: "task_started" } }),
+    ].join("\n") + "\n",
+    "utf8"
+  );
+
+  const sqlite = getSqliteSync();
+  if (sqlite?.DatabaseSync) {
+    const db = new sqlite.DatabaseSync(path.join(codexDir, "state_5.sqlite"));
+    db.exec(`
+      CREATE TABLE threads (
+        id TEXT PRIMARY KEY,
+        rollout_path TEXT,
+        cwd TEXT,
+        title TEXT,
+        first_user_message TEXT,
+        preview TEXT,
+        updated_at INTEGER,
+        created_at INTEGER,
+        archived INTEGER DEFAULT 0,
+        tokens_used INTEGER DEFAULT 0,
+        source TEXT
+      );
+    `);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const ins = db.prepare(
+      "INSERT INTO threads (id, rollout_path, cwd, title, first_user_message, preview, updated_at, created_at, archived, tokens_used, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    );
+    ins.run(emptyDraftSid, emptyDraftFile, draftDir, "", "", "", nowSec, nowSec, 0, 0, "vscode");
+    ins.run(xmlOnlyDraftSid, xmlOnlyFile, draftDir, "", "", "", nowSec, nowSec, 0, 0, "vscode");
+    ins.run(archivedSid, archivedFile, realDir, "Old archived chat", "Old archived chat", "Old archived chat", nowSec - 10, nowSec - 10, 1, 100, "vscode");
+    ins.run(activeSid, activeFile, realDir, "Fix session scanner spam", "Fix session scanner spam", "Fix session scanner spam", nowSec, nowSec, 0, 50, "vscode");
+    db.close();
+
+    const sqliteRows = readCodexSqliteThreads(home);
+    assert.deepEqual(sqliteRows.map((r) => r.sessionId), [activeSid]);
+  }
+
+  const scanned = scanCodexSessions(home);
+  assert.equal(scanned.some((s) => s.sessionId === emptyDraftSid), false);
+  assert.equal(scanned.some((s) => s.sessionId === xmlOnlyDraftSid), false);
+  assert.equal(scanned.some((s) => s.sessionId === archivedSid), false);
+  assert.equal(scanned.some((s) => s.sessionId === activeSid), true);
+  assert.equal(scanned.some((s) => s.sessionId === startingSid), true);
+
+  // Once the user sends a real message into the draft, it immediately appears on next scan
+  await appendFile(
+    emptyDraftFile,
+    `${JSON.stringify({ timestamp: "2026-12-19T10:05:00Z", type: "event_msg", payload: { type: "user_message", message: "Now active draft" } })}\n`,
+    "utf8"
+  );
+  clearSummaryCache();
+  const afterSend = scanCodexSessions(home);
+  const promoted = afterSend.find((s) => s.sessionId === emptyDraftSid);
+  assert.ok(promoted);
+  assert.equal(promoted.title, "Now active draft");
+});
+
+test("Issue #68: Bug 1/2/3 — doubao_cli list visibility, anti-polling guard, async export hydration, and running history preservation", async (t) => {
+  const root = await makeTempDir(t);
+  const home = path.join(root, "home");
+  const workDir = path.join(root, "workspace");
+  await mkdir(workDir, { recursive: true });
+  const doubaoDataDir = path.join(root, "doubao_data");
+  await mkdir(path.join(doubaoDataDir, "accounts", "u1"), { recursive: true });
+  const env = { ...process.env, LOCALMCP_INLINE_SNAPSHOT_SYNC: "1", DOUBAO_DATA_DIR: doubaoDataDir };
+
+  const sid = "7493829104123456799";
+  const sidDup = "7493829104123456798";
+  const sessionKey = `doubao:${sid}`;
+  const dupKey = `doubao:${sidDup}`;
+  await writeFile(
+    path.join(doubaoDataDir, "accounts", "u1", "db_storage.json"),
+    JSON.stringify({
+      [`acp:session:conversation-${sidDup}`]: JSON.stringify({
+        id: `conversation-${sidDup}`,
+        conversationId: sidDup,
+        cwd: workDir,
+      }),
+    }),
+    "utf8"
+  );
+  const cliList = parseDoubaoSessionListJson(
+    JSON.stringify({
+      sessions: [
+        {
+          session_id: sid,
+          title: "Doubao CLI Session Title",
+          updated_at: "2026-12-19T09:00:00Z",
+          cwd: workDir,
+        },
+        {
+          session_id: sidDup,
+          title: "Merged CLI Title",
+          updated_at: "2026-12-19T09:05:00Z",
+          cwd: workDir,
+        },
+      ],
+    })
+  ).sessions;
+
+  let refreshProbeCalls = 0;
+  let exportCalls = 0;
+  let resolveExportGate = null;
+  let exportPayload = [
+    { query: "First question", response: "First answer from Doubao" },
+    { query: "Second question", response: "Second answer from Doubao" },
+  ];
+
+  const doubaoProvider = {
+    name: "doubao",
+    supportsPush: true,
+    usesCustomSpawnCli: true,
+    async refreshProbe() {
+      refreshProbeCalls += 1;
+    },
+    listSessions() {
+      return cliList;
+    },
+    async exportSession(targetSid) {
+      exportCalls += 1;
+      if (resolveExportGate) {
+        await new Promise((resolve) => {
+          const prev = resolveExportGate;
+          resolveExportGate = null;
+          prev(resolve);
+        });
+      }
+      return parseDoubaoExportJson(JSON.stringify(exportPayload), {
+        sessionId: targetSid,
+        title: "Doubao CLI Session Title",
+        cwd: workDir,
+        source: "doubao_cli",
+      });
+    },
+    probe() {
+      return {
+        engine: "doubao",
+        label: "Doubao CLI",
+        available: true,
+        installed: true,
+        cliInstalled: true,
+        cliReady: true,
+        supportsPush: true,
+        transport: "doubao_cli",
+      };
+    },
+  };
+
+  const hub = createAgentHub({
+    baseDir: path.join(root, "hub"),
+    homeDir: home,
+    env,
+    defaultCwd: workDir,
+    getAllowedRoots: () => [workDir],
+    providers: new Map([["doubao", doubaoProvider]]),
+  });
+  t.after(async () => {
+    await hub.close();
+  });
+
+  const config = createRuntimeConfig({
+    cwd: workDir,
+    env: {
+      LOCAL_CONTROL_ROOTS: workDir,
+      ALLOW_AGENTS: "1",
+    },
+  });
+
+  // Anti-polling guard check directly on createSnapshotStore with controlled clock
+  let clockMs = 1_700_000_000_000;
+  let storeRefreshCalls = 0;
+  const mockSnapHub = {
+    env: hub.env,
+    store: hub.store,
+    acpManager: hub.acpManager,
+    probeEngines: (...args) => hub.probeEngines(...args),
+    providers: new Map([
+      [
+        "doubao",
+        {
+          ...doubaoProvider,
+          async refreshProbe() {
+            storeRefreshCalls += 1;
+          },
+        },
+      ],
+    ]),
+  };
+  const snapStore = createSnapshotStore({
+    config,
+    agentHub: mockSnapHub,
+    homeDir: home,
+    uiDb: null,
+    followUpQueues: new Map(),
+    discoveredCollabHints: new Map(),
+    events: new EventEmitter(),
+    scheduleTaskInspectReconcile: () => {},
+    isClosed: () => false,
+    now: () => clockMs,
+  });
+  // Startup snapshot triggers refreshProbe once
+  snapStore.getSnapshot();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(storeRefreshCalls, 1);
+  // Repeated non-forced snapshots over 25 minutes do NOT trigger refreshProbe
+  for (let i = 0; i < 5; i += 1) {
+    clockMs += 5 * 60 * 1000;
+    snapStore.getSnapshot();
+    await new Promise((r) => setImmediate(r));
+  }
+  assert.equal(storeRefreshCalls, 1);
+  // Explicit manual refresh triggers once
+  snapStore.getSnapshot({ force: true });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(storeRefreshCalls, 2);
+  // After >= 30 minutes, non-forced refresh runs once
+  clockMs += DOUBAO_CLI_REFRESH_TTL_MS;
+  snapStore.getSnapshot();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(storeRefreshCalls, 3);
+  snapStore.stopBackgroundSync();
+
+  // Full controller + SQLite uiDb integration for Bug 1, Bug 2, Bug 3
+  const ctl = sessionsEntry.createSessionController({
+    config,
+    agentHub: hub,
+    homeDir: home,
+    env,
+    dbPath: path.join(root, "ui.sqlite"),
+    enableTurnIndexer: false,
+    enableBackgroundSync: false,
+  });
+  t.after(() => ctl.close());
+
+  // Bug 1: doubao_cli session is visible in listSessions (not pruned), deduped with db_storage.json, persisted with source='doubao_cli', and respects disabledSessionEngines
+  const listed = ctl.listSessions({ force: true });
+  const doubaoMatches = listed.sessions.filter((s) => s.id === sessionKey);
+  assert.equal(doubaoMatches.length, 1, "doubao_cli session must appear once in Web UI session list");
+  assert.equal(doubaoMatches[0].title, "Doubao CLI Session Title");
+  assert.equal(ctl.uiDb.getSession(sessionKey)?.source, "doubao_cli");
+  const dupMatches = listed.sessions.filter((s) => s.id === dupKey);
+  assert.equal(dupMatches.length, 1, "db_storage.json + doubao_cli session must dedupe by sessionId");
+  assert.equal(dupMatches[0].title, "Merged CLI Title");
+
+  config.state.disabledSessionEngines = ["doubao"];
+  const hidden = ctl.listSessions({ force: true });
+  assert.equal(hidden.sessions.some((s) => s.id === sessionKey), false);
+  config.state.disabledSessionEngines = [];
+  ctl.listSessions({ force: true });
+
+  // Bug 2: clicking doubao_cli session triggers async export with in-flight dedup, persists to uiDb, and emits change
+  let releaseExport = null;
+  resolveExportGate = (res) => {
+    releaseExport = res;
+  };
+  const changeEvents = [];
+  ctl.events.on("change", (ev) => changeEvents.push(ev));
+
+  const firstOpen = ctl.getSessionDetail(sessionKey);
+  assert.equal(firstOpen.session?.id, sessionKey);
+  // Rapid second open while in-flight must dedupe
+  ctl.getSessionDetail(sessionKey);
+  assert.equal(exportCalls, 1);
+
+  releaseExport();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(
+    changeEvents.some((ev) => ev?.source === "doubao_export" && ev?.sessionId === sessionKey),
+    "doubao async export should emit change event"
+  );
+
+  const hydrated = ctl.getSessionDetail(sessionKey);
+  assert.equal(hydrated.session?.timeline?.length, 4);
+  assert.equal(hydrated.session.timeline[0].text, "First question");
+  assert.equal(hydrated.session.timeline[1].text, "First answer from Doubao");
+  assert.equal(hydrated.session.timeline[2].text, "Second question");
+  assert.equal(hydrated.session.timeline[3].text, "Second answer from Doubao");
+  // Cached detail must NOT re-trigger exportSession
+  assert.equal(exportCalls, 1);
+
+  // Bug 3: while a new doubao_cli task is running, existing history MUST be preserved before live prompt & output
+  const liveTask = hub.store.createTask({
+    engine: "doubao",
+    targetAgent: `doubao:${sid.slice(0, 8)}`,
+    fromAgent: "web-ui",
+    sessionId: sid,
+    title: "Third question",
+    prompt: "Third question while running",
+    cwd: workDir,
+    transport: "doubao_cli",
+    pid: process.pid,
+    status: "working",
+  });
+  hub.store.appendTaskOutput(liveTask.taskId, "Streaming third answer...");
+  ctl.listSessions({ force: true });
+
+  const runningDetail = ctl.getSessionDetail(sessionKey);
+  assert.equal(runningDetail.session?.status, "running");
+  assert.equal(runningDetail.session?.timeline?.length, 6);
+  assert.equal(runningDetail.session.timeline[0].text, "First question");
+  assert.equal(runningDetail.session.timeline[3].text, "Second answer from Doubao");
+  assert.equal(runningDetail.session.timeline[4].text, "Third question while running");
+  assert.match(runningDetail.session.timeline[5].text, /Streaming third answer\.\.\./);
+
+  // Bug 2 (refresh after newer finished task): once the task completes after turnsMtimeMs, re-export runs
+  exportPayload = [
+    ...exportPayload,
+    { query: "Third question while running", response: "Final third answer from Doubao" },
+  ];
+  const finishedAtIso = new Date(Date.now() + 2000).toISOString();
+  hub.store.updateTask(liveTask.taskId, {
+    status: "completed",
+    pid: null,
+    lastUpdatedAt: finishedAtIso,
+    result: { summary: "Final third answer from Doubao", exitCode: 0, sessionId: sid },
+  });
+  ctl.listSessions({ force: true });
+
+  ctl.getSessionDetail(sessionKey);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(exportCalls, 2);
+
+  const refreshed = ctl.getSessionDetail(sessionKey);
+  assert.equal(refreshed.session?.timeline?.length, 6);
+  assert.equal(refreshed.session.timeline[5].text, "Final third answer from Doubao");
+  assert.ok(refreshProbeCalls >= 1);
+});
+
+test("Issue #68: Bug 4 & Bug 5 — resolveSessionTaskCalibration guards terminal tasks on dead PID and detects clean task-log exit", async (t) => {
+  const root = await makeTempDir(t);
+  const deadPid = 99999999;
+  const nowMs = Date.now();
+  const baseHub = { acpManager: { hasTask: () => false, readTaskTimeline: () => null } };
+
+  // Bug 5: Already completed / cancelled / canceled ACP & CLI tasks with dead PID MUST NOT flip to error
+  for (const terminalStatus of ["completed", "cancelled", "canceled"]) {
+    for (const transport of ["acp", "doubao_cli"]) {
+      const reconciles = [];
+      const cal = resolveSessionTaskCalibration(
+        baseHub,
+        (task, opts) => reconciles.push({ task, opts }),
+        [
+          {
+            taskId: `t-${terminalStatus}-${transport}`,
+            engine: "doubao",
+            sessionId: "7493829104123456791",
+            status: terminalStatus,
+            transport,
+            pid: deadPid,
+            createdAt: new Date(nowMs - 5000).toISOString(),
+            lastUpdatedAt: new Date(nowMs - 1000).toISOString(),
+          },
+        ],
+        { engine: "doubao", available: true },
+        { engine: "doubao", sessionId: "7493829104123456791", status: "ready", mtimeMs: nowMs - 2000 },
+        nowMs
+      );
+      assert.equal(cal.effStatus, "ready", `${terminalStatus} ${transport} task must remain ready`);
+      assert.equal(cal.lastError, "");
+      assert.equal(reconciles.length, 0, `${terminalStatus} ${transport} task must not schedule markFailed`);
+    }
+  }
+
+  // Failed task with dead PID keeps its original error instead of being overwritten by Background CLI process exited
+  const failedReconciles = [];
+  const failedCal = resolveSessionTaskCalibration(
+    baseHub,
+    (task, opts) => failedReconciles.push({ task, opts }),
+    [
+      {
+        taskId: "t-failed-keep",
+        engine: "doubao",
+        sessionId: "7493829104123456791",
+        status: "failed",
+        transport: "doubao_cli",
+        pid: deadPid,
+        error: { message: "Doubao CLI is not logged in" },
+        createdAt: new Date(nowMs - 5000).toISOString(),
+        lastUpdatedAt: new Date(nowMs - 1000).toISOString(),
+      },
+    ],
+    { engine: "doubao", available: true },
+    { engine: "doubao", sessionId: "7493829104123456791", status: "ready", mtimeMs: nowMs - 2000 },
+    nowMs
+  );
+  assert.equal(failedCal.effStatus, "error");
+  assert.equal(failedCal.lastError, "Doubao CLI is not logged in");
+  assert.equal(failedReconciles.length, 0);
+
+  // Bug 4a: working task with dead PID whose logPath tail contains [exit] code=0 -> ready / markDone=true
+  const exitZeroLog = path.join(root, "task-exit-0.log");
+  await writeFile(
+    exitZeroLog,
+    "[2026-12-19T10:00:00Z] [start] taskId=t-exit-0 pid=99999999\n[2026-12-19T10:00:03Z] [exit] code=0 signal=none\n",
+    "utf8"
+  );
+  assert.equal(hasCleanExitInTaskLog(exitZeroLog), true);
+  const exitZeroReconciles = [];
+  const exitZeroCal = resolveSessionTaskCalibration(
+    baseHub,
+    (task, opts) => exitZeroReconciles.push({ task, opts }),
+    [
+      {
+        taskId: "t-exit-0",
+        engine: "doubao",
+        sessionId: "7493829104123456791",
+        status: "working",
+        transport: "doubao_cli",
+        pid: deadPid,
+        logPath: exitZeroLog,
+        createdAt: new Date(nowMs - 5000).toISOString(),
+        lastUpdatedAt: new Date(nowMs - 1000).toISOString(),
+      },
+    ],
+    { engine: "doubao", available: true },
+    { engine: "doubao", sessionId: "7493829104123456791", status: "ready", mtimeMs: nowMs - 2000 },
+    nowMs
+  );
+  assert.equal(exitZeroCal.effStatus, "ready");
+  assert.equal(exitZeroReconciles.length, 1);
+  assert.equal(exitZeroReconciles[0].opts.markDone, true);
+  assert.equal(exitZeroReconciles[0].opts.markFailed, false);
+
+  // Bug 4b: working task with dead PID whose logPath tail contains cli_task_finished + code: ok -> ready / markDone=true
+  const cliFinishedLog = path.join(root, "task-cli-finished.log");
+  await writeFile(
+    cliFinishedLog,
+    '[2026-12-19T10:00:02Z] [stdout] {"eventName":"cli_task_finished","code":"ok","session_id":"7493829104123456791"}\n',
+    "utf8"
+  );
+  assert.equal(hasCleanExitInTaskLog(cliFinishedLog), true);
+  const finishedReconciles = [];
+  const finishedCal = resolveSessionTaskCalibration(
+    baseHub,
+    (task, opts) => finishedReconciles.push({ task, opts }),
+    [
+      {
+        taskId: "t-cli-fin",
+        engine: "doubao",
+        sessionId: "7493829104123456791",
+        status: "working",
+        transport: "doubao_cli",
+        pid: deadPid,
+        logPath: cliFinishedLog,
+        createdAt: new Date(nowMs - 5000).toISOString(),
+        lastUpdatedAt: new Date(nowMs - 1000).toISOString(),
+      },
+    ],
+    { engine: "doubao", available: true },
+    { engine: "doubao", sessionId: "7493829104123456791", status: "ready", mtimeMs: nowMs - 2000 },
+    nowMs
+  );
+  assert.equal(finishedCal.effStatus, "ready");
+  assert.equal(finishedReconciles.length, 1);
+  assert.equal(finishedReconciles[0].opts.markDone, true);
+  assert.equal(finishedReconciles[0].opts.markFailed, false);
+
+  // Bug 4c: non-zero exit after any marker still fails cleanly
+  const crashLog = path.join(root, "task-exit-1.log");
+  await writeFile(
+    crashLog,
+    '[2026-12-19T10:00:02Z] [stdout] {"eventName":"cli_task_finished","code":"ok"}\n[2026-12-19T10:00:03Z] [exit] code=1 signal=none\n',
+    "utf8"
+  );
+  assert.equal(hasCleanExitInTaskLog(crashLog), false);
+  const crashReconciles = [];
+  const crashCal = resolveSessionTaskCalibration(
+    baseHub,
+    (task, opts) => crashReconciles.push({ task, opts }),
+    [
+      {
+        taskId: "t-exit-1",
+        engine: "doubao",
+        sessionId: "7493829104123456791",
+        status: "working",
+        transport: "doubao_cli",
+        pid: deadPid,
+        logPath: crashLog,
+        createdAt: new Date(nowMs - 5000).toISOString(),
+        lastUpdatedAt: new Date(nowMs - 1000).toISOString(),
+      },
+    ],
+    { engine: "doubao", available: true },
+    { engine: "doubao", sessionId: "7493829104123456791", status: "ready", mtimeMs: nowMs - 2000 },
+    nowMs
+  );
+  assert.equal(crashCal.effStatus, "error");
+  assert.equal(crashReconciles.length, 1);
+  assert.equal(crashReconciles[0].opts.markDone, false);
+  assert.equal(crashReconciles[0].opts.markFailed, true);
+});
+
+test("DSH loader decompresses multi-frame zstd logs with skippable/truncated tail and reads string/snapshot projcache titles", async (t) => {
+  if (typeof zlib.zstdCompressSync !== "function") return;
+  clearSummaryCache();
+  const home = await makeTempDir(t);
+  const wsDir = path.join(home, ".dsh", "sessions", "--multi--");
+  const projCacheDir = path.join(home, ".dsh", "storages", "session_projcache", "sessions");
+  await mkdir(wsDir, { recursive: true });
+  await mkdir(projCacheDir, { recursive: true });
+
+  const now = Date.now();
+  const compressLine = (obj) => zlib.zstdCompressSync(Buffer.from(JSON.stringify(obj) + "\n", "utf8"));
+  // 构造 RFC 8878 Skippable Frame（魔数 0x184D2A50 + 4 字节小端长度 + 负载）
+  const skippablePayload = Buffer.from("skip-meta", "utf8");
+  const skippableFrame = Buffer.alloc(8 + skippablePayload.length);
+  skippableFrame.writeUInt32LE(0x184d2a50, 0);
+  skippableFrame.writeUInt32LE(skippablePayload.length, 4);
+  skippablePayload.copy(skippableFrame, 8);
+  // 模拟并发追加写入尚未落盘的半帧残字节（带合法帧魔数但载荷被截断）
+  const truncatedTail = Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x10]);
+
+  const multiId = "session-multi-frame-1";
+  const multiDir = path.join(wsDir, multiId);
+  await mkdir(multiDir, { recursive: true });
+  await writeFile(
+    path.join(multiDir, "session.v4.jsonl.zstd"),
+    Buffer.concat([
+      compressLine({ type: "session", version: 4, id: multiId, createdAt: now - 5000, cwd: home, delegationDepth: 0 }),
+      compressLine({ type: "session/title", time: now - 4500, data: { title: "多帧日志会话标题" } }),
+      skippableFrame,
+      compressLine({ type: "user/message", time: now - 4000, data: { content: [{ type: "text", text: "你好，帮我查一下状态" }] } }),
+      compressLine({
+        type: "assistant/message",
+        time: now - 3000,
+        data: { message: { role: "assistant", content: [{ type: "text", text: "已完整解析多帧 Zstd 中的助手回复！" }] } },
+      }),
+      truncatedTail,
+    ])
+  );
+  // 新版 projcache：rows.title.val 为纯字符串
+  await writeFile(
+    path.join(projCacheDir, `${multiId}.json`),
+    JSON.stringify({
+      version: 7,
+      record: {
+        identity: { cwd: home },
+        rows: {
+          title: { ver: 1, seq: 10, val: "多帧日志缓存纯字符串标题" },
+        },
+      },
+    }),
+    "utf8"
+  );
+
+  // 第二个会话验证 rows.titleSnapshot.val.title 回退读取
+  const snapId = "session-title-snapshot-2";
+  const snapDir = path.join(wsDir, snapId);
+  await mkdir(snapDir, { recursive: true });
+  await writeFile(
+    path.join(snapDir, "session.v4.jsonl.zstd"),
+    Buffer.concat([
+      compressLine({ type: "session", version: 4, id: snapId, createdAt: now - 2000, cwd: home, delegationDepth: 0 }),
+      compressLine({ type: "user/message", time: now - 1500, data: { content: [{ type: "text", text: "检查快照标题" }] } }),
+      compressLine({
+        type: "assistant/message",
+        time: now - 1000,
+        data: { message: { role: "assistant", content: [{ type: "text", text: "快照标题回复正常" }] } },
+      }),
+    ])
+  );
+  await writeFile(
+    path.join(projCacheDir, `${snapId}.json`),
+    JSON.stringify({
+      version: 7,
+      record: {
+        identity: { cwd: home },
+        rows: {
+          titleSnapshot: { ver: 1, seq: 5, val: { title: "快照嵌套标题正常读取" } },
+        },
+      },
+    }),
+    "utf8"
+  );
+
+  const list = scanDshSessions(home);
+  const multiEntry = list.find((s) => s.sessionId === multiId);
+  const snapEntry = list.find((s) => s.sessionId === snapId);
+  assert.equal(multiEntry?.title, "多帧日志缓存纯字符串标题");
+  assert.equal(snapEntry?.title, "快照嵌套标题正常读取");
+
+  const multiDetail = loadDshSessionDetail(home, multiId, multiEntry);
+  assert.equal(multiDetail?.title, "多帧日志会话标题");
+  assert.ok(Array.isArray(multiDetail?.timeline) && multiDetail.timeline.length >= 2, "Expected non-empty timeline from multi-frame zstd");
+  assert.ok(
+    multiDetail.timeline.some((it) => it.kind === "user" && String(it.text || "").includes("你好，帮我查一下状态")),
+    "Expected user message from frame 3"
+  );
+  assert.ok(
+    multiDetail.timeline.some((it) => it.kind === "assistant" && String(it.text || "").includes("已完整解析多帧 Zstd 中的助手回复！")),
+    "Expected assistant reply from frame 4"
+  );
+
+  const snapDetail = loadDshSessionDetail(home, snapId, snapEntry);
+  assert.equal(snapDetail?.title, "快照嵌套标题正常读取");
+  assert.ok(
+    snapDetail?.timeline?.some((it) => it.kind === "assistant" && String(it.text || "").includes("快照标题回复正常"))
+  );
 });

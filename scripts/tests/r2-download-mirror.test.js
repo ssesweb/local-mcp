@@ -331,7 +331,12 @@ test("DesktopRuntimeManager falls back from failed mirror to GitHub with seamles
   const splitAt = 24 * 1024;
   const seenHeaders = [];
 
-  const assetName = process.platform === "darwin" ? "LocalMCP-9.9.9-mac-arm64.zip" : "LocalMCP-9.9.9-win-x64.msi";
+  const assetName =
+    process.platform === "darwin"
+      ? "LocalMCP-9.9.9-mac-arm64.zip"
+      : process.platform === "linux"
+      ? "LocalMCP-9.9.9-linux-x64.AppImage"
+      : "LocalMCP-9.9.9-win-x64.msi";
   const mirrorServer = http.createServer((req, res) => {
     if (req.method === "HEAD") {
       res.writeHead(200, { "content-length": String(payload.length), etag: '"r2-etag-1"' });
@@ -489,10 +494,14 @@ test("Android update proxy allows dl.localmcp.net mirror and transparently falls
 
   const apkRes = await proxy.fetchApk("preview");
   assert.equal(apkRes.sha256, apkSha);
-  assert.equal(hitUrls[0], "https://dl.localmcp.net/releases/download/preview/android-version.json");
-  assert.equal(hitUrls[1], "https://dl-cn.localmcp.quietphoenix.top/releases/download/preview/LocalMCP-android-preview.apk");
-  assert.equal(hitUrls[2], "https://dl.localmcp.net/releases/download/preview/LocalMCP-android-preview.apk");
-  assert.equal(hitUrls[3], ANDROID_UPDATE_CHANNELS.preview.apkUrl);
+  assert.deepEqual(hitUrls, [
+    "https://dl.localmcp.net/releases/download/preview/android-version.json",
+    "https://dl.localmcp.net/releases/latest/download/android-version.json",
+    ANDROID_UPDATE_CHANNELS.stable.manifestUrl,
+    "https://dl-cn.localmcp.quietphoenix.top/releases/download/preview/LocalMCP-android-preview.apk",
+    "https://dl.localmcp.net/releases/download/preview/LocalMCP-android-preview.apk",
+    ANDROID_UPDATE_CHANNELS.preview.apkUrl,
+  ]);
 });
 
 test("scripts/install.ps1 and scripts/install.sh support dl.localmcp.net mirror with GitHub fallback", async (t) => {
@@ -596,7 +605,12 @@ test("rankReleaseDownloadCandidates and RuntimeManager automatically pick the fa
     res.end(payload);
   });
 
-  const assetName = process.platform === "darwin" ? "LocalMCP-9.9.10-mac-arm64.zip" : "LocalMCP-9.9.10-win-x64.msi";
+  const assetName =
+    process.platform === "darwin"
+      ? "LocalMCP-9.9.10-mac-arm64.zip"
+      : process.platform === "linux"
+      ? "LocalMCP-9.9.10-linux-x64.AppImage"
+      : "LocalMCP-9.9.10-win-x64.msi";
   const fastServer = http.createServer((req, res) => {
     if (req.url === "/releases/download/v9.9.10/SHA256SUMS.txt") {
       res.writeHead(200, { "content-type": "text/plain" });
@@ -693,7 +707,12 @@ test("RuntimeManager fails over from throttled slow-drip source to fast fallback
     });
   });
 
-  const assetName = process.platform === "darwin" ? "LocalMCP-9.9.11-mac-arm64.zip" : "LocalMCP-9.9.11-win-x64.msi";
+  const assetName =
+    process.platform === "darwin"
+      ? "LocalMCP-9.9.11-mac-arm64.zip"
+      : process.platform === "linux"
+      ? "LocalMCP-9.9.11-linux-x64.AppImage"
+      : "LocalMCP-9.9.11-win-x64.msi";
   const fastFallbackServer = http.createServer((req, res) => {
     if (req.method === "HEAD") {
       setTimeout(() => {

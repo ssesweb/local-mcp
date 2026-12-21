@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import http from "node:http";
+import net from "node:net";
 import { pathToFileURL } from "node:url";
 import { createPeerStore } from "../../src/peers/store.js";
 import { createRoomService } from "../../src/rooms/service.js";
@@ -11,6 +13,7 @@ import { createAuthService } from "../../src/core/auth.js";
 import { createAuditLogger } from "../../src/core/audit.js";
 import { createPeerMcpGateway } from "../../src/peers/mcp-gateway.js";
 import { createToolRegistry } from "../../src/tools/registry.js";
+import { createUiRouter } from "../../src/ui/api.js";
 
 test("peerStore locks external contacts to readonly and preserves Phase 2/3 metadata", () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lmcp-ext-peer-"));
@@ -181,7 +184,8 @@ test("Contacts tab and room picker separate own devices from external contacts",
     ],
     activeDeviceId: "self_1",
     rooms: [],
-    engines: [],
+    engines: [{ engine: "codex", installed: true, available: true }],
+    bots: [{ botId: "bot_1", name: "My assistant", defaultEngine: "codex" }, { botId: "bot_off", name: "Disabled assistant", enabled: false }],
     templates: [],
     copy: {
       contactsDevicesTag: "Connected Devices",
@@ -196,6 +200,19 @@ test("Contacts tab and room picker separate own devices from external contacts",
   assert.ok(html.includes("Carol Agent"));
   assert.ok(html.includes("contact-direct-chat"));
   assert.ok(html.includes("contact-add-to-room"));
+  assert.ok(html.includes("edit-external-contact"));
+  assert.ok(html.indexOf("My assistant") < html.indexOf('data-engine="codex"'));
+  assert.match(html, /data-action="chat-bot" data-bot-id="bot_off" disabled/);
+
+  const templateHtml = renderRoomModalsMarkup({
+    state: { roomModal: "templates", engines: [{ engine: "codex", installed: true }, { engine: "missing-engine", installed: false }] },
+    modelOptions: () => [{ id: "model-a", label: "Model A" }],
+    effortOptions: () => ["low", "high"],
+  });
+  assert.match(templateHtml, /<select id="tpl-model"/);
+  assert.match(templateHtml, /Model A/);
+  assert.match(templateHtml, /name="defaultEffort"/);
+  assert.doesNotMatch(templateHtml, /missing-engine/);
 
   const pickerHtml = renderRoomModalsMarkup({
     state: {
@@ -226,7 +243,7 @@ test("Contacts tab and room picker separate own devices from external contacts",
   }
 });
 
-test("peerGateway allows external contacts to message/dispatch without cwd while blocking local mutations", async () => {
+test("peerGateway denies external contacts direct session control and local mutations", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lmcp-ext-gw-"));
   try {
     const cfg = createRuntimeConfig({
@@ -282,19 +299,131 @@ test("peerGateway allows external contacts to message/dispatch without cwd while
       name: "agent_notify",
       arguments: { action: "send", to_agent: "codex", message: "hello", cwd: tmpDir },
     });
-    assert.equal(notifyOk?.structuredContent?.ok, true);
-    assert.equal(dispatched[0].args.cwd, undefined);
+    assert.equal(notifyOk?.structuredContent?.code, "PEER_PERMISSION_DENIED");
 
     const dispatchOk = await gateway.executeInboundToolCall({
       peerDeviceId: "peer_ext_alice",
       name: "agent_dispatch",
       arguments: { engine: "codex", prompt: "summarize", cwd: tmpDir },
     });
-    assert.equal(dispatchOk?.structuredContent?.ok, true);
-    assert.equal(dispatched[1].args.cwd, undefined);
+    assert.equal(dispatchOk?.structuredContent?.code, "PEER_PERMISSION_DENIED");
+    assert.deepEqual(dispatched, []);
 
     gateway.close();
   } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("external room posts require the authenticated peer's own membership", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lmcp-ext-room-auth-"));
+  let roomService;
+  let gateway;
+  try {
+    const config = createRuntimeConfig({ cwd: tmpDir, env: { SECRET_KEY: "sec-ext-room-test", ALLOW_AGENTS: "1", LOCALMCP_INSTANCE_ID: "ext-room-test" } });
+    const peerStore = createPeerStore({ config, artifactDir: path.join(tmpDir, ".mcp-artifacts") });
+    for (const id of ["peer_alice", "peer_bob", "peer_other"]) peerStore.upsertPeer({ deviceId: id, alias: id, contactType: "contact" });
+    const auth = createAuthService({ config, peerStore });
+    const audit = createAuditLogger({ auditDir: config.state.auditDir });
+    roomService = createRoomService({ config, peerStore, enableScheduleTimer: false });
+    const room = roomService.createRoom({ title: "Room" }).room;
+    const aliceMember = roomService.bindExistingSessionMember(room.id, { deviceId: "peer_alice", engine: "codex", alias: "alice" });
+    roomService.bindExistingSessionMember(room.id, { deviceId: "peer_bob", engine: "codex", alias: "bob" });
+    const hub = { roomService };
+    gateway = createPeerMcpGateway({ config, auth, audit, peerStore });
+    gateway.attach({ registry: createToolRegistry({ config, auth, audit, agentHub: hub, peerGateway: gateway, cwd: tmpDir }) });
+    const post = (device, alias) => gateway.executeInboundToolCall({ peerDeviceId: device, name: "agent_notify", arguments: { action: "room_post", room_id: room.id, message: "hello", ...(alias ? { from_agent: alias } : {}) } });
+    assert.equal((await post("peer_other", "alice")).isError, true);
+    assert.equal((await post("peer_alice", "bob")).isError, true);
+    const result = await post("peer_alice", "alice");
+    assert.equal(result.isError, undefined);
+    assert.equal(result.structuredContent.message.senderAlias, "alice");
+    const read = (device, roomId) => gateway.executeInboundToolCall({ peerDeviceId: device, name: "agent_notify", arguments: { action: "room_read", room_id: roomId } });
+    assert.equal((await read("peer_other", room.id)).isError, true);
+    const roomView = await read("peer_alice", room.id);
+    assert.equal(roomView.isError, undefined);
+    assert.equal(roomView.structuredContent.room.id, room.id);
+    assert.equal(Object.hasOwn(roomView.structuredContent.roster[0], "sessionKey"), false);
+    gateway.attach({ registry: { callTool: async (_request, context) => ({ structuredContent: { permission: context.permission, scope: context.scope } }) } });
+    const context = await post("peer_alice", "alice");
+    assert.deepEqual(context.structuredContent, { permission: "readonly", scope: "local.read" });
+
+    const artifactDir = config.state.artifactDir;
+    fs.mkdirSync(artifactDir, { recursive: true });
+    fs.writeFileSync(path.join(artifactDir, "peers.json"), JSON.stringify({ peers: [
+      { deviceId: "peer_alice", contactType: "contact", permission: "full" },
+      { deviceId: "peer_other", contactType: "contact", permission: "full" },
+    ] }));
+    const fallbackGateway = createPeerMcpGateway({ config, auth, audit });
+    try {
+      fallbackGateway.attach({ registry: createToolRegistry({ config, auth, audit, agentHub: hub, peerGateway: fallbackGateway, cwd: tmpDir }) });
+      const fallbackPost = (device, alias) => fallbackGateway.executeInboundToolCall({ peerDeviceId: device, permission: "full", name: "agent_notify", arguments: { action: "room_post", room_id: room.id, message: "replay", from_agent: alias } });
+      assert.equal((await fallbackPost("peer_other", "alice")).isError, true);
+      assert.equal((await fallbackPost("peer_alice", "bob")).isError, true);
+      assert.equal((await fallbackPost("peer_alice", "alice")).isError, undefined);
+      assert.equal(roomService.removeMember(room.id, aliceMember.id), true);
+      assert.equal((await fallbackPost("peer_alice", "alice")).isError, true, "replayed post must fail after membership removal");
+      fallbackGateway.attach({ registry: { callTool: async (_request, ctx) => ({ structuredContent: { permission: ctx.permission, scope: ctx.scope } }) } });
+      assert.deepEqual((await fallbackPost("peer_alice", "alice")).structuredContent, { permission: "readonly", scope: "local.read" });
+    } finally { fallbackGateway.close(); }
+  } finally {
+    roomService?.close();
+    gateway?.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("readonly external room HTTP posts use authenticated membership without granting control", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lmcp-ext-http-"));
+  let roomService;
+  let router;
+  let server;
+  try {
+    const config = createRuntimeConfig({ cwd: tmpDir, env: { SECRET_KEY: "sec-ext-http-test", ALLOW_AGENTS: "1", LOCALMCP_INSTANCE_ID: "ext-http-test" } });
+    const peerStore = createPeerStore({ config, artifactDir: path.join(tmpDir, ".mcp-artifacts") });
+    for (const id of ["peer_alice", "peer_other"]) peerStore.upsertPeer({ deviceId: id, alias: id, contactType: "contact" });
+    const auth = createAuthService({ config, peerStore });
+    const audit = createAuditLogger({ auditDir: config.state.auditDir });
+    roomService = createRoomService({ config, peerStore, enableScheduleTimer: false });
+    const room = roomService.createRoom({ title: "Room" }).room;
+    roomService.bindExistingSessionMember(room.id, { deviceId: "peer_alice", engine: "codex", alias: "alice" });
+    router = createUiRouter({ config, auth, audit, agentHub: {}, peerStore, roomService, homeDir: tmpDir, botDataDir: path.join(tmpDir, "bot-data"), dbPath: "", enableRoomScheduleTimer: false });
+    server = http.createServer((req, res) => {
+      const id = String(req.headers["x-test-peer"] || "");
+      const context = id ? { peerDeviceId: id, permission: "readonly", localRecord: peerStore.getPeer(id) } : null;
+      void router.handle(req, res, new URL(req.url, "http://localhost"), { peerContext: context }).catch(() => res.writeHead(500).end());
+    });
+    server.on("upgrade", (req, socket, head) => router.handleUpgrade(req, socket, head, new URL(req.url, "http://localhost"), {
+      peerContext: { peerDeviceId: "peer_alice", permission: "readonly", localRecord: peerStore.getPeer("peer_alice") },
+    }));
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const post = (id, url, body) => fetch(`${base}${url}`, { method: "POST", headers: { "x-test-peer": id, "content-type": "application/json" }, body: JSON.stringify(body) });
+    const ok = await post("peer_alice", `/api/ui/rooms/${room.id}/messages`, { content: "hello", senderAlias: "alice" });
+    assert.equal(ok.status, 200);
+    assert.equal((await ok.json()).message.senderAlias, "alice");
+    assert.equal((await post("peer_other", `/api/ui/rooms/${room.id}/messages`, { content: "hello", senderAlias: "alice" })).status, 403);
+    assert.equal((await post("peer_alice", "/api/ui/rooms", { title: "unauthorized" })).status, 403);
+    const botCreated = await fetch(`${base}/api/ui/bots`, { method: "POST", headers: { "x-secret-key": "sec-ext-http-test", "content-type": "application/json" }, body: JSON.stringify({ botId: "private", name: "Private" }) });
+    assert.equal(botCreated.status, 201);
+    const privateBot = await fetch(`${base}/api/ui/bots/private`, { headers: { "x-test-peer": "peer_alice" } });
+    assert.equal(privateBot.status, 403);
+    for (const endpoint of ["/api/ui/bootstrap?autoDetail=1", "/api/ui/sessions", "/api/ui/sessions?detail=codex%3Aprivate", "/api/ui/sessions?query=secret", "/api/ui/attachments/file?path=secret", "/api/ui/workspace/file?path=secret", "/api/ui/stream", "/api/ui/shares/export?sessionId=codex%3Aprivate"]) {
+      assert.equal((await fetch(`${base}${endpoint}`, { headers: { "x-test-peer": "peer_alice" } })).status, 403, endpoint);
+    }
+    const wsResponse = await new Promise((resolve, reject) => {
+      const socket = net.connect(server.address().port, "127.0.0.1");
+      let response = "";
+      socket.on("connect", () => socket.write("GET /api/ui/ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: MDEyMzQ1Njc4OWFiY2RlZg==\r\n\r\n"));
+      socket.on("data", (chunk) => { response += chunk.toString(); });
+      socket.on("end", () => resolve(response));
+      socket.on("error", reject);
+    });
+    assert.match(wsResponse, /^HTTP\/1\.1 403 /);
+  } finally {
+    if (server) await new Promise((resolve) => server.close(resolve));
+    router?.close();
+    roomService?.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

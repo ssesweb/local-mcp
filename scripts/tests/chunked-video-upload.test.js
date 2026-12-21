@@ -194,3 +194,21 @@ test("Client chunked uploader confirms >50 MB, resumes received chunks, and retr
   assert.equal(chunk1Attempts, 1);
   assert.equal(progressEvents[progressEvents.length - 1], 100);
 });
+
+test("Chunk failure preserves the first error and never requests a partial merge", async () => {
+  const file = new File(["clip"], "clip.mp4", { type: "video/mp4" });
+  const calls = [];
+  await assert.rejects(uploadFileWithChunks({
+    file,
+    fetchFn: async (url, options) => {
+      const { pathname, searchParams } = new URL(url, "http://localhost");
+      calls.push(pathname.split("/").pop());
+      if (pathname.endsWith("/init")) return Response.json({ ok: true, uploadId: "up_test" });
+      assert.equal(searchParams.get("uploadId"), "up_test");
+      assert.equal(searchParams.get("chunkIndex"), "0");
+      assert.deepEqual(Object.keys(options.headers), ["Content-Type"]);
+      return Response.json({ error: "Upload denied" }, { status: 403 });
+    },
+  }), { message: "Upload denied", statusCode: 403 });
+  assert.deepEqual(calls, ["init", "chunk"]);
+});

@@ -93,6 +93,8 @@ function guessContentType(keyOrName) {
   if (lower.endsWith(".ps1")) return "text/plain; charset=utf-8";
   if (lower.endsWith(".sh")) return "text/x-shellscript; charset=utf-8";
   if (lower.endsWith(".msi")) return "application/x-msi";
+  if (lower.endsWith(".appimage")) return "application/octet-stream";
+  if (lower.endsWith(".deb")) return "application/vnd.debian.binary-package";
   if (lower.endsWith(".dmg")) return "application/x-apple-diskimage";
   if (lower.endsWith(".apk")) return "application/vnd.android.package-archive";
   if (lower.endsWith(".zip")) return "application/zip";
@@ -838,6 +840,8 @@ function mapStableAssetToLatestAlias(name, version) {
     base === "LocalMCP-win-x64-portable.zip" ||
     base === "LocalMCP-mac-arm64.dmg" ||
     base === "LocalMCP-mac-arm64.zip" ||
+    base === "LocalMCP-linux-x64.AppImage" ||
+    base === "LocalMCP-linux-x64.deb" ||
     base === "LocalMCP-android.apk"
   ) {
     return base;
@@ -845,6 +849,8 @@ function mapStableAssetToLatestAlias(name, version) {
   if (!cleanVer) return "";
   if (base === `LocalMCP-${cleanVer}-mac-arm64.zip`) return "LocalMCP-mac-arm64.zip";
   if (base === `LocalMCP-${cleanVer}-mac-arm64.dmg`) return "LocalMCP-mac-arm64.dmg";
+  if (base === `LocalMCP-${cleanVer}-linux-x64.AppImage`) return "LocalMCP-linux-x64.AppImage";
+  if (base === `LocalMCP-${cleanVer}-linux-x64.deb`) return "LocalMCP-linux-x64.deb";
   if (base === `LocalMCP-${cleanVer}-win-x64.msi`) return "LocalMCP-win-x64.msi";
   if (base === `LocalMCP-${cleanVer}-win-x64-portable.zip`) return "LocalMCP-win-x64-portable.zip";
   if (base === `LocalMCP-${cleanVer}-android.apk`) return "LocalMCP-android.apk";
@@ -858,6 +864,8 @@ function isUnversionedLatestAliasBinary(name) {
     base === "LocalMCP-win-x64-portable.zip" ||
     base === "LocalMCP-mac-arm64.dmg" ||
     base === "LocalMCP-mac-arm64.zip" ||
+    base === "LocalMCP-linux-x64.AppImage" ||
+    base === "LocalMCP-linux-x64.deb" ||
     base === "LocalMCP-android.apk"
   );
 }
@@ -1136,7 +1144,7 @@ async function collectGitHubReleaseEntries({
       }
     }
     if (scriptsDir) {
-      for (const scriptName of ["install.ps1", "install.sh"]) {
+      for (const scriptName of ["install.ps1", "install.sh", "install-linux.sh"]) {
         const fp = path.join(scriptsDir, scriptName);
         if (!fs.existsSync(fp)) continue;
         const buf = await fsp.readFile(fp);

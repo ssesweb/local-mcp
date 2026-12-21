@@ -37,10 +37,12 @@ export function buildReleaseNotesMarkdown({
   const winMsiName = `LocalMCP-${ver}-win-x64.msi`;
   const macDmgName = `LocalMCP-${ver}-mac-arm64.dmg`;
   const winZipName = `LocalMCP-${ver}-win-x64-portable.zip`;
+  const androidApkName = `LocalMCP-${ver}-android.apk`;
 
   const winMsiUrl = `${dlBase}/${winMsiName}`;
   const macDmgUrl = `${dlBase}/${macDmgName}`;
   const winZipUrl = `${dlBase}/${winZipName}`;
+  const androidApkUrl = `${dlBase}/${androidApkName}`;
 
   const notesI18n = versionMeta?.notesI18n && typeof versionMeta.notesI18n === "object"
     ? versionMeta.notesI18n
@@ -64,7 +66,10 @@ export function buildReleaseNotesMarkdown({
   lines.push("| :--- | :--- | :--- |");
   lines.push(`| **Windows** | [**${winMsiName}**](${winMsiUrl}) | Windows 10/11 (x64) |`);
   lines.push(`| **macOS** | [**${macDmgName}**](${macDmgUrl}) | Apple Silicon (arm64) |`);
+  lines.push(`| **Linux x64 (AppImage)** | [**LocalMCP-${ver}-linux-x64.AppImage**](${dlBase}/LocalMCP-${ver}-linux-x64.AppImage) | AppImage |`);
+  lines.push(`| **Linux x64 (deb)** | [**LocalMCP-${ver}-linux-x64.deb**](${dlBase}/LocalMCP-${ver}-linux-x64.deb) | Debian / Ubuntu |`);
   lines.push(`| **Windows Portable** | [**${winZipName}**](${winZipUrl}) | Portable ZIP |`);
+  lines.push(`| **Android** | [**${androidApkName}**](${androidApkUrl}) | Android 8.0+ (APK) |`);
   lines.push("");
   lines.push("**macOS**");
   lines.push("```bash");
@@ -542,7 +547,7 @@ export async function translatePreviewChangelogNotes({
 }
 
 function normalizePreviewTargets(rawTargets, fallbackTargets = []) {
-  const order = ["android", "win", "mac", "npm"];
+  const order = ["android", "win", "mac", "linux", "npm"];
   const src = rawTargets !== null && rawTargets !== undefined && rawTargets !== ""
     ? rawTargets
     : fallbackTargets;
@@ -552,7 +557,7 @@ function normalizePreviewTargets(rawTargets, fallbackTargets = []) {
   }
   const str = String(src || "").trim().toLowerCase();
   if (!str || str === "all") return [...order];
-  const alias = { android: "android", apk: "android", win: "win", windows: "win", mac: "mac", macos: "mac", darwin: "mac", npm: "npm", cli: "npm" };
+  const alias = { android: "android", apk: "android", win: "win", windows: "win", mac: "mac", macos: "mac", darwin: "mac", linux: "linux", npm: "npm", cli: "npm" };
   const set = new Set();
   for (const tok of str.split(",").map((s) => s.trim()).filter(Boolean)) {
     if (tok === "all") return [...order];
@@ -634,7 +639,7 @@ export function buildPreviewReleaseNotesMarkdown({
   const stg = String(stage || versionMeta?.stage || inferredStage).trim();
   const srcVer = String(sourceVersion || versionMeta?.sourceVersion || "").trim();
   const targetList = normalizePreviewTargets(targets, versionMeta?.targets);
-  const targetsDisplay = targetList.length === 4 || targetList.length === 0 ? "all" : targetList.join(",");
+  const targetsDisplay = targetList.length === 5 || targetList.length === 0 ? "all" : targetList.join(",");
   const hasBuiltTarget = (name) => isRolling || targetList.length === 0 || targetList.includes(name);
 
   const fullSha = String(commitSha || versionMeta?.commitSha || "").trim();
@@ -667,6 +672,12 @@ export function buildPreviewReleaseNotesMarkdown({
   if (hasBuiltTarget("mac")) {
     const dmgName = isRolling ? "LocalMCP-preview-mac-arm64.dmg" : `LocalMCP-${pv}-mac-arm64.dmg`;
     lines.push(`| **macOS Apple Silicon (DMG)** | [**${dmgName}**](${dlBase}/${dmgName}) |`);
+  }
+  if (hasBuiltTarget("linux") && (!isRolling || versionMeta?.downloads?.linuxAppImage)) {
+    const app = isRolling ? "LocalMCP-preview-linux-x64.AppImage" : `LocalMCP-${pv}-linux-x64.AppImage`;
+    const deb = isRolling ? "LocalMCP-preview-linux-x64.deb" : `LocalMCP-${pv}-linux-x64.deb`;
+    lines.push(`| **Linux x64 (AppImage)** | [**${app}**](${dlBase}/${app}) |`);
+    lines.push(`| **Linux x64 (deb)** | [**${deb}**](${dlBase}/${deb}) |`);
   }
   if (hasBuiltTarget("npm")) {
     const npmCmd = isRolling

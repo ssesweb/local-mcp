@@ -1,3 +1,4 @@
+import { skipOrFailPlaywright } from "./helpers/playwright-gate.js";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -408,7 +409,7 @@ test("RFC 6455 /api/ui/ws enforces auth, origin, secret rotation, Ping/Pong, fra
 test("Playwright E2E: /api/ui/ws reuses 1 connection across 5 sessions, Calm mobile UI under 600ms API delay, and 4.5s disconnect grace period", async (t) => {
   const pyBin = resolvePythonPlaywrightBin();
   if (!pyBin) {
-    t.skip("Python playwright package is unavailable in this environment");
+    skipOrFailPlaywright(t, "Python playwright package is unavailable in this environment");
     return;
   }
 
@@ -693,7 +694,7 @@ with sync_playwright() as p:
     90000
   );
   if (pyRes.stdout.includes("NO_BROWSER")) {
-    t.skip("No Chromium/Edge/Chrome browser binary available for Playwright");
+    skipOrFailPlaywright(t, "No Chromium/Edge/Chrome browser binary available for Playwright");
     return;
   }
   assert.equal(pyRes.status, 0, `WS E2E test failed:\nSTDOUT:\n${pyRes.stdout}\nSTDERR:\n${pyRes.stderr}`);
@@ -704,7 +705,7 @@ with sync_playwright() as p:
 test("Playwright E2E: blocked /api/ui/ws seamlessly falls back to 1 persistent SSE EventSource + POST /api/ui/stream/subscribe across 5 sessions", async (t) => {
   const pyBin = resolvePythonPlaywrightBin();
   if (!pyBin) {
-    t.skip("Python playwright package is unavailable in this environment");
+    skipOrFailPlaywright(t, "Python playwright package is unavailable in this environment");
     return;
   }
 
@@ -842,7 +843,7 @@ with sync_playwright() as p:
     90000
   );
   if (pyRes.stdout.includes("NO_BROWSER")) {
-    t.skip("No Chromium/Edge/Chrome browser binary available for Playwright");
+    skipOrFailPlaywright(t, "No Chromium/Edge/Chrome browser binary available for Playwright");
     return;
   }
   assert.equal(pyRes.status, 0, `SSE fallback E2E test failed:\nSTDOUT:\n${pyRes.stdout}\nSTDERR:\n${pyRes.stderr}`);

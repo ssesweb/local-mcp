@@ -301,3 +301,37 @@ export async function probeBestMobileOrigin(candidates, fallbackOrigin = "", fet
     });
   });
 }
+
+export async function probeMatchingMobileOrigin(candidates, fallbackOrigin, expectedDeviceId, fetchImpl = globalThis.fetch) {
+  const expected = String(expectedDeviceId || "").trim();
+  if (!expected || typeof fetchImpl !== "function") return "";
+  const origins = [];
+  for (const value of [...(Array.isArray(candidates) ? candidates : []), fallbackOrigin]) {
+    try {
+      const url = new URL(String(value || "").trim());
+      if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) continue;
+      if (!origins.includes(url.origin)) origins.push(url.origin);
+    } catch {}
+  }
+  const controllers = origins.map(() => new AbortController());
+  try {
+    return await Promise.any(origins.map(async (origin, index) => {
+      const timer = setTimeout(() => controllers[index].abort(), 1500);
+      try {
+        const response = await fetchImpl(`${origin}/health`, {
+          method: "GET", credentials: "omit", cache: "no-store", redirect: "error", signal: controllers[index].signal,
+        });
+        if (!response.ok) throw new Error("health unavailable");
+        const body = await response.json();
+        if (String(body?.deviceId || "").trim() !== expected) throw new Error("device mismatch");
+        return origin;
+      } finally {
+        clearTimeout(timer);
+      }
+    }));
+  } catch {
+    return "";
+  } finally {
+    controllers.forEach((controller) => controller.abort());
+  }
+}

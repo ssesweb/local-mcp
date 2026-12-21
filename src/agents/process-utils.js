@@ -162,7 +162,12 @@ export function resolveElectronNodeExecPath(
 /**
  * Resolve a CLI binary and arguments into a shell-free spawn specification.
  */
-export function resolveCliInvocation(bin, args = [], baseEnv = childEnvironment()) {
+export function resolveCliInvocation(
+  bin,
+  args = [],
+  baseEnv = childEnvironment(),
+  { platform = PLATFORM } = {}
+) {
   const env = { ...buildSilentCliEnv(baseEnv), FORCE_COLOR: "0" };
   const needsElectronNode = shouldInjectElectronRunAsNode();
   const nodeExec = needsElectronNode ? resolveElectronNodeExecPath() : process.execPath;
@@ -170,16 +175,17 @@ export function resolveCliInvocation(bin, args = [], baseEnv = childEnvironment(
   if (/\.(?:cjs|mjs|js)$/i.test(bin)) {
     return { bin: nodeExec, args: [bin, ...args], env: electronNodeEnv };
   }
-  if (PLATFORM === "win32" && /\.(cmd|bat)$/i.test(bin)) {
-    const name = path.basename(bin, path.extname(bin)).toLowerCase();
+  if (platform === "win32" && /\.(cmd|bat)$/i.test(bin)) {
+    const pathApi = path.win32;
+    const name = pathApi.basename(bin, pathApi.extname(bin)).toLowerCase();
     const nodeEntry = resolveNodeEntryFromNpmCmdShim(bin, name);
     if (nodeEntry) {
       return { bin: nodeExec, args: [nodeEntry, ...args], env: electronNodeEnv };
     }
     if (name === "dsh") {
-      const binDir = path.dirname(bin);
-      const hostExe = path.resolve(binDir, "..", "..", "..", "..", "DeepSeek Harness.exe");
-      const cliEntry = path.resolve(
+      const binDir = pathApi.dirname(bin);
+      const hostExe = pathApi.resolve(binDir, "..", "..", "..", "..", "DeepSeek Harness.exe");
+      const cliEntry = pathApi.resolve(
         binDir,
         "..",
         "..",
@@ -200,7 +206,7 @@ export function resolveCliInvocation(bin, args = [], baseEnv = childEnvironment(
         };
       }
     }
-    const comSpec = process.env.ComSpec || "cmd.exe";
+    const comSpec = baseEnv?.ComSpec || baseEnv?.COMSPEC || process.env.ComSpec || "cmd.exe";
     return { bin: comSpec, args: ["/d", "/c", bin, ...args], env };
   }
   return { bin, args, env };

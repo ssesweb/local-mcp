@@ -7,6 +7,7 @@ import {
   consumeMcpResultNotice,
 } from "../core/updater-client.js";
 import { createAgentTools } from "./agents.js";
+import { isSessionDeepLinkRef } from "../agents/session-read.js";
 import { createDesktopCuaTools } from "./desktop-cua.js";
 import { createDiagnosticsTools } from "./diagnostics.js";
 import { createFilesystemTools } from "./filesystem.js";
@@ -50,6 +51,7 @@ export function createToolRegistry({
   getAgentHub = null,
   getLoadedAgentHub = null,
   ensureRoomService = null,
+  getSessionController = null,
   portProxy,
   onToolsChanged,
   peerGateway = null,
@@ -70,7 +72,7 @@ export function createToolRegistry({
   const fsTools = createFilesystemTools({ config, auth });
   const guiTools = createWindowsGuiTools({ config, auth });
   const cuaTools = createDesktopCuaTools({ config, auth });
-  const agentTools = createAgentTools({ config, auth, agentHub, getAgentHub, ensureRoomService });
+  const agentTools = createAgentTools({ config, auth, agentHub, getAgentHub, ensureRoomService, getSessionController });
   const proxyTools = createPortProxyTools({ config, auth, portProxy });
 
   const byName = new Map();
@@ -282,6 +284,13 @@ export function createToolRegistry({
 
     const started = Date.now();
     const callerId = authContext?.caller?.id ? String(authContext.caller.id) : undefined;
+    const isPeerContext = authContext?.kind === "peer" || authContext?.forwarded === true;
+    const peerAuditMeta = {
+      ...(authContext?.peerId ? { peerDeviceId: String(authContext.peerId) } : {}),
+      ...(authContext?.correlationId ? { correlationId: String(authContext.correlationId) } : {}),
+      ...(isPeerContext ? { forwarded: true } : {}),
+      ...(isPeerContext && authContext?.permission ? { permission: String(authContext.permission) } : {}),
+    };
 
     const peersActive = Boolean(peerGateway?.hasPeers?.());
     const isListDevicesCall =
@@ -297,17 +306,27 @@ export function createToolRegistry({
       args &&
       typeof args === "object" &&
       String((toolName === "agent_dispatch" ? args.target : args.to_agent) || "").startsWith("@");
+    const hasDeepLinkTarget =
+      Boolean(peerGateway) &&
+      toolName === "agent_notify" &&
+      args &&
+      typeof args === "object" &&
+      (isSessionDeepLinkRef(args.to_agent) || isSessionDeepLinkRef(args.anchor));
 
     let argsToValidate = args;
-    if (peerGateway && (peersActive || isListDevicesCall || hasAtPrefixDispatch)) {
+    if (peerGateway && (peersActive || isListDevicesCall || hasAtPrefixDispatch || hasDeepLinkTarget)) {
       const route = peerGateway.resolveCallRoute(toolName, args);
       if (route.mode === "error") {
         await audit?.record?.({
           tool: toolName,
           ok: false,
+          ...(route.errorResult?.structuredContent?.code
+            ? { errorCode: String(route.errorResult.structuredContent.code) }
+            : {}),
           authKind: authContext?.kind || "anonymous",
           durationMs: Date.now() - started,
           ...(callerId ? { caller: callerId } : {}),
+          ...peerAuditMeta,
         });
         return route.errorResult;
       }
@@ -324,14 +343,16 @@ export function createToolRegistry({
       await audit?.record?.({
         tool: toolName,
         ok: false,
+        errorCode: "INVALID_ARGUMENTS",
         authKind: authContext?.kind || "anonymous",
         durationMs: Date.now() - started,
         ...(callerId ? { caller: callerId } : {}),
+        ...peerAuditMeta,
       });
       return errorResult(new Error(msg));
     }
 
-    if (peerGateway && (peersActive || hasAtPrefixDispatch)) {
+    if (peerGateway && (peersActive || hasAtPrefixDispatch || hasDeepLinkTarget)) {
       const route = peerGateway.resolveCallRoute(toolName, args);
       if (route.mode === "remote") {
         return peerGateway.callTool(toolName, args, authContext, null);
@@ -356,18 +377,24 @@ export function createToolRegistry({
       await audit.record({
         tool: toolName,
         ok: !result?.isError,
+        ...(result?.isError && result?.structuredContent?.code
+          ? { errorCode: String(result.structuredContent.code) }
+          : {}),
         authKind: authContext.kind,
         durationMs: Date.now() - started,
         ...(callerId ? { caller: callerId } : {}),
+        ...peerAuditMeta,
       });
       return result;
     } catch (error) {
       await audit.record({
         tool: toolName,
         ok: false,
+        ...(typeof error?.code === "string" ? { errorCode: error.code } : {}),
         authKind: authContext.kind,
         durationMs: Date.now() - started,
         ...(callerId ? { caller: callerId } : {}),
+        ...peerAuditMeta,
       });
       return errorResult(error);
     }

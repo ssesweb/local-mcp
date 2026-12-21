@@ -11,6 +11,7 @@ import {
   shouldConfirmLargeUpload,
   UPLOAD_CONCURRENCY,
   uploadFileWithChunks,
+  videoPoster,
 } from "/assets/composer-attachments.js";
 import {
   clearBootSnapshot,
@@ -48,6 +49,7 @@ import {
 import {
   parseMobileConnectInput,
   probeBestMobileOrigin,
+  probeMatchingMobileOrigin,
 } from "/assets/mobile-connect-helpers.js";
 import {
   createMobileNotificationGate,
@@ -108,6 +110,7 @@ import {
   resolveUiLocale,
 } from "/assets/copy.js";
 import { escHtml as esc, parseFileLink, renderDiffLines, renderMarkdown } from "/assets/markdown.js";
+import { splitAssistantMemoryCitation } from "/assets/assistant-citation.js";
 import { ensureEngineIconSprite, renderEngineIconMarkup } from "/assets/engine-icons.js";
 import { buildEnvSafeReplacement, detectPotentialSecret } from "/assets/secret-env-helpers.js";
 import {
@@ -149,6 +152,7 @@ import {
   buildRoomMentionOptions,
   rankLocalSkills,
   renderRoomComposerChipsMarkup,
+  renderVideoAttachmentChip,
   renderRoomComposerMarkup,
   renderRoomHeaderMarkup,
   renderRoomPopoverMarkup,
@@ -159,6 +163,7 @@ import {
   renderRoomRightPaneMarkup,
 } from "/assets/room-side-module.js";
 import {
+  buildOwnDeviceList,
   formatCleanDeviceName,
   renderAskUserQuestionCardMarkup,
   renderDesktopLeftRailMarkup,
@@ -849,6 +854,19 @@ const state = {
   deviceSelectorOpen: false,
   showPeersModal: false,
   showAddExternalContactModal: false,
+  externalContactEditingId: "",
+  externalContactScanPending: false,
+  externalContactCameraActive: false,
+  externalContactDraft: "",
+  externalContactPreview: null,
+  externalContactEditDraft: null,
+  botManagerOpen: false,
+  botEditor: null,
+  botChat: null,
+  botDeliveries: new Map(Object.entries(readJsonStorage("lmcp_ui_bot_deliveries", {}))),
+  botList: [],
+  botSaving: false,
+  botPermissionState: null,
   addingExternalContact: false,
   peersModalLoading: false,
   peersDiscovery: { active: false, nearby: [], pendingRequests: [] },
@@ -1095,6 +1113,9 @@ const state = {
   botTemplates: [],
   activeRoomId: "",
   activeRoomDetail: null,
+  roomFilePreviewRoomId: "",
+  roomFilePreviewPath: "",
+  roomFilePreviewVisible: false,
   roomRightTab: "nodes",
   roomMasterMenuOpen: false,
   roomComposerPopover: "",
@@ -2039,7 +2060,7 @@ function renderTurnMarkdownCached(detailId, item, baseDir = "", { isStreaming = 
   const effectiveBase =
     baseDir || (state.activeDetail?.id === detailId ? state.activeDetail?.cwd : "") || getActiveWorkspaceCwd() || "";
   const mobileFlag = `${isMobileContainerEnv() ? "m" : "w"}:${isAppInBackground() ? "bg" : "fg"}`;
-  const key = `${detailId}|${seqKey}|${item?.kind || ""}|${copyLbl}|${effectiveBase}|${mobileFlag}|${hashTextFnv1a(item?.text || "")}`;
+  const key = `${detailId}|${seqKey}|${item?.kind || ""}|${copyLbl}|${effectiveBase}|${mobileFlag}|${isStreaming ? "stream" : "settled"}|${hashTextFnv1a(item?.text || "")}`;
   if (isStreaming && streamingMdCache.key === key) {
     return streamingMdCache.html;
   }
@@ -2049,7 +2070,10 @@ function renderTurnMarkdownCached(detailId, item, baseDir = "", { isStreaming = 
     markdownHtmlCache.set(key, html);
     return html;
   }
-  const html = renderMarkdown(item?.text || "", {
+  const visibleText = item?.kind === "assistant"
+    ? splitAssistantMemoryCitation(item.text, { isStreaming }).text
+    : item?.text || "";
+  const html = renderMarkdown(visibleText, {
     copyCodeLabel: copyLbl,
     resolveLocalImageUrl: (filePath) => buildMarkdownLocalImageUrl(filePath, effectiveBase),
   });
@@ -3078,7 +3102,7 @@ function dismissToast(id, { immediate = false } = {}) {
 }
 
 function pushToast(message, isError = false, opts = {}) {
-  const text = isError ? localizeVisibleError(message, wbCopy()) : String(message || "").trim();
+  const text = isError && !opts.localized ? localizeVisibleError(message, wbCopy()) : String(message || "").trim();
   if (!text) return "";
   const errFlag = Boolean(isError);
   const durationMs =
@@ -4493,11 +4517,17 @@ function getTargetAllowedEngines() {
   return allowed.map((x) => String(x || "").trim().toLowerCase()).filter(Boolean);
 }
 
-function hasMultiDeviceSwitcher() {
-  const ownDevices = (Array.isArray(state.peersDevices) ? state.peersDevices : []).filter(
-    (d) => d && d.contactType !== "contact"
-  );
-  return ownDevices.length >= 2;
+function getDeviceSwitcherDevices() {
+  const isAndroid = isEmbeddedAndroidShell();
+  const activeMobile = isAndroid ? readActiveMobileDevice() : null;
+  return buildOwnDeviceList({
+    isAndroid,
+    savedDevices: isAndroid ? listSavedMobileDevices() : [],
+    peerDevices: state.peersDevices || [],
+    activeDeviceId: state.activeDeviceId || activeMobile?.deviceId || state.hostDeviceId || state.deviceId || "",
+    activeOrigin: isAndroid ? getMobileApiBaseUrl() || activeMobile?.origin || "" : resolveApiOrigin(),
+    serverName: state.serverName || activeMobile?.alias || "LocalMCP",
+  });
 }
 
 function toActiveDeviceUiUrl(rawUrl) {
@@ -4882,7 +4912,7 @@ function resolveRequestTimeoutMs(pathOrUrl, options = {}) {
     return HTTP_PING_TIMEOUT_MS;
   }
   if (
-    /^\/api\/(?:peers\/[^/]+\/)?ui\/attachments\/upload$/i.test(pathname) ||
+    /^\/api\/(?:peers\/[^/]+\/)?ui\/attachments\/upload(?:\/(?:init|chunk|complete))?$/i.test(pathname) ||
     /^\/api\/(?:peers\/[^/]+\/)?ui\/workspace\/file-raw$/i.test(pathname) ||
     /^\/api\/(?:peers\/[^/]+\/)?ui\/media\//i.test(pathname) ||
     pathname === "/api/mobile/update-apk"
@@ -4900,8 +4930,33 @@ function isTransientNetworkError(err) {
   return msg.includes("network") || msg.includes("failed to fetch") || msg.includes("timeout");
 }
 
+// Fetch has no request-body progress events. Keep auth, routing and timeouts in unifiedFetch.
+function sendUploadWithProgress(url, options, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    const abort = () => xhr.abort();
+    xhr.open("POST", url);
+    xhr.withCredentials = options.credentials === "include";
+    for (const [key, value] of Object.entries(options.headers)) xhr.setRequestHeader(key, value);
+    xhr.upload.onprogress = (event) => onProgress(event.loaded);
+    xhr.onerror = () => reject(new TypeError("Failed to fetch"));
+    xhr.onabort = () => reject(new DOMException("Aborted", "AbortError"));
+    xhr.onload = () => {
+      const headers = new Headers();
+      for (const line of xhr.getAllResponseHeaders().split(/\r?\n/)) {
+        const sep = line.indexOf(":");
+        if (sep > 0) headers.append(line.slice(0, sep), line.slice(sep + 1).trim());
+      }
+      resolve(new Response(xhr.responseText || null, { status: xhr.status, headers }));
+    };
+    xhr.onloadend = () => options.signal.removeEventListener("abort", abort);
+    options.signal.addEventListener("abort", abort, { once: true });
+    xhr.send(options.body);
+  });
+}
+
 async function unifiedFetch(pathOrUrl, options = {}) {
-  const { skipDefaultJsonContentType = false, timeoutMs: _rawTimeoutMs, retries: _rawRetries, bypassP2p: _bp, trackRtt: _tr, ...restOptions } =
+  const { onUploadProgress, skipDefaultJsonContentType = false, timeoutMs: _rawTimeoutMs, retries: _rawRetries, bypassP2p: _bp, trackRtt: _tr, ...restOptions } =
     options || {};
   const callerSignal = restOptions.signal || null;
   if (callerSignal?.aborted) {
@@ -4955,12 +5010,10 @@ async function unifiedFetch(pathOrUrl, options = {}) {
         : null;
 
     try {
-      const res = await fetch(targetUrl, {
-        ...restOptions,
-        signal: attemptCtl.signal,
-        credentials,
-        headers,
-      });
+      const request = { ...restOptions, signal: attemptCtl.signal, credentials, headers };
+      const res = onUploadProgress && typeof XMLHttpRequest !== "undefined"
+        ? await sendUploadWithProgress(targetUrl, request, onUploadProgress)
+        : await fetch(targetUrl, request);
       handleMobileTokenHeadersFromResponse(res);
       return res;
     } catch (err) {
@@ -5193,6 +5246,34 @@ function resolveP2pRpcRequest(url, options = {}) {
   return null;
 }
 
+const HANDOFF_ERROR_COPY_KEYS = Object.freeze({
+  HANDOFF_IN_PROGRESS: "handoffErrorInProgress",
+  HANDOFF_STORAGE_UNAVAILABLE: "handoffErrorStorage",
+  HANDOFF_CONFLICT: "handoffErrorConflict",
+  HANDOFF_RESULT_UNKNOWN: "handoffErrorResultUnknown",
+  HANDOFF_SOURCE_UNVERIFIED: "handoffErrorSourceUnverified",
+  HANDOFF_SOURCE_BUSY: "handoffErrorSourceBusy",
+  HANDOFF_SAVE_FAILED: "handoffErrorSave",
+});
+
+function handoffErrorCopy(result) {
+  const code = String(result?.data?.code || "");
+  const key = Object.hasOwn(HANDOFF_ERROR_COPY_KEYS, code) ? HANDOFF_ERROR_COPY_KEYS[code] : "";
+  return key ? String(roomCopy()?.[key] || "") : "";
+}
+
+function localizedHandoffError(result, fallback) {
+  return String(handoffErrorCopy(result) || result?.data?.error || result?.error || fallback);
+}
+
+function handoffSuccessNotice(target, boundary) {
+  const copy = roomCopy();
+  const success = String(copy.handoffSuccessToast || "Handed off to {target}").replace("{target}", target);
+  if (boundary?.sessionIdleVerified === true && boundary?.detachedProcessesVerified === true && boundary?.exclusiveOwnershipVerified === true) return success;
+  const notice = String(copy.handoffBackgroundNotice || "Background tasks may still run, and another client may wake the previous conversation.");
+  return `${success} ${notice}`;
+}
+
 async function apiFetch(url, options = {}) {
   const targetUrl = options.bypassDeviceRewrite ? url : toActiveDeviceUiUrl(url);
   const t0 = nowPerfMs();
@@ -5411,6 +5492,7 @@ function hasAnyOpenModal() {
       state.showEnvSecretModal ||
       state.showPeersModal ||
       state.showAddExternalContactModal ||
+      state.botManagerOpen ||
       state.showAppInstallModal ||
       state.roomModal ||
       state.filesDeleteModal ||
@@ -5533,7 +5615,7 @@ function closeAllTransientMenus({ patch = true } = {}) {
 }
 
 function closeActiveModal({ patch = true } = {}) {
-  if (state.filesDeleteModal?.deleting || state.shareModal?.busy) return false;
+  if (state.filesDeleteModal?.deleting || state.shareModal?.busy || state.addingExternalContact || state.botSaving) return false;
   if (!hasAnyOpenModal()) return false;
   const wasPeersOpen = Boolean(state.showPeersModal);
   state.showCreateModal = false;
@@ -5543,6 +5625,15 @@ function closeActiveModal({ patch = true } = {}) {
   state.showQuotaModal = false;
   state.showPeersModal = false;
   state.showAddExternalContactModal = false;
+  stopExternalContactCamera();
+  state.botManagerOpen = false;
+  state.botEditor = null;
+  state.botChat = null;
+  state.botPermissionState = null;
+  state.externalContactEditingId = "";
+  state.externalContactDraft = "";
+  state.externalContactPreview = null;
+  state.externalContactEditDraft = null;
   state.addingExternalContact = false;
   state.showAppInstallModal = false;
   state.roomModal = "";
@@ -6305,6 +6396,7 @@ const mobileHistory = createMobileHistoryController({
 let bootedMobileOrigin = "";
 
 async function resetWorkbenchForNativeOriginSwitch(nextDeviceId = "", { hasPendingRoute = false } = {}) {
+  stopExternalContactCamera();
   const cleanId = String(nextDeviceId || "").trim();
   stopLiveTransport();
   abortOlderLoad();
@@ -6324,6 +6416,11 @@ async function resetWorkbenchForNativeOriginSwitch(nextDeviceId = "", { hasPendi
   state.activeDeviceId = cleanId;
   state.deviceId = cleanId;
   state.peersDevices = [];
+  state.botList = [];
+  state.botManagerOpen = false;
+  state.botEditor = null;
+  state.botChat = null;
+  state.botPermissionState = null;
   state.selectedId = "";
   state.activeDetail = null;
   state.activeRoomId = "";
@@ -7168,7 +7265,18 @@ if (typeof window !== "undefined") {
     }
     return false;
   };
-  window.__lmcpOnQrScanned = (raw) => handleInAppQrOrDeepLink(raw);
+  window.__lmcpOnQrScanned = (raw) => {
+    if (state.externalContactScanPending) {
+      state.externalContactScanPending = false;
+      const input = document.getElementById("ext-contact-uri");
+      if (state.showAddExternalContactModal && input instanceof HTMLInputElement) {
+        input.value = String(raw || "").trim();
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+      return;
+    }
+    handleInAppQrOrDeepLink(raw);
+  };
   window.__lmcpOnDeepLink = (raw) => handleInAppQrOrDeepLink(raw);
   window.__lmcpOnLanPeersUpdated = (jsonText) => {
     try {
@@ -8527,6 +8635,7 @@ async function bootstrap() {
     }
     state.listLoading = false;
     if (!state.authenticated) return false;
+    if (state.mobileTab === "contacts") void refreshBotList();
     if (loaded) {
       patchShellRegionsAfterSWR({
         syncHeaderMeta: true,
@@ -8737,7 +8846,9 @@ async function refreshModelsCatalog({ refresh = false } = {}) {
     if (res.ok && res.data?.modelsByEngine) {
       state.modelsByEngine = res.data.modelsByEngine;
       state.modelsFetchedAt = Date.now();
-      if (state.showCreateModal || state.openCombo === "composer-model") {
+      if (state.botManagerOpen && state.botEditor) {
+        render({ skipHistorySync: true });
+      } else if (state.showCreateModal || state.openCombo === "composer-model") {
         if (state.showCreateModal) syncCreateModelSelection(state.createEngine, { resetFromSaved: false });
         render();
       } else if (state.activeDetail) {
@@ -10288,12 +10399,12 @@ async function ensureSkillsLoaded({ force = false, background = false } = {}) {
 }
 
 function getActiveWorkspaceCwd() {
-  return state.activeDetail?.cwd || state.allowedRoots[0] || "";
+  return (state.activeRoomId && state.activeRoomDetail?.room?.cwd) || state.activeDetail?.cwd || state.allowedRoots[0] || "";
 }
 
 function getActiveWorkspaceProjectContextKey() {
-  const detail = state.activeDetail || state.sessions.find((s) => s.id === state.selectedId) || null;
-  const cwd = detail?.cwd || state.allowedRoots[0] || "";
+  const detail = state.activeRoomId ? null : state.activeDetail || state.sessions.find((s) => s.id === state.selectedId) || null;
+  const cwd = (state.activeRoomId && state.activeRoomDetail?.room?.cwd) || detail?.cwd || state.allowedRoots[0] || "";
   return resolveWorkspaceContextKey({
     cwd,
     projectKey: detail?.projectKey || "",
@@ -10796,8 +10907,34 @@ function filterBatchWithLargeFileConfirm(batch) {
   return accepted;
 }
 
+function patchVideoProgress(items, localId) {
+  const item = items.find((att) => att.localId === localId);
+  if (!item) return true;
+  if (!item.isVideo) return false;
+  const chip = document.getElementById("transfer-" + localId);
+  if (!chip || chip.dataset.phase !== item.phase) return false;
+  const pct = chip.querySelector(".transfer-percent");
+  const bar = chip.querySelector("progress");
+  if (pct && bar) {
+    pct.textContent = item.uploadProgress + "%";
+    bar.value = item.uploadProgress;
+  }
+  return true;
+}
+
+function trackAttachmentProgress(localId, updateJobItem) {
+  let previous = "";
+  return (phase, percent) => {
+    const key = phase + percent;
+    if (key === previous) return;
+    previous = key;
+    updateJobItem(localId, (item) => ({ ...item, phase, uploadProgress: percent }), true);
+  };
+}
+
 async function uploadSingleOrChunkedAttachment({
   uploadFile,
+  signal,
   sessionId,
   cwd = "",
   onProgress = null,
@@ -10807,6 +10944,7 @@ async function uploadSingleOrChunkedAttachment({
   if (Number(uploadFile.size || 0) > CHUNKED_UPLOAD_THRESHOLD_BYTES && typeof uploadFile.slice === "function") {
     return uploadFileWithChunks({
       file: uploadFile,
+      signal,
       sessionId,
       cwd,
       weakNet: isWeakOrSaveDataNetwork(),
@@ -10831,6 +10969,10 @@ async function uploadSingleOrChunkedAttachment({
     method: "POST",
     headers,
     body: uploadFile,
+    signal,
+    onUploadProgress: (loaded) => onProgress?.({
+      percent: Math.min(99, Math.floor(loaded * 100 / Math.max(1, uploadFile.size))),
+    }),
     skipDefaultJsonContentType: true,
   });
   const data = await resp.json().catch(() => ({}));
@@ -10864,6 +11006,9 @@ async function handleComposerFiles(fileList, sid) {
       previewUrl: "",
       compressed: false,
       originalSize: Number(rawFile.size || 0),
+      isVideo: isVideoAttachmentFile(rawFile),
+      phase: "prepare",
+      controller: new AbortController(),
       uploading: true,
     };
     return { localId, rawFile, pendingItem };
@@ -10873,25 +11018,35 @@ async function handleComposerFiles(fileList, sid) {
   patchComposerAttachmentTray();
   patchComposerSendButton();
 
-  const updateJobItem = (localId, updater) => {
+  const updateJobItem = (localId, updater, progressOnly = false) => {
     const listNow = state.attachmentsBySession.get(sid) || [];
     const next = listNow
       .map((item) => (item.localId === localId ? updater(item) : item))
       .filter(Boolean);
     state.attachmentsBySession.set(sid, next);
+    if (state.activeDetail?.id !== sid || (progressOnly && patchVideoProgress(next, localId))) return;
     patchComposerAttachmentTray();
     patchComposerSendButton();
   };
 
-  await runWithConcurrency(jobs, UPLOAD_CONCURRENCY, async ({ localId, rawFile }) => {
+  await runWithConcurrency(jobs, UPLOAD_CONCURRENCY, async ({ localId, rawFile, pendingItem }) => {
+    const { signal } = pendingItem.controller;
+    if (signal.aborted) return;
+    const progress = trackAttachmentProgress(localId, updateJobItem);
+    if (pendingItem.isVideo) {
+      void videoPoster(rawFile).then((poster) => {
+        if (!signal.aborted) updateJobItem(localId, (item) => ({ ...item, poster }));
+      }).catch(() => {});
+    }
     let processed;
     try {
-      processed = isVideoAttachmentFile(rawFile)
-        ? await compressVideoFileForUpload(rawFile)
+      processed = pendingItem.isVideo
+        ? await compressVideoFileForUpload(rawFile, { signal, onProgress: (p) => progress("compress", p) })
         : await compressImageFileForUpload(rawFile);
     } catch {
       processed = { file: rawFile, compressed: false, originalSize: rawFile.size, finalSize: rawFile.size };
     }
+    if (signal.aborted) return;
     const uploadFile = processed.file;
     if (uploadFile.size > MAX_CLIENT_ATTACHMENT_BYTES) {
       updateJobItem(localId, () => null);
@@ -10914,6 +11069,7 @@ async function handleComposerFiles(fileList, sid) {
       compressed: Boolean(processed.compressed),
       originalSize: processed.originalSize || rawFile.size,
       uploading: true,
+      phase: "upload",
       uploadProgress: 0,
     }));
 
@@ -10922,13 +11078,10 @@ async function handleComposerFiles(fileList, sid) {
         uploadFile,
         sessionId: sid,
         cwd: sessionCwd,
-        onProgress: ({ percent }) => {
-          updateJobItem(localId, (item) => ({
-            ...item,
-            uploadProgress: percent,
-          }));
-        },
+        signal,
+        onProgress: ({ percent }) => progress("upload", percent),
       });
+      if (signal.aborted) return;
       const nextAtt = { ...savedAttachment };
       const rawServerPreviewUrl = nextAtt.previewUrl ? toActiveDeviceUiUrl(nextAtt.previewUrl) : "";
       if (nextAtt.previewUrl) nextAtt.previewUrl = rawServerPreviewUrl;
@@ -10955,7 +11108,7 @@ async function handleComposerFiles(fileList, sid) {
         try { URL.revokeObjectURL(localPreviewUrl); } catch {}
       }
       updateJobItem(localId, () => null);
-      pushToast(err?.message || wbCopy().uploadFailed || "Attachment upload failed", true);
+      if (!signal.aborted) pushToast(err?.message || wbCopy().uploadFailed || "Attachment upload failed", true);
     }
   });
 }
@@ -11320,6 +11473,9 @@ function applyOpenedWorkspaceFileData(
     routeKind,
     relPath: derivedRel,
   };
+  if (state.roomFilePreviewRoomId === state.activeRoomId && state.roomFilePreviewPath === normalizedPath) {
+    state.roomFilePreviewPath = state.openFile.path || normalizedPath;
+  }
   ensureRightFileTab(
     {
       path: state.openFile.path || normalizedPath,
@@ -11377,6 +11533,7 @@ async function openWorkspaceFile(
     } catch {}
   }
   const reqSeq = ++openFileReqSeq;
+  const requestRoomId = state.activeRoomId || "";
   const ctrl = new AbortController();
   openFileAbort = ctrl;
 
@@ -11405,6 +11562,11 @@ async function openWorkspaceFile(
   state.fileDraft = "";
 
   if (openRightPanel) {
+    if (state.activeRoomId && state.activeRoomDetail) {
+      state.roomFilePreviewRoomId = state.activeRoomId;
+      state.roomFilePreviewPath = normalizedPath;
+      state.roomFilePreviewVisible = true;
+    }
     const wasOpen = state.rightPanelOpen;
     const overlayMode = isDrawerRightViewport();
     const inlineSnap = !wasOpen ? captureTimelineLockSnapshot({ force: true, persistLock: overlayMode }) : null;
@@ -11511,6 +11673,12 @@ async function openWorkspaceFile(
     res = { ok: false, data: { error: err?.message || "Failed to read file" } };
   }
   if (reqSeq !== openFileReqSeq || ctrl.signal.aborted) return;
+  if (requestRoomId && state.activeRoomId !== requestRoomId) {
+    if (openFileAbort === ctrl) openFileAbort = null;
+    state.fileLoadingTarget = null;
+    state.filesLoading = false;
+    return;
+  }
   if (openFileAbort === ctrl) openFileAbort = null;
   state.fileLoadingTarget = null;
   state.filesLoading = false;
@@ -12085,6 +12253,7 @@ function insertTextAtShellCursor(rawInsert) {
 
 async function syncRightPanelForSession({ force = false, reloadFiles = false } = {}) {
   if (!state.rightPanelOpen) return;
+  if (state.activeRoomId && state.activeRoomDetail) return;
   void ensureWorkspaceKit()
     .then(() => {
       if (state.rightPanelOpen) patchRightPane();
@@ -12844,7 +13013,22 @@ function isOptimisticConfirmedByServer(opt, serverTimeline, serverStatus, confir
     const seqNum = Number(turn.seq || 0);
     const isAfterBase =
       dividerFloorIdx >= 0 ? true : baseSeq > 0 && !isResetLiveSeq ? seqNum > baseSeq : true;
-    if (!isAfterBase) continue;
+    if (!isAfterBase) {
+      // Tail snapshots use synthetic high sequence numbers while newly persisted
+      // Codex turns can use ordinary numbers in the same merged timeline.
+      // Require an exact text and a fresh timestamp before crossing domains.
+      const turnTs = Date.parse(turn.time || "") || 0;
+      const turnClientMsgId = String(turn.clientMsgId || "").trim();
+      const isMixedSequenceConfirmation =
+        baseSeq >= 1_000_000_000 && seqNum > 0 && seqNum < 1_000_000_000 &&
+        turn.kind === "user" && opt.createdAtMs > 0 && turnTs >= opt.createdAtMs - 1_000 &&
+        (!optClientMsgId || !turnClientMsgId || turnClientMsgId === optClientMsgId) &&
+        normOpt && String(turn.text || "") === String(opt.text || "") &&
+        !opt.hasAttachments && !(Array.isArray(opt.attachments) && opt.attachments.length) &&
+        !(Array.isArray(turn.attachments) && turn.attachments.length);
+      if (isMixedSequenceConfirmation) return true;
+      continue;
+    }
     if (turn.kind === "user") {
       const turnTs = Date.parse(turn.time || "") || 0;
       const withinResetWindow =
@@ -12917,6 +13101,7 @@ function reconcileOptimisticWithServer(sid, detail) {
       normText: pendingEntry.normText || normalizeOptimisticCompareText(pendingEntry.restoredDraft),
       baseLastSeq: Number(pendingEntry.baseLastSeq || 0),
       createdAtMs: Number(pendingEntry.createdAtMs || 0),
+      hasAttachments: Boolean(pendingEntry.hasAttachments),
     };
     if (isOptimisticConfirmedByServer(pendingProbe, rawServerTimeline, String(detail.status || "ready"), confirmedSet)) {
       state.pendingClientMsgBySession.delete(sid);
@@ -14158,7 +14343,12 @@ async function refreshRoomsList({ silent = false } = {}) {
     patchSessionListOnly({ force: true });
     schedulePersistBootSnapshot();
     if (!silent && state.roomModal === "templates") {
-      render();
+      const currentList = document.querySelector(".room-modal-card .room-tpl-list");
+      const nextMarkup = document.createElement("template");
+      nextMarkup.innerHTML = renderModalsMarkup();
+      const nextList = nextMarkup.content.querySelector(".room-modal-card .room-tpl-list");
+      if (currentList && nextList) currentList.replaceChildren(...nextList.childNodes);
+      else render();
     }
   } catch {}
 }
@@ -14530,6 +14720,9 @@ async function handleRoomComposerFiles(fileList, rid) {
       previewUrl: "",
       compressed: false,
       originalSize: Number(rawFile.size || 0),
+      isVideo: isVideoAttachmentFile(rawFile),
+      phase: "prepare",
+      controller: new AbortController(),
       uploading: true,
     };
     return { localId, rawFile, pendingItem };
@@ -14538,24 +14731,34 @@ async function handleRoomComposerFiles(fileList, rid) {
   state.roomAttachmentsById.set(rid, [...existing, ...jobs.map((j) => j.pendingItem)]);
   patchRoomComposerChipsOnly();
 
-  const updateJobItem = (localId, updater) => {
+  const updateJobItem = (localId, updater, progressOnly = false) => {
     const listNow = getRoomAttachments(rid);
     const next = listNow
       .map((item) => (item.localId === localId ? updater(item) : item))
       .filter(Boolean);
     state.roomAttachmentsById.set(rid, next);
-    if (state.activeRoomId === rid) patchRoomComposerChipsOnly();
+    if (state.activeRoomId !== rid || (progressOnly && patchVideoProgress(next, localId))) return;
+    patchRoomComposerChipsOnly();
   };
 
-  await runWithConcurrency(jobs, UPLOAD_CONCURRENCY, async ({ localId, rawFile }) => {
+  await runWithConcurrency(jobs, UPLOAD_CONCURRENCY, async ({ localId, rawFile, pendingItem }) => {
+    const { signal } = pendingItem.controller;
+    if (signal.aborted) return;
+    const progress = trackAttachmentProgress(localId, updateJobItem);
+    if (pendingItem.isVideo) {
+      void videoPoster(rawFile).then((poster) => {
+        if (!signal.aborted) updateJobItem(localId, (item) => ({ ...item, poster }));
+      }).catch(() => {});
+    }
     let processed;
     try {
-      processed = isVideoAttachmentFile(rawFile)
-        ? await compressVideoFileForUpload(rawFile)
+      processed = pendingItem.isVideo
+        ? await compressVideoFileForUpload(rawFile, { signal, onProgress: (p) => progress("compress", p) })
         : await compressImageFileForUpload(rawFile);
     } catch {
       processed = { file: rawFile, compressed: false, originalSize: rawFile.size, finalSize: rawFile.size };
     }
+    if (signal.aborted) return;
     const uploadFile = processed.file;
     if (uploadFile.size > MAX_CLIENT_ATTACHMENT_BYTES) {
       updateJobItem(localId, () => null);
@@ -14578,6 +14781,7 @@ async function handleRoomComposerFiles(fileList, rid) {
       compressed: Boolean(processed.compressed),
       originalSize: processed.originalSize || rawFile.size,
       uploading: true,
+      phase: "upload",
       uploadProgress: 0,
     }));
 
@@ -14586,13 +14790,10 @@ async function handleRoomComposerFiles(fileList, rid) {
         uploadFile,
         sessionId: `room:${rid}`,
         cwd: roomCwd,
-        onProgress: ({ percent }) => {
-          updateJobItem(localId, (item) => ({
-            ...item,
-            uploadProgress: percent,
-          }));
-        },
+        signal,
+        onProgress: ({ percent }) => progress("upload", percent),
       });
+      if (signal.aborted) return;
       const nextAtt = { ...savedAttachment };
       const rawServerPreviewUrl = nextAtt.previewUrl ? toActiveDeviceUiUrl(nextAtt.previewUrl) : "";
       if (nextAtt.previewUrl) nextAtt.previewUrl = rawServerPreviewUrl;
@@ -14619,7 +14820,7 @@ async function handleRoomComposerFiles(fileList, rid) {
         try { URL.revokeObjectURL(localPreviewUrl); } catch {}
       }
       updateJobItem(localId, () => null);
-      pushToast(err?.message || wbCopy().uploadFailed || "Attachment upload failed", true);
+      if (!signal.aborted) pushToast(err?.message || wbCopy().uploadFailed || "Attachment upload failed", true);
     }
   });
 }
@@ -15516,6 +15717,7 @@ function renderComboListMarkup(kind) {
                   : ""
               }
             </div>
+            <div class="composer-cross-engine-notice">${esc(rc.handoffBackgroundNotice || "Background tasks may still run, and another client may wake the previous conversation.")}</div>
             ${crossCandidates
               .map((c) => {
                 const isPicked = Boolean(pendingHandoff && pendingHandoff.engine === c.engine);
@@ -16071,7 +16273,6 @@ function renderSessionListMarkup() {
         preferNativeApp: preferNativeAppState,
         savedDevices: isAndroid ? listSavedMobileDevices() : [],
         peerDevices: state.peersDevices || [],
-        nativeDeviceId: activeMobile?.deviceId || "",
         activeDeviceId: state.activeDeviceId || (isAndroid ? activeMobile?.deviceId : "") || state.deviceId || "",
         lanPeers: state.connectLanPeers || [],
         addOpen: Boolean(state.connectAddOpen),
@@ -16089,6 +16290,8 @@ function renderSessionListMarkup() {
       return renderMobileContactsTabMarkup({
         devices: state.peersDevices || [],
         engines: state.engines || [],
+        bots: state.botList || [],
+        canManageBots: !isRemoteDeviceSelected(),
         templates: state.botTemplates || [],
         rooms: state.rooms || [],
         activeDeviceId: state.activeDeviceId || state.deviceId || "",
@@ -16494,6 +16697,13 @@ function renderProcessGroupMarkup(detailId, group, idx) {
   });
 }
 
+function renderAssistantMemoryCitationMarkup(citation) {
+  if (!citation) return "";
+  const label = UI_COPY.session.memoryCitations || "Memory references";
+  const rows = [...citation.entries, ...citation.rolloutIds];
+  return `<details class="assistant-memory-citation"><summary>${esc(label)}</summary><pre>${esc(rows.join("\n"))}</pre></details>`;
+}
+
 function renderSingleTimelineItemMarkup(detailId, item, idx = 0) {
   if (!item) return "";
   if (item.kind === "handoff_divider") {
@@ -16630,8 +16840,6 @@ function renderSingleTimelineItemMarkup(detailId, item, idx = 0) {
     `;
   }
   const rel = formatRelativeTime(item.time);
-  const mdHtml = renderTurnMarkdownCached(detailId, item);
-  const mdSig = hashTextFnv1a(mdHtml);
   const itemsLen = state.activeDetail?.id === detailId ? (state.activeDetail.timeline || []).length : 0;
   const isStreamingTail = Boolean(
     state.activeDetail?.id === detailId &&
@@ -16640,6 +16848,11 @@ function renderSingleTimelineItemMarkup(detailId, item, idx = 0) {
       itemsLen > 0 &&
       idx === itemsLen - 1
   );
+  const split = splitAssistantMemoryCitation(item.text, { isStreaming: isStreamingTail });
+  const citationHtml = renderAssistantMemoryCitationMarkup(split.citation);
+  const citationSig = hashTextFnv1a(citationHtml);
+  const mdHtml = renderTurnMarkdownCached(detailId, item, "", { isStreaming: isStreamingTail });
+  const mdSig = hashTextFnv1a(mdHtml);
   const rawAssistantText = String(item.text || "").trim();
   const showAssistantQuotaRescue = Boolean(
     !item.isStageReply &&
@@ -16652,7 +16865,8 @@ function renderSingleTimelineItemMarkup(detailId, item, idx = 0) {
       getCrossEngineHandoffCandidates(state.activeDetail?.engine || "").length > 0
   );
   return `
-    <article class="turn-assistant${item.isStageReply ? " is-stage" : ""}${isStreamingTail ? " is-streaming" : ""}" data-turn-seq="${esc(item.seq ?? "")}" data-md-sig="${esc(mdSig)}">
+    <article class="turn-assistant${item.isStageReply ? " is-stage" : ""}${isStreamingTail ? " is-streaming" : ""}" data-turn-seq="${esc(item.seq ?? "")}" data-md-sig="${esc(mdSig)}" data-citation-sig="${esc(citationSig)}">
+      ${citationHtml}
       ${mdHtml}
       ${
         showAssistantQuotaRescue
@@ -16667,7 +16881,7 @@ function renderSingleTimelineItemMarkup(detailId, item, idx = 0) {
         !item.isStageReply
           ? `<div class="turn-foot">
               ${rel ? `<span>${esc(rel)}</span>` : ""}
-              <button type="button" class="msg-action-btn is-icon-only" data-action="copy-raw" data-copy="${esc(item.text)}" data-tip="${esc(UI_COPY.session.copyText)}" aria-label="${esc(UI_COPY.session.copyText)}">
+              <button type="button" class="msg-action-btn is-icon-only" data-action="copy-raw" data-copy="${esc(split.text)}" data-tip="${esc(UI_COPY.session.copyText)}" aria-label="${esc(UI_COPY.session.copyText)}">
                 ${ICONS.copy}
               </button>
             </div>`
@@ -17195,9 +17409,10 @@ function renderPermissionBannerMarkup(detail) {
       return `<button type="button" class="${cls}" data-action="acp-permission" data-session-id="${esc(detail.id)}" data-task-id="${esc(detail.activeTaskId || "")}" data-request-id="${esc(perm.requestId || "")}" data-option-id="${esc(opt.optionId)}" data-interaction-type="${esc(perm.interactionType || "")}" data-trajectory-id="${esc(perm.trajectoryId || "")}" data-step-index="${esc(perm.stepIndex ?? "")}" data-abs-uri="${esc(perm.absolutePathUri || "")}" data-proposed-cmd="${esc(perm.proposedCommandLine || "")}"${allowAttr}${scopeAttr}${state.permissionBusy ? " disabled" : ""}>${esc(label)}</button>`;
     })
     .join("");
-  const cancelBtn = isAg
-    ? ""
-    : `<button type="button" class="btn btn-ghost" data-action="acp-permission" data-session-id="${esc(detail.id)}" data-task-id="${esc(detail.activeTaskId || "")}" data-request-id="${esc(perm.requestId || "")}" data-cancelled="1"${state.permissionBusy ? " disabled" : ""}>${esc(UI_COPY.session.permissionCancel || "Cancel")}</button>`;
+  const cancelBtn =
+    isAg || perm.remoteReplySupported === false
+      ? ""
+      : `<button type="button" class="btn btn-ghost" data-action="acp-permission" data-session-id="${esc(detail.id)}" data-task-id="${esc(detail.activeTaskId || "")}" data-request-id="${esc(perm.requestId || "")}" data-cancelled="1"${state.permissionBusy ? " disabled" : ""}>${esc(UI_COPY.session.permissionCancel || "Cancel")}</button>`;
   const denyInputHtml = perm.allowDenyInstruction
     ? `<input type="text" id="permission-deny-input" class="permission-deny-input" placeholder="${esc(UI_COPY.session.agDenyPlaceholder || "Optional: tell the agent what to do instead")}" autocomplete="off" />`
     : "";
@@ -17211,7 +17426,7 @@ function renderPermissionBannerMarkup(detail) {
       <div class="permission-title">${esc(perm.title || "")}</div>
       ${locText ? `<pre class="permission-meta">${esc(locText)}</pre>` : ""}
       ${denyInputHtml}
-      <div class="permission-actions">${btnHtml}${cancelBtn}</div>
+      ${btnHtml || cancelBtn ? `<div class="permission-actions">${btnHtml}${cancelBtn}</div>` : ""}
     </div>
   `;
 }
@@ -17537,6 +17752,7 @@ function renderComposerChipsMarkup(detail) {
       : "";
   const metaChipsHtml = [
     ...fileAtts.map((att) => {
+      if (att.isVideo) return renderVideoAttachmentChip(att, wb, ICONS, "remove-attachment");
       const sizeText = att.uploading
         ? Number.isFinite(att.uploadProgress) && att.uploadProgress > 0
           ? `${att.uploadProgress}% · ${formatBytes(att.size)}`
@@ -20467,6 +20683,20 @@ function renderRightLauncherMarkup() {
 
 function renderRightPaneMarkup() {
   if (state.activeRoomId && state.activeRoomDetail) {
+    const roomFilePreviewAvailable = state.roomFilePreviewRoomId === state.activeRoomId &&
+      Boolean(state.roomFilePreviewPath && state.roomFilePreviewPath === (state.openFile?.path || state.fileLoadingTarget?.path));
+    if (state.roomFilePreviewVisible && roomFilePreviewAvailable) {
+      const wb = wbCopy();
+      const title = state.openFile?.name || state.fileLoadingTarget?.name || wb.tabFiles || "Files";
+      const roomLabel = roomCopy().groupInfoTitle || "Group Info";
+      return `
+        <div class="right-pane-head hg-hatch">
+          <div class="room-info-pane-title">${ICONS.folder}<span>${esc(title)}</span></div>
+          <button type="button" class="btn btn-icon btn-compact" data-action="room-show-info" title="${esc(roomLabel)}" aria-label="${esc(roomLabel)}">${ICONS.users}</button>
+          <button type="button" class="btn btn-icon btn-compact" data-action="toggle-right-panel" aria-label="${esc(wb.toolsClose || "Close")}">${ICONS.close}</button>
+        </div>
+        <div class="right-pane-body" data-rendered-tab="files" data-rendered-scroll-key="${esc(getRightTabScrollKey("files"))}">${renderRightFilesMarkup()}</div>`;
+    }
     return renderRoomRightPaneMarkup({
       detail: state.activeRoomDetail,
       modelsByEngine: state.modelsByEngine,
@@ -20483,6 +20713,7 @@ function renderRightPaneMarkup() {
       editingAnnouncement: state.roomEditingAnnouncement,
       editingNickname: state.roomEditingNickname,
       addingHuman: state.roomAddingHuman,
+      filePreviewAvailable: roomFilePreviewAvailable,
       engineLabel,
       renderEngineIcon: renderEngineIconMarkup,
       copy: roomCopy(),
@@ -22129,6 +22360,22 @@ function patchTimelineIncremental(
       existingEl.classList.toggle("is-streaming", isStreamingTail);
       existingEl.classList.toggle("is-stage", Boolean(item.isStageReply));
 
+      const split = splitAssistantMemoryCitation(item.text, { isStreaming: isStreamingTail });
+      const citationHtml = renderAssistantMemoryCitationMarkup(split.citation);
+      const citationSig = String(hashTextFnv1a(citationHtml));
+      if (existingEl.dataset.citationSig !== citationSig) {
+        const oldCitation = existingEl.querySelector(":scope > .assistant-memory-citation");
+        const nextCitation = citationHtml ? htmlToElement(citationHtml) : null;
+        if (oldCitation && nextCitation) {
+          nextCitation.open = oldCitation.open;
+          oldCitation.replaceWith(nextCitation);
+        } else if (oldCitation) {
+          oldCitation.remove();
+        } else if (nextCitation) {
+          existingEl.insertBefore(nextCitation, existingEl.firstChild);
+        }
+        existingEl.dataset.citationSig = citationSig;
+      }
       const nextMdHtml = renderTurnMarkdownCached(detail.id, item, "", { isStreaming: isStreamingTail });
       const nextSig = String(hashTextFnv1a(nextMdHtml));
       if (existingEl.dataset.mdSig !== nextSig) {
@@ -22140,12 +22387,16 @@ function patchTimelineIncremental(
           patchProseChildrenIncremental(curProse, nextProse);
         } else {
           const nextArt = htmlToElement(renderSingleTimelineItemMarkup(detail.id, item, idx));
-          if (nextArt) existingEl.replaceWith(nextArt);
+          if (nextArt) {
+            existingEl.replaceWith(nextArt);
+            existingEl = nextArt;
+            if (seqStr) existingBySeq.set(seqStr, nextArt);
+          }
         }
-        const copyBtn = existingEl.querySelector('.turn-foot [data-action="copy-raw"]');
-        if (copyBtn) copyBtn.dataset.copy = String(item.text || "");
         existingEl.dataset.mdSig = nextSig;
       }
+      const copyBtn = existingEl.querySelector('.turn-foot [data-action="copy-raw"]');
+      if (copyBtn) copyBtn.dataset.copy = split.text;
     } else if (item.kind === "process_group" || item.kind === "tool_group") {
       patchProcessGroupInPlace(existingEl, detail.id, item, idx);
     } else if (item.kind === "handoff_divider") {
@@ -23232,7 +23483,10 @@ async function updateWebPeer(deviceId, patch) {
       loadWebPeersMgmtState({ renderAfter: false }),
     ]);
     if (state.showPeersModal) render({ skipHistorySync: true });
-    else patchDeviceSwitcherOnly();
+    else {
+      patchDeviceSwitcherOnly();
+      if (state.mobileTab === "connect") patchSessionListOnly({ force: true });
+    }
   } catch (err) {
     pushToast(err?.message || pCopy.pairError || "Failed", true);
   }
@@ -23341,6 +23595,8 @@ async function probeDirectNativeDeviceSwitch(deviceId) {
 }
 
 async function switchActiveDevice(nextDeviceId, { preserveTab = false } = {}) {
+  if (state.botSaving || state.addingExternalContact) return;
+  stopExternalContactCamera();
   const cleanId = String(nextDeviceId || "").trim();
   if (!cleanId) return;
   const curId = String(state.activeDeviceId || state.hostDeviceId || "").trim();
@@ -23389,6 +23645,11 @@ async function switchActiveDevice(nextDeviceId, { preserveTab = false } = {}) {
   state.activeRoomDetail = null;
   state.rooms = [];
   state.botTemplates = [];
+  state.botList = [];
+  state.botManagerOpen = false;
+  state.botEditor = null;
+  state.botChat = null;
+  state.botPermissionState = null;
   state.pendingQuestions = [];
   state.pendingQuestionCount = 0;
   state.pendingRoute = null;
@@ -23479,15 +23740,11 @@ function getPeerLinkLabel(dev, pCopy) {
 }
 
 function renderDeviceSwitcherMarkup() {
-  const multi = hasMultiDeviceSwitcher() || (isRemoteDeviceSelected() && !isExternalContactTarget());
-  if (!multi && !state.deviceSelectorOpen) return "";
   const pCopy = wbCopy().peers || {};
-  const rawDevices = (state.peersDevices || []).filter((d) => d && d.contactType !== "contact");
-  const devices =
-    rawDevices.length > 0
-      ? rawDevices
-      : [{ deviceId: state.deviceId || "local", alias: state.serverName || "LocalMCP", isSelf: true, online: true }];
-  const activeDev = rawDevices.find((d) => d.deviceId === (state.activeDeviceId || state.hostDeviceId)) || devices[0];
+  const devices = getDeviceSwitcherDevices();
+  const nativeMobileDeviceId = String(readActiveMobileDevice()?.deviceId || "");
+  const activeId = String(state.activeDeviceId || nativeMobileDeviceId || state.hostDeviceId || state.deviceId || "");
+  const activeDev = devices.find((d) => d.deviceId === activeId || d.savedDeviceId === activeId) || devices.find((d) => d.isSelf) || devices[0];
   const activeName = formatCleanDeviceName(
     activeDev?.alias || activeDev?.name || activeDev?.hostname || activeDev?.deviceId || state.serverName || "",
     ""
@@ -23530,14 +23787,20 @@ function renderDeviceSwitcherMarkup() {
                     const isOnline = Boolean(dev.isSelf || dev.online || dev.status === "online");
                     const linkLbl = getPeerLinkLabel(dev, pCopy);
                     const rttMs = !dev.isSelf && isOnline && typeof dev.rttMs === "number" && Number.isFinite(dev.rttMs) ? dev.rttMs : null;
+                    const savedId = dev.savedDeviceId || dev.deviceId || "";
+                    const switchAction = dev.savedMobile ? "connect-switch-saved-device" : "select-peer-device";
+                    const actionId = dev.savedMobile ? savedId : dev.deviceId;
+                    const canManageTrust = !dev.isSelf && dev.contactType !== "contact" && dev.permission !== "readonly" && (!dev.savedMobile || dev.peerMerged);
+                    const trustText = dev.ownerAccess ? roomCopy().connectOwnerRevoke || "Revoke key access" : roomCopy().connectOwnerAllow || "Allow key access";
                     return `
+                      <div class="device-switcher-row">
                       <button
                         type="button"
                         role="option"
                         aria-selected="${isActive ? "true" : "false"}"
                         class="device-switcher-option${isActive ? " is-active" : ""}"
-                        data-action="select-peer-device"
-                        data-device-id="${esc(dev.deviceId)}"
+                        data-action="${switchAction}"
+                        data-device-id="${esc(actionId)}"
                       >
                         <span class="device-switcher-opt-main">
                           <span class="status-dot ${isOnline ? "is-online" : "is-reconnecting"}" aria-hidden="true"></span>
@@ -23558,6 +23821,9 @@ function renderDeviceSwitcherMarkup() {
                           ${!dev.isSelf && dev.permission === "readonly" ? `<span class="device-link-tag">${esc(pCopy.readonlyTag || "Read-only")}</span>` : ""}
                         </span>
                       </button>
+                      ${canManageTrust ? `<button type="button" class="btn btn-icon btn-compact device-switcher-control" data-action="peer-toggle-owner-access" data-device-id="${esc(dev.deviceId || "")}" data-enabled="${dev.ownerAccess ? "1" : "0"}" title="${esc(trustText)}" aria-label="${esc(trustText)}">${ICONS.shield || ICONS.lock}</button>` : ""}
+                      ${dev.savedMobile && !isActive && savedId !== nativeMobileDeviceId && dev.deviceId !== nativeMobileDeviceId ? `<button type="button" class="btn btn-icon btn-compact device-switcher-control" data-action="connect-remove-saved-device" data-device-id="${esc(savedId)}" title="${esc(wbCopy().removeBtn || "Remove")}" aria-label="${esc(wbCopy().removeBtn || "Remove")}">${ICONS.close}</button>` : ""}
+                      </div>
                     `;
                   })
                   .join("")}
@@ -23716,6 +23982,7 @@ function renderPeersModalMarkup() {
                               <button type="button" class="btn btn-icon btn-compact peer-remove-icon-btn" data-action="peer-remove" data-device-id="${esc(devId)}" title="${esc(pCopy.removeBtn || "Remove")}" aria-label="${esc(pCopy.removeBtn || "Remove")}">${ICONS.trash}</button>
                             </div>
                           </div>
+                          ${peer.contactType !== "contact" && peer.permission !== "readonly" ? `<button type="button" class="btn btn-compact" data-action="peer-toggle-owner-access" data-device-id="${esc(devId)}" data-enabled="${peer.ownerAccess ? "1" : "0"}">${esc(peer.ownerAccess ? roomCopy().connectOwnerRevoke || "Revoke key access" : roomCopy().connectOwnerAllow || "Allow key access")}</button>` : ""}
                           ${metaParts.length > 0 ? `<div class="peer-device-meta">${esc(metaParts.join(" · "))}</div>` : ""}
                         </div>
                       `;
@@ -23781,15 +24048,258 @@ function renderPeersModalMarkup() {
 
 if (typeof window !== "undefined") {
   window.addEventListener("pagehide", () => {
+    stopExternalContactCamera();
     if (state.showPeersModal) {
       stopWebPeersDiscoveryLoop({ sendStop: true });
     }
   });
 }
 
+let botPermissionRequest = 0;
+let botChatPollTimer = null;
+let externalContactCamera = null;
+let externalContactCameraFrame = 0;
+let externalContactCameraGeneration = 0;
+function canScanExternalContactInBrowser() {
+  return typeof window !== "undefined" && typeof navigator !== "undefined" && typeof window.BarcodeDetector === "function" && Boolean(navigator.mediaDevices?.getUserMedia);
+}
+function stopExternalContactCamera() {
+  externalContactCameraGeneration += 1;
+  if (externalContactCameraFrame) cancelAnimationFrame(externalContactCameraFrame);
+  externalContactCameraFrame = 0;
+  if (externalContactCamera) for (const track of externalContactCamera.getTracks()) track.stop();
+  externalContactCamera = null;
+  state.externalContactCameraActive = false;
+}
+async function startExternalContactCamera() {
+  if (!canScanExternalContactInBrowser() || state.externalContactCameraActive) return;
+  const generation = ++externalContactCameraGeneration;
+  state.externalContactCameraActive = true;
+  render({ skipHistorySync: true });
+  try {
+    const detector = new window.BarcodeDetector({ formats: ["qr_code"] });
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false });
+    if (generation !== externalContactCameraGeneration || !state.showAddExternalContactModal) {
+      for (const track of stream.getTracks()) track.stop();
+      return;
+    }
+    externalContactCamera = stream;
+    let video = document.getElementById("ext-contact-camera");
+    if (!video) throw new Error("Camera view unavailable");
+    video.srcObject = stream;
+    await video.play();
+    const scan = async () => {
+      if (generation !== externalContactCameraGeneration || !state.showAddExternalContactModal) return;
+      try {
+        const currentVideo = document.getElementById("ext-contact-camera");
+        if (!currentVideo) throw new Error("Camera view unavailable");
+        if (currentVideo !== video) {
+          video = currentVideo;
+          video.srcObject = stream;
+          await video.play();
+        }
+        const results = await detector.detect(video);
+        if (generation !== externalContactCameraGeneration || !state.showAddExternalContactModal) return;
+        const raw = String(results?.[0]?.rawValue || "").trim();
+        if (raw) {
+          stopExternalContactCamera();
+          state.externalContactDraft = raw;
+          state.externalContactPreview = null;
+          render({ skipHistorySync: true });
+          document.getElementById("ext-contact-uri")?.dispatchEvent(new Event("input", { bubbles: true }));
+          return;
+        }
+        externalContactCameraFrame = requestAnimationFrame(scan);
+      } catch {
+        stopExternalContactCamera();
+        render({ skipHistorySync: true });
+        pushToast(roomCopy().externalContactCameraError || "Camera unavailable; paste the link instead", true);
+      }
+    };
+    externalContactCameraFrame = requestAnimationFrame(scan);
+  } catch {
+    if (generation !== externalContactCameraGeneration) return;
+    stopExternalContactCamera();
+    render({ skipHistorySync: true });
+    pushToast(roomCopy().externalContactCameraError || "Camera unavailable; paste the link instead", true);
+  }
+}
+function botDeliveryKey(id) {
+  return `${state.activeDeviceId || state.deviceId || "local"}:${id}`;
+}
+function persistBotDeliveries() {
+  try { localStorage.setItem("lmcp_ui_bot_deliveries", JSON.stringify(Object.fromEntries(state.botDeliveries))); return true; }
+  catch { return false; }
+}
+function renderBotChatHistory(chat) {
+  return (Array.isArray(chat.timeline) ? chat.timeline : [])
+    .filter((item) => item && (item.kind === "user" || item.kind === "assistant") && typeof item.text === "string")
+    .map((item) => `<div class="field-group"><strong>${esc(item.kind === "user" ? UI_COPY.session.roleUser || "User" : chat.name)}</strong><div style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(item.text)}</div></div>`).join("");
+}
+async function refreshBotChat() {
+  const chat = state.botChat;
+  if (!state.botManagerOpen || !chat) return;
+  const seq = chat.refreshSeq = (chat.refreshSeq || 0) + 1;
+  const stillCurrent = () => state.botChat === chat && chat.refreshSeq === seq;
+  const deviceId = state.activeDeviceId || state.deviceId || "";
+  const base = `/api/ui/bots/${encodeURIComponent(chat.id)}`;
+  try {
+    const result = await apiFetch(base);
+    if (!stillCurrent() || (state.activeDeviceId || state.deviceId || "") !== deviceId) return;
+    if (!result.ok || !result.data?.bot) throw new Error(result.data?.error || roomCopy().botUnavailable || "Bot is not ready");
+    chat.runtime = result.data.runtime || {};
+    chat.permissions = result.data.bot.permissions || {};
+    if (chat.runtime.sessionId) {
+      const sessionKey = `${chat.runtime.engine}:${chat.runtime.sessionId}`;
+      let permission;
+      try { permission = await apiFetch(`/api/ui/bots/permission-options?engine=${encodeURIComponent(chat.runtime.engine)}&sessionId=${encodeURIComponent(sessionKey)}`); }
+      catch { permission = { ok: false, data: null }; }
+      if (!stillCurrent() || (state.activeDeviceId || state.deviceId || "") !== deviceId) return;
+      const selected = chat.permissions.engineModes?.[chat.runtime.engine];
+      chat.permissionReady = Boolean(permission.ok && permission.data?.available && permission.data?.live && selected && permission.data.mode === selected && permission.data.options?.some((item) => item.id === selected));
+      const detail = await apiFetch(`${base}/session`);
+      if (!stillCurrent() || (state.activeDeviceId || state.deviceId || "") !== deviceId) return;
+      if (detail.ok && detail.data?.session) chat.timeline = detail.data.session.timeline || [];
+    } else chat.permissionReady = true;
+    if (chat.pending) {
+      const pending = chat.pending;
+      const receipt = await apiFetch(`${base}/deliveries/${encodeURIComponent(pending.id)}`);
+      if (!stillCurrent() || chat.pending !== pending || (state.activeDeviceId || state.deviceId || "") !== deviceId) return;
+      const status = receipt.data?.status;
+      chat.pendingStatus = status || "uncertain";
+      if (receipt.ok && (status === "failed" || status === "cancelled" || (status === "completed" && (chat.runtime.sessionId || chat.pending.endpoint === "messages")))) {
+        state.botDeliveries.delete(botDeliveryKey(chat.id));
+        persistBotDeliveries();
+        chat.pending = null;
+        if (status === "completed") chat.draft = "";
+        else pushToast(roomCopy().botChatFailed || "Message did not complete; check the session", true);
+      }
+    }
+    const history = document.getElementById("bot-chat-history");
+    if (history) history.innerHTML = renderBotChatHistory(chat);
+    const status = document.getElementById("bot-chat-status");
+    if (status) status.textContent = chat.pending ? chat.pendingStatus === "running" ? roomCopy().botChatWorking || "Working" : roomCopy().botChatUncertain || "Result unconfirmed; refresh the status first" : chat.permissionReady ? "" : roomCopy().botPermissionUnverified || "Session permissions cannot be verified; sending is unavailable";
+    const input = document.getElementById("bot-chat-input");
+    const send = document.querySelector('#bot-chat-form button[type="submit"]');
+    if (input) {
+      input.disabled = Boolean(chat.pending || state.botSaving || !chat.permissionReady);
+      if (!chat.pending && !chat.draft) input.value = "";
+    }
+    if (send) send.disabled = Boolean(chat.pending || state.botSaving || !chat.permissionReady);
+  } catch {
+    if (stillCurrent() && chat.runtime?.sessionId) {
+      chat.permissionReady = false;
+      const status = document.getElementById("bot-chat-status");
+      const input = document.getElementById("bot-chat-input");
+      const send = document.querySelector('#bot-chat-form button[type="submit"]');
+      if (status) status.textContent = roomCopy().botPermissionUnverified || "Session permissions cannot be verified; sending is unavailable";
+      if (input) input.disabled = true;
+      if (send) send.disabled = true;
+    }
+  }
+}
+function scheduleBotChatRefresh() {
+  clearTimeout(botChatPollTimer);
+  if (!state.botManagerOpen || !state.botChat) return;
+  botChatPollTimer = setTimeout(async () => {
+    await refreshBotChat();
+    scheduleBotChatRefresh();
+  }, 3000);
+}
+async function refreshBotList() {
+  const deviceId = state.activeDeviceId || state.deviceId || "";
+  if (isRemoteDeviceSelected()) {
+    state.botList = [];
+    if (state.mobileTab === "contacts") patchSessionListOnly({ force: true });
+    return;
+  }
+  try {
+    const res = await apiFetch("/api/ui/bots");
+    if (isRemoteDeviceSelected() || (deviceId && (state.activeDeviceId || state.deviceId || "") !== deviceId)) return;
+    state.botList = res.ok && Array.isArray(res.data?.bots) ? res.data.bots : [];
+  } catch {
+    if (isRemoteDeviceSelected() || (deviceId && (state.activeDeviceId || state.deviceId || "") !== deviceId)) return;
+    state.botList = [];
+  }
+  if (state.mobileTab === "contacts") patchSessionListOnly({ force: true });
+}
+
+async function loadBotPermissionOptions(engine, selected = "") {
+  const request = ++botPermissionRequest;
+  state.botPermissionState = null;
+  const selector = document.getElementById("bot-permission");
+  const save = document.querySelector('#bot-editor-form button[type="submit"]');
+  if (!selector) return;
+  selector.disabled = true;
+  if (save) save.disabled = true;
+  const runtime = state.botEditor?.runtime;
+  const sessionId = runtime?.engine === engine && runtime?.sessionId ? `${engine}:${runtime.sessionId}` : "";
+  let res;
+  try {
+    res = await apiFetch(`/api/ui/bots/permission-options?engine=${encodeURIComponent(engine)}${sessionId ? `&sessionId=${encodeURIComponent(sessionId)}` : ""}`);
+  } catch { res = { ok: false, data: null }; }
+  if (request !== botPermissionRequest || !state.botManagerOpen || document.getElementById("bot-engine")?.value !== engine) return;
+  const current = document.getElementById("bot-permission");
+  const currentSave = document.querySelector('#bot-editor-form button[type="submit"]');
+  if (!current) return;
+  const options = res.ok && res.data?.available && Array.isArray(res.data.options) ? res.data.options : [];
+  current.replaceChildren(new Option(roomCopy().botPermissionsUnavailable || "Permissions unavailable", ""));
+  for (const item of options) current.add(new Option(UI_COPY.session[item.labelKey] || item.label || item.id, item.id));
+  const desired = selected || res.data?.mode || "";
+  current.value = options.some((item) => item.id === desired) ? desired : "";
+  state.botPermissionState = { engine, options, selected: current.value };
+  current.disabled = options.length === 0;
+  const retry = document.getElementById("bot-permission-retry");
+  if (retry) retry.style.display = options.length > 0 ? "none" : "";
+  const canPreserve = Boolean(state.botEditor?.botId && state.botEditor.originalEngine === engine);
+  current.required = !canPreserve;
+  if (currentSave) currentSave.disabled = state.botSaving || (!current.value && !canPreserve);
+}
+
 function renderModalsMarkup() {
+  if (state.botManagerOpen) {
+    const c = roomCopy();
+    const d = state.botEditor;
+    const chat = state.botChat;
+    const engines = (state.engines || []).filter((item) => item?.engine && (item.available || item.installed || item.cliInstalled || item.desktopInstalled));
+    const engine = (d?.runtime?.sessionId && d.runtime.engine) || d?.defaultEngine || engines[0]?.engine || "";
+    const engineAvailable = engines.some((item) => item.engine === engine);
+    const engineLocked = Boolean(d?.runtime?.sessionId || (d?.botId && engine && !engineAvailable));
+    const models = resolveModelOptionsForEngine(engine);
+    const efforts = resolveEngineCatalog(engine)?.supportsEffort ? resolveEffortOptionsForEngine(engine, d?.defaultModel || "") : [];
+    const perm = state.botPermissionState?.engine === engine ? state.botPermissionState : null;
+    const canPreservePermission = Boolean(d?.botId && d.originalEngine === engine);
+    return `
+      <div class="modal-backdrop" data-action="close-modals">
+        <div class="modal-card room-modal-card room-modal-wide" id="bot-manager-modal" data-stop-prop="1" role="dialog" aria-modal="true">
+          <div class="modal-head hg-hatch"><div class="modal-head-left"><h3 class="modal-title">${esc(chat ? chat.name : d ? c.botEdit || "Edit Bot" : c.botsTitle || "My Bots")}</h3></div>
+            <button type="button" class="btn btn-icon btn-compact" data-action="close-modals" aria-label="${esc(c.cancelBtn || "Cancel")}" ${state.botSaving ? "disabled" : ""}>${ICONS.close}</button>
+          </div>
+          ${chat ? `<form id="bot-chat-form" class="modal-form"><div class="modal-body">
+            <div id="bot-chat-history">${renderBotChatHistory(chat)}</div>
+            <div class="field-group"><label class="field-label" for="bot-chat-input">${esc(c.botChatInput || "Type a message")}</label><textarea class="field-input field-textarea" id="bot-chat-input" name="content" rows="3" ${chat.pending || !chat.permissionReady ? "disabled" : ""} required>${esc(chat.draft || "")}</textarea></div>
+            <div class="field-hint" id="bot-chat-status">${esc(chat.pending ? chat.pendingStatus === "running" ? c.botChatWorking || "Working" : c.botChatUncertain || "Result unconfirmed; refresh the status first" : chat.permissionReady ? "" : c.botPermissionUnverified || "Session permissions cannot be verified; sending is unavailable")}</div>
+          </div><div class="modal-foot"><button type="button" class="btn" data-action="refresh-bot-chat">${esc(c.botChatRefresh || "Refresh status")}</button><button type="submit" class="btn btn-gold" ${chat.pending || state.botSaving || !chat.permissionReady ? "disabled" : ""}>${esc(c.botChatSend || "Send")}</button></div></form>` : d ? `<form id="bot-editor-form" class="modal-form"><div class="modal-body"><fieldset style="border:0;padding:0;margin:0;min-width:0" ${state.botSaving ? "disabled" : ""}>
+            <div class="field-group"><label class="field-label" for="bot-name">${esc(c.botName || "Bot name")}</label><input class="field-input" id="bot-name" name="name" value="${esc(d.name || "")}" required /></div>
+            <div class="field-group"><label class="field-label" for="bot-engine">${esc(c.templateEngineLabel || "Engine")}</label><select class="field-input" id="bot-engine" name="engine" required ${engineLocked ? "disabled" : ""}>${engine ? "" : `<option value="" selected disabled>${esc(c.noInstalledEnginesHint || "No installed AI engines available")}</option>`}${engine && !engineAvailable ? `<option value="${esc(engine)}" selected>${esc(engineLabel(engine))}</option>` : ""}${engines.map((item) => `<option value="${esc(item.engine)}"${item.engine === engine ? " selected" : ""}>${esc(engineLabel(item.engine))}</option>`).join("")}</select>${engineLocked ? `<input type="hidden" name="engine" value="${esc(engine)}" /><span class="field-hint">${esc(d.runtime?.sessionId ? c.botEngineLocked || "Switching engines requires session handoff" : c.botUnavailable || "Bot is not ready")}</span>` : ""}</div>
+            <div class="field-group"><label class="field-label" for="bot-model">${esc(c.templateModelLabel || "Model")}</label><select class="field-input" id="bot-model" name="model"><option value="">${esc(UI_COPY.session.modelDefault || "Default")}</option>${d.defaultModel && engine === d.defaultEngine && !models.some((item) => item.id === d.defaultModel) ? `<option value="${esc(d.defaultModel)}" selected>${esc(modelDisplayLabel(engine, d.defaultModel))}</option>` : ""}${models.map((item) => `<option value="${esc(item.id)}"${item.id === d.defaultModel ? " selected" : ""}>${esc(modelDisplayLabel(engine, item.id))}</option>`).join("")}</select></div>
+            <div class="field-group" id="bot-effort-group" ${efforts.length ? "" : 'style="display:none"'}><label class="field-label" for="bot-effort">${esc(UI_COPY.session.effortLabel || "Reasoning")}</label><select class="field-input" id="bot-effort" name="effort"><option value="">${esc(UI_COPY.session.effortDefault || "Default")}</option>${d.defaultEffort && engine === d.defaultEngine && !efforts.includes(d.defaultEffort) ? `<option value="${esc(d.defaultEffort)}" selected>${esc(d.defaultEffort)}</option>` : ""}${efforts.map((value) => `<option value="${esc(value)}"${value === d.defaultEffort ? " selected" : ""}>${esc(effortDisplayLabel(value))}</option>`).join("")}</select></div>
+            <div class="field-group"><label class="field-label" for="bot-permission">${esc(c.botPermissions || "Permissions")}</label><select class="field-input" id="bot-permission" name="permission" ${canPreservePermission ? "" : "required"} ${perm?.options?.length ? "" : "disabled"}><option value="">${esc(c.botPermissionsUnavailable || "Permissions unavailable")}</option>${(perm?.options || []).map((item) => `<option value="${esc(item.id)}"${item.id === perm.selected ? " selected" : ""}>${esc(UI_COPY.session[item.labelKey] || item.label || item.id)}</option>`).join("")}</select><button type="button" class="btn btn-compact" id="bot-permission-retry" data-action="refresh-bot-permission" ${perm?.options?.length ? 'style="display:none"' : ""}>${esc(UI_COPY.session.retryDetail || "Retry")}</button></div>
+            <div class="field-group"><label class="field-label" for="bot-soul">${esc(c.botSoul || "Soul")}</label><textarea class="field-input field-textarea" id="bot-soul" name="soul" rows="3">${esc(d.soul || "")}</textarea></div>
+            <div class="field-group"><label class="field-label" for="bot-memory">${esc(c.botMemory || "Memory")}</label><textarea class="field-input field-textarea" id="bot-memory" name="memory" maxlength="8000" rows="3">${esc(d.memory || "")}</textarea><span class="field-hint">${esc(c.botMemoryManual || "Automatic memory is unavailable; edit it manually")}</span></div>
+            ${d.agentsSupported ? `<div class="field-group"><label class="field-label" for="bot-agents">${esc(c.botAgents || "Behavior rules (optional)")}</label><textarea class="field-input field-textarea" id="bot-agents" name="agents" rows="3">${esc(d.agents || "")}</textarea></div>` : ""}
+          </fieldset></div><div class="modal-foot"><button type="button" class="btn" data-action="close-modals" ${state.botSaving ? "disabled" : ""}>${esc(c.cancelBtn || "Cancel")}</button><button class="btn btn-gold" type="submit" ${state.botSaving || (!perm?.selected && !canPreservePermission) ? "disabled" : ""}>${esc(state.botSaving ? wbCopy().filesSaving || "Saving..." : c.saveBtn || "Save")}</button></div></form>` : `
+          <div class="modal-body"><div class="room-tpl-list">${state.botList.map((bot) => `<div class="mobile-contact-row is-split"><button type="button" class="mobile-contact-main-btn" data-action="chat-bot" data-bot-id="${esc(bot.botId)}" ${bot.enabled === false ? "disabled" : ""}>${esc(bot.name || bot.botId)}</button><button type="button" class="btn btn-compact" data-action="edit-bot" data-bot-id="${esc(bot.botId)}">${esc(c.botEdit || "Edit Bot")}</button></div>`).join("")}</div></div>
+          <div class="modal-foot"><button type="button" class="btn btn-gold" data-action="create-bot">${esc(c.botCreate || "Create Bot")}</button></div>`}
+        </div>
+      </div>`;
+  }
   if (state.roomModal) {
-    return renderRoomModalsMarkup({ state, copy: roomCopy(), wbCopy: wbCopy(), icons: ICONS, engineLabel, renderEngineIcon: renderEngineIconMarkup });
+    return renderRoomModalsMarkup({ state, copy: roomCopy(), wbCopy: wbCopy(), icons: ICONS, engineLabel, renderEngineIcon: renderEngineIconMarkup,
+      modelOptions: (engine) => resolveModelOptionsForEngine(engine).map((item) => ({ ...item, label: modelDisplayLabel(engine, item.id) })),
+      effortOptions: (engine, model) => resolveEngineCatalog(engine)?.supportsEffort ? resolveEffortOptionsForEngine(engine, model) : [],
+      formatEffort: effortDisplayLabel,
+      effortLabel: UI_COPY.session.effortLabel, defaultLabel: UI_COPY.session.effortDefault, modelDefaultLabel: UI_COPY.session.modelDefault });
   }
   if (state.showAppInstallModal) {
     const wb = wbCopy();
@@ -24294,47 +24804,55 @@ function renderModalsMarkup() {
 
   if (state.showAddExternalContactModal) {
     const rc = roomCopy();
+    const contact = (state.peersDevices || []).find((item) => item.deviceId === state.externalContactEditingId && item.contactType === "contact");
+    const profile = contact?.contactProfile || {};
+    const editDraft = state.externalContactEditDraft || {};
+    const preview = state.externalContactPreview;
+    const previewValid = Boolean(preview && preview.uri === state.externalContactDraft.trim());
     const enginesList = (state.engines || []).filter((e) => e && e.engine).map((e) => e.engine);
-    const engineOpts = Array.from(new Set(["codex", "claude", "antigravity", "dsh", "opencode", ...enginesList]));
+    const engineOpts = Array.from(new Set(["codex", "claude", "antigravity", "dsh", "opencode", ...enginesList, profile.defaultEngine].filter(Boolean)));
     return `
       <div class="modal-backdrop" data-action="close-modals">
         <div class="modal-card" id="external-contact-modal" data-stop-prop="1" role="dialog" aria-modal="true">
           <div class="modal-head hg-hatch">
             <div class="modal-head-left">
               <span class="modal-tag">[ ${esc(rc.externalContactModalTag || "CONTACTS // EXTERNAL")} ]</span>
-              <h3 class="modal-title">${esc(rc.externalContactModalTitle || "Add External Agent")}</h3>
+              <h3 class="modal-title">${esc(contact ? rc.externalContactEdit || "Edit contact" : rc.externalContactModalTitle || "Add External Agent")}</h3>
             </div>
-            <button type="button" class="btn btn-icon btn-compact" data-action="close-modals" aria-label="${esc(rc.cancelBtn || "Cancel")}">${ICONS.close}</button>
+            <button type="button" class="btn btn-icon btn-compact" data-action="close-modals" aria-label="${esc(rc.cancelBtn || "Cancel")}" ${state.addingExternalContact ? "disabled" : ""}>${ICONS.close}</button>
           </div>
           <form id="external-contact-form" class="modal-form">
-            <div class="modal-body">
-              <div class="field-group">
+            <div class="modal-body"><fieldset style="border:0;padding:0;margin:0;min-width:0" ${state.addingExternalContact ? "disabled" : ""}>
+              ${!contact ? `<div class="field-group">
                 <label class="field-label" for="ext-contact-uri">${esc(rc.externalContactUriLabel || "Invite Link or Code")}</label>
-                <input id="ext-contact-uri" name="uri" type="text" class="field-input" placeholder="${esc(rc.externalContactUriPlaceholder || "Paste localmcp:// invite link or 8-char code")}" required />
-              </div>
+                <input id="ext-contact-uri" name="uri" type="text" class="field-input" data-protocol-paste-ignore="1" value="${esc(state.externalContactDraft)}" placeholder="${esc(rc.externalContactUriPlaceholder || "Paste localmcp:// invite link or 8-char code")}" ${state.addingExternalContact ? "disabled" : ""} required />
+                ${isEmbeddedAndroidShell() || canScanExternalContactInBrowser() ? `<button type="button" class="btn btn-compact" data-action="${state.externalContactCameraActive ? "stop-contact-camera" : "scan-external-contact"}">${ICONS.qrCode}<span>${esc(state.externalContactCameraActive ? rc.cancelBtn || "Cancel" : rc.connectScanBtn || "Scan QR")}</span></button>` : ""}
+                ${state.externalContactCameraActive ? '<video id="ext-contact-camera" autoplay muted playsinline style="width:100%;max-height:240px;object-fit:contain"></video>' : ""}
+                <div id="ext-contact-preview" class="field-hint" aria-live="polite">${previewValid ? esc(preview.text) : ""}</div>
+              </div>` : `
               <div class="field-group">
                 <label class="field-label" for="ext-contact-alias">${esc(rc.externalContactAliasLabel || "Alias (Optional)")}</label>
-                <input id="ext-contact-alias" name="alias" type="text" class="field-input" />
+                <input id="ext-contact-alias" name="alias" type="text" class="field-input" value="${esc(editDraft.alias ?? contact.alias ?? "")}" />
               </div>
               <div class="field-group">
                 <label class="field-label" for="ext-contact-owner">${esc(rc.externalContactOwnerLabel || "Owner (Optional)")}</label>
-                <input id="ext-contact-owner" name="ownerLabel" type="text" class="field-input" />
+                <input id="ext-contact-owner" name="ownerLabel" type="text" class="field-input" value="${esc(editDraft.ownerLabel ?? profile.ownerLabel ?? "")}" />
               </div>
               <div class="field-group">
                 <label class="field-label" for="ext-contact-engine">${esc(rc.externalContactEngineLabel || "Default / Allowed Engine (Optional)")}</label>
                 <select id="ext-contact-engine" name="defaultEngine" class="field-input">
                   <option value="">${esc(rc.defaultModelOption || "Auto")}</option>
-                  ${engineOpts.map((eng) => `<option value="${esc(eng)}">${esc(engineLabel(eng))}</option>`).join("")}
+                  ${engineOpts.map((eng) => `<option value="${esc(eng)}"${eng === (editDraft.defaultEngine ?? profile.defaultEngine) ? " selected" : ""}>${esc(engineLabel(eng))}</option>`).join("")}
                 </select>
               </div>
               <div class="field-group">
                 <label class="field-label" for="ext-contact-note">${esc(rc.externalContactNoteLabel || "Note (Optional)")}</label>
-                <input id="ext-contact-note" name="note" type="text" class="field-input" />
-              </div>
-            </div>
+                <input id="ext-contact-note" name="note" type="text" class="field-input" value="${esc(editDraft.note ?? profile.note ?? "")}" />
+              </div>`}
+            </fieldset></div>
             <div class="modal-foot">
-              <button type="button" class="btn" data-action="close-modals">${esc(rc.cancelBtn || "Cancel")}</button>
-              <button type="submit" class="btn btn-gold" ${state.addingExternalContact ? "disabled" : ""}>${esc(rc.externalContactSaveBtn || "Add to Contacts")}</button>
+              <button type="button" class="btn" data-action="close-modals" ${state.addingExternalContact ? "disabled" : ""}>${esc(rc.cancelBtn || "Cancel")}</button>
+              <button type="submit" class="btn btn-gold" ${state.addingExternalContact || (!contact && !previewValid) ? "disabled" : ""}>${esc(state.addingExternalContact ? wbCopy().filesSaving || "Saving..." : contact ? rc.saveBtn || "Save" : rc.externalContactSaveBtn || "Add to Contacts")}</button>
             </div>
           </form>
         </div>
@@ -24387,6 +24905,10 @@ function renderModalsMarkup() {
             ${
               sm.loading
                 ? `<div class="share-modal-loading"><span class="status-dot" style="background:var(--gold)"></span><span>${esc(UI_COPY.session?.loadingDetail || "Loading...")}</span></div>`
+                : sm.privacyBlocked
+                  ? `<div class="share-disabled-banner">${esc(sh.privacyPending || "Sharing is paused until the private Bot session can be identified.")}</div><div class="field-hint">${esc(sh.privacyPendingDetail || "If the task and its session cannot be found, sharing stays paused.")}</div><button type="button" class="btn btn-compact" data-action="share-privacy-recover" ${sm.busy ? "disabled" : ""}>${esc(sh.privacyRetry || "Check again")}</button>`
+                : sm.loadFailed
+                  ? `<div class="share-disabled-banner">${esc(sh.loadFailed || "Unable to check sharing status. Close and try again.")}</div>`
                 : !sm.enabled
                   ? `<div class="share-disabled-banner">${esc(sh.disabledHint || "Public sharing is disabled in desktop settings")}</div>`
                   : `
@@ -24438,10 +24960,12 @@ function renderModalsMarkup() {
             }
           </div>
           <div class="modal-foot share-modal-foot">
-            <a class="btn btn-compact" href="${esc(exportHref)}" download>${ICONS.download}<span>${esc(sh.exportHtmlBtn || "Export Offline HTML")}</span></a>
+            ${sm.privacyBlocked || sm.loading || sm.loadFailed ? "" : `<a class="btn btn-compact" href="${esc(exportHref)}" download>${ICONS.download}<span>${esc(sh.exportHtmlBtn || "Export Offline HTML")}</span></a>`}
             <div class="share-modal-foot-right">
               ${
-                sm.enabled && active
+                sm.privacyBlocked
+                  ? `<button type="button" class="btn btn-compact" data-action="close-modals">${esc(sh.closeBtn || "Close")}</button>`
+                : sm.enabled && active
                   ? `
                     <button type="button" class="btn btn-danger btn-compact" data-action="share-revoke" ${sm.busy ? "disabled" : ""}>${ICONS.trash}<span>${esc(sh.revokeBtn || "Revoke")}</span></button>
                     <button type="button" class="btn btn-gold btn-compact" data-action="share-refresh" ${sm.busy ? "disabled" : ""}>${ICONS.refresh}<span>${esc(sm.busy ? sh.updatingBtn || "Updating..." : sh.updateSnapshotBtn || "Update Snapshot")}</span></button>
@@ -24676,6 +25200,17 @@ function patchMobileQuickAddOnly({ skipHistorySync = false } = {}) {
 function render({ skipHistorySync = false } = {}) {
   const root = document.getElementById("app");
   if (!root) return;
+
+  const templateForm = document.getElementById("room-template-form");
+  if (state.roomModal === "templates" && templateForm) {
+    const values = new FormData(templateForm);
+    state.roomTemplateDraft = {
+      name: String(values.get("name") || ""),
+      engine: String(values.get("engine") || ""),
+      defaultModel: String(values.get("defaultModel") || ""),
+      defaultEffort: String(values.get("defaultEffort") || ""),
+    };
+  }
 
   if (root.querySelector("#cockpit-shell")) {
     const prevListEl = document.getElementById("session-list-region");
@@ -25607,6 +26142,8 @@ document.addEventListener("click", async (e) => {
         state.globalPolicy = pRes.data.policy;
         patchSessionListOnly({ force: true });
       }
+    } else if (nextTab === "contacts") {
+      void refreshBotList();
     } else if (nextTab === "connect") {
       void refreshWebPeers({ silent: true, renderAfter: true });
     }
@@ -25749,6 +26286,7 @@ document.addEventListener("click", async (e) => {
 
   if (action === "connect-start-qr") {
     state.mobileQuickAddOpen = false;
+    state.externalContactScanPending = false;
     if (!startMobileQrScan()) {
       state.mobileTab = "connect";
       state.connectManualOpen = true;
@@ -25765,12 +26303,53 @@ document.addEventListener("click", async (e) => {
     return;
   }
 
+  if (action === "connect-copy-device-url" || action === "connect-copy-device-key") {
+    const id = String(actionEl.dataset.deviceId || "").trim();
+    const copy = roomCopy();
+    try {
+      const saved = isEmbeddedAndroidShell() ? listSavedMobileDevices().find((d) => d.deviceId === id) : null;
+      let data;
+      if (saved) {
+        const origin = await probeMatchingMobileOrigin([...(saved.lanCandidates || []), saved.publicUrl], saved.origin, saved.deviceId);
+        if (!origin || !saved.token) throw new Error("unavailable");
+        const response = await fetch(`${origin}/api/ui/connection-info`, {
+          credentials: "omit",
+          cache: "no-store",
+          redirect: "error",
+          headers: { Authorization: `Bearer ${saved.token}`, "X-LocalMCP-Client": "mobile-app" },
+        });
+        if (response.status === 404) throw new Error("upgrade");
+        if (!response.ok) throw new Error("unavailable");
+        data = await response.json();
+      } else {
+        const isHost = id === String(state.hostDeviceId || state.deviceId || "");
+        const target = isHost ? "/api/ui/connection-info" : `/api/peers/${encodeURIComponent(id)}/ui/connection-info`;
+        const response = await unifiedFetch(target, { method: "GET", cache: "no-store" });
+        if (response.status === 404 && (isHost || response.headers.get("x-localmcp-peer-device") === id)) throw new Error("upgrade");
+        data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data?.code === "OWNER_DEVICE_NOT_CONFIRMED" ? "not-confirmed" : "unavailable");
+      }
+      if (!data?.ok || !id || String(data.deviceId || "") !== id) throw new Error("unavailable");
+      const value = action === "connect-copy-device-key" ? data.secretKey : data.url;
+      if (!value || !(await copyPlainText(value))) throw new Error("unavailable");
+      pushToast(copy.connectCopied || "Copied");
+    } catch (error) {
+      const key = error?.message === "upgrade" ? "connectInfoUpgrade"
+        : error?.message === "not-confirmed" ? "connectInfoNotConfirmed" : "connectInfoUnavailable";
+      const localized = typeof copy[key] === "string" ? copy[key].trim() : "";
+      if (localized) pushToast(localized, true, { localized: true });
+      else pushToast("Failed", true);
+    }
+    return;
+  }
+
   if (action === "connect-remove-saved-device") {
     const devId = String(actionEl.dataset.deviceId || "").trim();
-    if (devId && removeSavedMobileDevice(devId)) {
+    if (devId && devId !== String(readActiveMobileDevice()?.deviceId || "") && removeSavedMobileDevice(devId)) {
       const rCopy = roomCopy();
       pushToast((rCopy.connectDeviceRemoved || "Removed {name}").replace("{name}", devId));
       patchSessionListOnly({ force: true });
+      patchDeviceSwitcherOnly();
     }
     return;
   }
@@ -26239,6 +26818,7 @@ document.addEventListener("click", async (e) => {
     if (!localId || !rid) return;
     const prev = getRoomAttachments(rid);
     const target = prev.find((a) => a.localId === localId);
+    target?.controller?.abort();
     if (target?.localPreviewUrl && !target?.cacheOwnedPreviewUrl) {
       try { URL.revokeObjectURL(target.localPreviewUrl); } catch {}
     }
@@ -26599,6 +27179,7 @@ document.addEventListener("click", async (e) => {
   }
 
   if (action === "room-open-templates-modal") {
+    state.roomTemplateDraft = null;
     state.roomModal = "templates";
     render();
     void refreshRoomsList({ silent: false });
@@ -26765,7 +27346,115 @@ document.addEventListener("click", async (e) => {
   }
 
   if (action === "open-add-external-contact-modal") {
+    state.externalContactEditingId = "";
+    state.externalContactDraft = "";
+    state.externalContactPreview = null;
+    state.externalContactEditDraft = null;
     state.showAddExternalContactModal = true;
+    render({ skipHistorySync: true });
+    return;
+  }
+
+  if (action === "open-bot-manager") {
+    if (isRemoteDeviceSelected()) return;
+    const deviceId = state.activeDeviceId || state.deviceId || "";
+    let result;
+    try { result = await apiFetch("/api/ui/bots"); }
+    catch { pushToast(roomCopy().botUnavailable || "Bot is not ready", true); return; }
+    if (isRemoteDeviceSelected() || (deviceId && (state.activeDeviceId || state.deviceId || "") !== deviceId)) return;
+    if (!result.ok || !Array.isArray(result.data?.bots)) {
+      pushToast(result.data?.error || roomCopy().botUnavailable || "Bot is not ready", true);
+      return;
+    }
+    state.botList = result.data.bots;
+    state.botEditor = null;
+    state.botChat = null;
+    state.botManagerOpen = true;
+    render({ skipHistorySync: true });
+    return;
+  }
+
+  if (action === "chat-bot") {
+    if (isRemoteDeviceSelected()) return;
+    const id = String(actionEl.dataset.botId || "").trim();
+    if (!id) return;
+    const deviceId = state.activeDeviceId || state.deviceId || "";
+    let result;
+    try { result = await apiFetch(`/api/ui/bots/${encodeURIComponent(id)}`); }
+    catch { pushToast(roomCopy().botUnavailable || "Bot is not ready", true); return; }
+    if (isRemoteDeviceSelected() || (deviceId && (state.activeDeviceId || state.deviceId || "") !== deviceId)) return;
+    if (!result.ok || !result.data?.bot) {
+      pushToast(result.data?.error || roomCopy().botUnavailable || "Bot is not ready", true);
+      return;
+    }
+    const stored = state.botDeliveries.get(botDeliveryKey(id));
+    const pending = stored && /^[a-zA-Z0-9_-]{1,128}$/.test(String(stored.id || "")) && ["session", "messages"].includes(stored.endpoint) ? stored : null;
+    state.botEditor = null;
+    state.botChat = { id, name: result.data.bot.name || id, runtime: result.data.runtime || {}, permissions: result.data.bot.permissions || {}, permissionReady: !result.data.runtime?.sessionId, timeline: [], draft: "", pending };
+    state.botManagerOpen = true;
+    render({ skipHistorySync: true });
+    await refreshBotChat();
+    scheduleBotChatRefresh();
+    return;
+  }
+
+  if (action === "refresh-bot-chat") {
+    await refreshBotChat();
+    scheduleBotChatRefresh();
+    return;
+  }
+
+  if (action === "refresh-bot-permission") {
+    const engine = document.getElementById("bot-engine")?.value || "";
+    if (engine) await loadBotPermissionOptions(engine, state.botEditor?.permissions?.engineModes?.[engine] || "");
+    return;
+  }
+
+  if (action === "create-bot" || action === "edit-bot") {
+    if (isRemoteDeviceSelected()) return;
+    state.botPermissionState = null;
+    state.botChat = null;
+    if (action === "edit-bot") {
+      const id = String(actionEl.dataset.botId || "");
+      const deviceId = state.activeDeviceId || state.deviceId || "";
+      let result;
+      try { result = await apiFetch(`/api/ui/bots/${encodeURIComponent(id)}`); }
+      catch { pushToast(roomCopy().botUnavailable || "Bot is not ready", true); return; }
+      if (isRemoteDeviceSelected() || (deviceId && (state.activeDeviceId || state.deviceId || "") !== deviceId)) return;
+      if (!result.ok || !result.data?.bot) {
+        pushToast(result.data?.error || roomCopy().botUnavailable || "Bot is not ready", true);
+        return;
+      }
+      state.botEditor = { ...result.data.bot, originalEngine: result.data.bot.defaultEngine || "", runtime: result.data.runtime, soul: result.data.soul || "", memory: result.data.memory || "", agentsSupported: typeof result.data.agents === "string", agents: result.data.agents || "" };
+      state.botManagerOpen = true;
+    } else {
+      state.botEditor = { name: "", soul: "", memory: "", permissions: { engineModes: {} } };
+    }
+    render({ skipHistorySync: true });
+    const engine = document.getElementById("bot-engine")?.value || "";
+    if (engine) void loadBotPermissionOptions(engine, state.botEditor.permissions?.engineModes?.[engine] || "");
+    if (!state.modelsFetchedAt && !state.modelsLoading) void refreshModelsCatalog();
+    return;
+  }
+
+  if (action === "edit-external-contact") {
+    state.externalContactEditingId = String(actionEl.dataset.deviceId || "");
+    state.externalContactEditDraft = {};
+    state.showAddExternalContactModal = true;
+    render({ skipHistorySync: true });
+    return;
+  }
+
+  if (action === "scan-external-contact") {
+    if (isEmbeddedAndroidShell()) {
+      state.externalContactScanPending = true;
+      if (!startMobileQrScan()) state.externalContactScanPending = false;
+    } else await startExternalContactCamera();
+    return;
+  }
+
+  if (action === "stop-contact-camera") {
+    stopExternalContactCamera();
     render({ skipHistorySync: true });
     return;
   }
@@ -26874,6 +27563,14 @@ document.addEventListener("click", async (e) => {
     const devId = actionEl.dataset.deviceId || "";
     const perm = actionEl.dataset.perm === "readonly" ? "readonly" : "full";
     if (devId) await updateWebPeer(devId, { permission: perm });
+    return;
+  }
+
+  if (action === "peer-toggle-owner-access") {
+    const devId = String(actionEl.dataset.deviceId || "").trim();
+    const enabled = actionEl.dataset.enabled === "1";
+    const text = roomCopy().connectOwnerConfirm || "Allow this device to copy this computer's access key?";
+    if (devId && (enabled || window.confirm(text))) await updateWebPeer(devId, { ownerAccess: !enabled });
     return;
   }
 
@@ -27147,6 +27844,13 @@ document.addEventListener("click", async (e) => {
     if (hadOverlay && !isOverlayDrawerActive()) {
       restoreLockedTimelinePosition({ releaseLock: true });
     }
+    return;
+  }
+
+  if (action === "room-show-info" || action === "room-show-file-preview") {
+    state.roomFilePreviewVisible = action === "room-show-file-preview" && state.roomFilePreviewRoomId === state.activeRoomId;
+    if (state.roomFilePreviewVisible) state.rightTab = "files";
+    patchRightPane();
     return;
   }
 
@@ -27554,6 +28258,7 @@ document.addEventListener("click", async (e) => {
     if (!localId || !sid) return;
     const prev = state.attachmentsBySession.get(sid) || [];
     const target = prev.find((a) => a.localId === localId);
+    target?.controller?.abort();
     if (target?.localPreviewUrl) {
       try { URL.revokeObjectURL(target.localPreviewUrl); } catch {}
     }
@@ -29754,14 +30459,17 @@ document.addEventListener("click", async (e) => {
       ttlKey: "7d",
       allowDownload: true,
     };
+    const shareModal = state.shareModal;
     render();
     try {
       const res = await apiFetch(`/api/ui/shares?sessionId=${encodeURIComponent(sid)}`);
-      if (!state.shareModal || state.shareModal.sessionId !== sid) return;
+      if (state.shareModal !== shareModal) return;
       const bodyData = res?.data || {};
+      if (!res?.ok) throw new Error(bodyData.error || "Failed to load share info");
       const existing = res?.ok && Array.isArray(bodyData.shares) && bodyData.shares.length > 0 ? bodyData.shares[0] : null;
       state.shareModal.loading = false;
       state.shareModal.enabled = bodyData.enabled !== false;
+      state.shareModal.privacyBlocked = bodyData.publicSharingBlocked === true;
       state.shareModal.activeShare = existing;
       if (existing) {
         state.shareModal.mode = existing.mode || "snapshot";
@@ -29770,11 +30478,13 @@ document.addEventListener("click", async (e) => {
       }
       render();
     } catch (err) {
-      if (state.shareModal) {
+      if (state.shareModal === shareModal) {
         state.shareModal.loading = false;
+        state.shareModal.enabled = false;
+        state.shareModal.loadFailed = true;
         render();
       }
-      pushToast(err?.message || "Failed to load share info", true);
+      if (state.shareModal === shareModal) pushToast(err?.message || "Failed to load share info", true);
     }
     return;
   }
@@ -29782,6 +30492,23 @@ document.addEventListener("click", async (e) => {
   if (action === "share-set-mode" && state.shareModal) {
     state.shareModal.mode = actionEl.dataset.mode === "live" ? "live" : "snapshot";
     render();
+    return;
+  }
+
+  if (action === "share-privacy-recover" && state.shareModal?.privacyBlocked && !state.shareModal.busy) {
+    const sm = state.shareModal;
+    sm.busy = true;
+    render();
+    try {
+      const result = await apiFetch("/api/ui/bots/privacy/recover", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+      if (!result?.ok || result.data?.ok !== true || typeof result.data.publicSharingBlocked !== "boolean") throw new Error(result?.data?.error || "Privacy check failed");
+      if (state.shareModal !== sm) return;
+      sm.privacyBlocked = result.data.publicSharingBlocked;
+    } catch (err) {
+      if (state.shareModal === sm) pushToast(err?.message || "Privacy check failed", true);
+    } finally {
+      if (state.shareModal === sm) { sm.busy = false; render(); }
+    }
     return;
   }
 
@@ -29808,6 +30535,7 @@ document.addEventListener("click", async (e) => {
         }),
       });
       const bodyData = res?.data || {};
+      if (bodyData.code === "BOT_PRIVACY_PENDING" && state.shareModal === sm) sm.privacyBlocked = true;
       if (!res?.ok || !bodyData.share) {
         throw new Error(bodyData.error || "Failed to create share");
       }
@@ -29846,6 +30574,7 @@ document.addEventListener("click", async (e) => {
         }),
       });
       const bodyData = res?.data || {};
+      if (bodyData.code === "BOT_PRIVACY_PENDING" && state.shareModal === sm) sm.privacyBlocked = true;
       if (!res?.ok || !bodyData.share) {
         throw new Error(bodyData.error || "Failed to update share");
       }
@@ -29920,6 +30649,65 @@ document.addEventListener("click", async (e) => {
 });
 
 document.addEventListener("change", async (e) => {
+  if (e.target.id === "ext-contact-engine" && state.externalContactEditDraft) {
+    state.externalContactEditDraft.defaultEngine = e.target.value;
+    return;
+  }
+  if (e.target.id === "bot-engine" || e.target.id === "bot-model") {
+    const engine = document.getElementById("bot-engine")?.value || "";
+    const model = document.getElementById("bot-model");
+    const effort = document.getElementById("bot-effort");
+    if (e.target.id === "bot-engine" && model) {
+      if (state.botEditor) {
+        state.botEditor.defaultEngine = engine;
+        state.botEditor.defaultModel = "";
+        state.botEditor.defaultEffort = "";
+      }
+      model.replaceChildren(new Option(UI_COPY.session.modelDefault || "Default", ""));
+      for (const item of resolveModelOptionsForEngine(engine)) model.add(new Option(modelDisplayLabel(engine, item.id), item.id));
+      void loadBotPermissionOptions(engine, state.botEditor?.permissions?.engineModes?.[engine] || "");
+    }
+    if (e.target.id === "bot-model" && state.botEditor) {
+      state.botEditor.defaultModel = model?.value || "";
+      state.botEditor.defaultEffort = "";
+    }
+    const values = resolveEngineCatalog(engine)?.supportsEffort ? resolveEffortOptionsForEngine(engine, model?.value || "") : [];
+    if (effort) {
+      effort.replaceChildren(new Option(UI_COPY.session.effortDefault || "Default", ""));
+      for (const value of values) effort.add(new Option(effortDisplayLabel(value), value));
+      const group = document.getElementById("bot-effort-group");
+      if (group) group.style.display = values.length ? "" : "none";
+    }
+    return;
+  }
+  if (e.target.id === "bot-effort" && state.botEditor) {
+    state.botEditor.defaultEffort = e.target.value;
+    return;
+  }
+  if (e.target.id === "bot-permission") {
+    if (state.botPermissionState) state.botPermissionState.selected = e.target.value;
+    const save = document.querySelector('#bot-editor-form button[type="submit"]');
+    const canPreserve = Boolean(state.botEditor?.botId && state.botEditor.originalEngine === document.getElementById("bot-engine")?.value);
+    if (save) save.disabled = state.botSaving || (!e.target.value && !canPreserve);
+    return;
+  }
+  if (e.target.id === "tpl-engine" || e.target.id === "tpl-model") {
+    const engine = document.getElementById("tpl-engine")?.value || "";
+    const model = document.getElementById("tpl-model");
+    const effort = document.getElementById("tpl-effort");
+    const group = document.getElementById("tpl-effort-group");
+    if (e.target.id === "tpl-engine" && model) {
+      model.replaceChildren(new Option(UI_COPY.session.modelDefault || "Default", ""));
+      for (const item of resolveModelOptionsForEngine(engine)) model.add(new Option(modelDisplayLabel(engine, item.id), item.id));
+    }
+    if (effort) {
+      const values = resolveEngineCatalog(engine)?.supportsEffort ? resolveEffortOptionsForEngine(engine, model?.value || "") : [];
+      effort.replaceChildren(new Option(UI_COPY.session.effortDefault || "Default", ""));
+      for (const value of values) effort.add(new Option(effortDisplayLabel(value), value));
+      if (group) group.style.display = values.length ? "" : "none";
+    }
+    return;
+  }
   if ((e.target.id === "composer-file-input" || e.target.id === "composer-camera-input") && state.activeDetail) {
     const files = e.target.files;
     if (files && files.length > 0) {
@@ -30067,7 +30855,69 @@ document.addEventListener("change", async (e) => {
   }
 });
 
+let contactPreviewTimer;
 document.addEventListener("input", async (e) => {
+  if (state.externalContactEditDraft && ["ext-contact-alias", "ext-contact-owner", "ext-contact-note"].includes(e.target.id)) {
+    const key = e.target.id === "ext-contact-alias" ? "alias" : e.target.id === "ext-contact-owner" ? "ownerLabel" : "note";
+    state.externalContactEditDraft[key] = e.target.value;
+    return;
+  }
+  if (state.botEditor && ["bot-name", "bot-soul", "bot-memory", "bot-agents"].includes(e.target.id)) {
+    const key = e.target.id === "bot-name" ? "name" : e.target.id === "bot-soul" ? "soul" : e.target.id === "bot-memory" ? "memory" : "agents";
+    state.botEditor[key] = e.target.value;
+    return;
+  }
+  if (e.target.id === "bot-chat-input" && state.botChat) {
+    state.botChat.draft = e.target.value;
+    return;
+  }
+  if (e.target.id === "ext-contact-uri") {
+    const input = e.target;
+    const raw = String(input.value || "").trim();
+    state.externalContactDraft = input.value;
+    state.externalContactPreview = null;
+    const form = input.form;
+    const preview = document.getElementById("ext-contact-preview");
+    const submit = form?.querySelector('button[type="submit"]');
+    if (submit) submit.disabled = true;
+    if (preview) preview.textContent = "";
+    clearTimeout(contactPreviewTimer);
+    if (!raw) return;
+    contactPreviewTimer = setTimeout(async () => {
+      try {
+        const response = await unifiedFetch("/api/peers/inspect-invite", {
+          method: "POST", body: JSON.stringify({ uri: raw }),
+        });
+        const data = await response.json().catch(() => null);
+        if (!state.showAddExternalContactModal || state.externalContactEditingId || state.externalContactDraft.trim() !== raw) return;
+        const currentPreview = document.getElementById("ext-contact-preview");
+        const currentSubmit = document.querySelector('#external-contact-form button[type="submit"]');
+        if (!response.ok || !data?.ok) {
+          if (currentPreview) currentPreview.textContent = data?.error || wbCopy().peers?.pairError || "Failed";
+          return;
+        }
+        const c = roomCopy();
+        const unknown = c.externalContactUnknown || "Unknown";
+        const info = data.preview || {};
+        const previewText = [
+          c.externalContactUnverified || "Link details are unverified",
+          `${c.externalContactPreviewName || "Name"}: ${info.name || unknown}`,
+          `${c.externalContactPreviewDevice || "Device"}: ${info.platform || unknown}`,
+          `${c.externalContactPreviewOwner || "Owner"}: ${unknown}`,
+          `${c.externalContactPreviewStatus || "Status"}: ${unknown}`,
+        ].join(" · ");
+        state.externalContactPreview = { uri: raw, text: previewText };
+        if (currentPreview) currentPreview.textContent = previewText;
+        if (currentSubmit) currentSubmit.disabled = false;
+      } catch {
+        if (state.showAddExternalContactModal && state.externalContactDraft.trim() === raw) {
+          const currentPreview = document.getElementById("ext-contact-preview");
+          if (currentPreview) currentPreview.textContent = wbCopy().peers?.pairError || "Failed";
+        }
+      }
+    }, 300);
+    return;
+  }
   if (e.target.id === "room-create-title") {
     state.roomPickerTitle = e.target.value;
     return;
@@ -31111,14 +31961,11 @@ async function sendSessionPrompt(sid, promptText, { includeComposerExtras = true
           });
         }
       }, 1200);
-      pushToast(
-        String(roomCopy().handoffSuccessToast || "Handed off to {target}").replace("{target}", nextLabel),
-        false
-      );
+      pushToast(handoffSuccessNotice(nextLabel, ack.safetyBoundary), false);
       return true;
     }
 
-    const handoffErrMsg = String(hRes.error || hRes.data?.error || UI_COPY.session.sendFailed || "Handoff failed");
+    const handoffErrMsg = localizedHandoffError(hRes, UI_COPY.session.sendFailed || "Handoff failed");
     state.pendingClientMsgBySession.set(sid, { clientMsgId, sig: payloadSig });
     if (includeComposerExtras) {
       if (optHandoffMeta?.optId) removeOptimisticMessage(sid, optHandoffMeta.optId);
@@ -31153,7 +32000,7 @@ async function sendSessionPrompt(sid, promptText, { includeComposerExtras = true
     }
     patchLiveRegions({ timelineChanged: true });
     patchComposerSendButton();
-    pushToast(handoffErrMsg, true);
+    pushToast(handoffErrMsg, true, { localized: Boolean(handoffErrorCopy(hRes)) });
     return false;
   }
 
@@ -31316,10 +32163,7 @@ async function sendSessionPrompt(sid, promptText, { includeComposerExtras = true
       }
       void refreshSessionsSlice({ background: true });
       if (ack.handedOff) {
-        pushToast(
-          String(roomCopy().handoffSuccessToast || "Handed off to {target}").replace("{target}", "Antigravity (ACP)"),
-          false
-        );
+        pushToast(handoffSuccessNotice("Antigravity (ACP)", ack.safetyBoundary), false);
       }
       patchComposerSendButton();
       clearTimeout(postSendFallbackTimer);
@@ -31426,7 +32270,7 @@ async function sendSessionPrompt(sid, promptText, { includeComposerExtras = true
     return true;
   }
 
-  const errMsg = String(res.data?.error || UI_COPY.session.sendFailed || "Send failed");
+  const errMsg = localizedHandoffError(res, UI_COPY.session.sendFailed || "Send failed");
   const curDraftAfterFail = String(state.draftBySession.get(sid) || "");
   const shouldRestoreDraft = includeComposerExtras && !curDraftAfterFail.trim();
   state.pendingClientMsgBySession.set(sid, {
@@ -31436,6 +32280,7 @@ async function sendSessionPrompt(sid, promptText, { includeComposerExtras = true
     baseLastSeq: preSendBaseLastSeq,
     createdAtMs: preSendCreatedAtMs,
     normText: deliveryProbe.normText,
+    hasAttachments: Boolean(prevAtts?.length),
   });
 
   if (includeComposerExtras) {
@@ -31486,13 +32331,120 @@ async function sendSessionPrompt(sid, promptText, { includeComposerExtras = true
       state.sessions[listIdx] = prevListRow;
     }
   }
-  pushToast(errMsg, true);
+  pushToast(errMsg, true, { localized: Boolean(handoffErrorCopy(res)) });
   patchLiveRegions({ timelineChanged: true });
   patchComposerSendButton();
   return false;
 }
 
 document.addEventListener("submit", async (e) => {
+  if (e.target.id === "bot-chat-form") {
+    e.preventDefault();
+    const chat = state.botChat;
+    if (!chat || chat.pending || state.botSaving || !chat.permissionReady) return;
+    const content = String(new FormData(e.target).get("content") || "").trim();
+    if (!content) return;
+    chat.refreshSeq = (chat.refreshSeq || 0) + 1;
+    const deliveryKey = botDeliveryKey(chat.id);
+    const pending = { id: createClientMsgId(), endpoint: chat.runtime?.sessionId ? "messages" : "session" };
+    chat.pending = pending;
+    chat.pendingStatus = "running";
+    state.botDeliveries.set(deliveryKey, pending);
+    if (!persistBotDeliveries()) {
+      state.botDeliveries.delete(deliveryKey);
+      chat.pending = null;
+      pushToast(roomCopy().botStorageUnavailable || "Cannot save delivery status; check browser storage", true);
+      return;
+    }
+    state.botSaving = true;
+    render({ skipHistorySync: true });
+    try {
+      const result = await apiFetch(`/api/ui/bots/${encodeURIComponent(chat.id)}/${pending.endpoint}`, { method: "POST", body: JSON.stringify({ content, deliveryId: pending.id }) });
+      if (state.botChat !== chat) return;
+      if (result.status >= 400 && result.status < 500 && result.data?.status !== "uncertain") {
+        chat.pending = null;
+        state.botDeliveries.delete(deliveryKey);
+        persistBotDeliveries();
+        pushToast(result.data?.error || roomCopy().botUnavailable || "Bot is not ready", true);
+      } else if (result.ok && result.data?.ok) {
+        chat.draft = "";
+        chat.pendingStatus = result.data.status || "running";
+        if (result.data.runtime) chat.runtime = result.data.runtime;
+      } else chat.pendingStatus = "uncertain";
+    } catch { chat.pendingStatus = "uncertain"; } finally {
+      state.botSaving = false;
+      if (state.botChat === chat) {
+        render({ skipHistorySync: true });
+        await refreshBotChat();
+        scheduleBotChatRefresh();
+      }
+    }
+    return;
+  }
+  if (e.target.id === "bot-editor-form") {
+    e.preventDefault();
+    if (state.botSaving || !state.botEditor) return;
+    const fd = new FormData(e.target);
+    const engine = String(fd.get("engine") || "").trim();
+    const mode = String(fd.get("permission") || state.botEditor.permissions?.engineModes?.[engine] || "").trim();
+    const name = String(fd.get("name") || "").trim();
+    const canPreservePermission = Boolean(state.botEditor.botId && state.botEditor.originalEngine === engine);
+    if (!name || !engine || (!mode && !canPreservePermission)) return;
+    if (!canPreservePermission && (state.botPermissionState?.engine !== engine || state.botPermissionState?.selected !== mode)) return;
+    const d = state.botEditor;
+    const deviceId = state.activeDeviceId || state.deviceId || "";
+    const requireSameDevice = () => {
+      if (isRemoteDeviceSelected() || (deviceId && (state.activeDeviceId || state.deviceId || "") !== deviceId)) throw new Error(roomCopy().botUnavailable || "Bot is not ready");
+    };
+    const model = String(fd.get("model") || "");
+    const effortGroup = document.getElementById("bot-effort-group");
+    const effort = effortGroup?.style.display === "none" && d.defaultEngine === engine && d.defaultModel === model ? d.defaultEffort || "" : String(fd.get("effort") || "");
+    const engineModes = { ...(d.permissions?.engineModes || {}) };
+    if (mode) engineModes[engine] = mode;
+    const body = { name, defaultEngine: engine, defaultModel: model, defaultEffort: effort, permissions: { engineModes } };
+    Object.assign(d, { name, defaultEngine: engine, defaultModel: model, defaultEffort: effort, soul: String(fd.get("soul") || ""), memory: String(fd.get("memory") || ""), ...(d.agentsSupported ? { agents: String(fd.get("agents") || "") } : {}) });
+    state.botSaving = true;
+    render({ skipHistorySync: true });
+    try {
+      if (!d.botId && !d.createId) d.createId = createClientMsgId();
+      if (!d.botId && d.createAttempted) {
+        const existing = await apiFetch(`/api/ui/bots/${encodeURIComponent(d.createId)}`);
+        if (existing.ok && existing.data?.bot) {
+          d.botId = d.createId;
+          d.permissions = existing.data.bot.permissions || d.permissions;
+        }
+        else if (existing.status !== 404) throw new Error(existing.data?.error || roomCopy().botUnavailable || "Bot is not ready");
+      }
+      requireSameDevice();
+      const creating = !d.botId;
+      if (creating) d.createAttempted = true;
+      const patchBody = { ...body };
+      if (!creating && JSON.stringify(d.permissions?.engineModes || {}) === JSON.stringify(body.permissions.engineModes)) delete patchBody.permissions;
+      const result = await apiFetch(creating ? "/api/ui/bots" : `/api/ui/bots/${encodeURIComponent(d.botId)}`, { method: creating ? "POST" : "PATCH", body: JSON.stringify(creating ? { ...body, botId: d.createId } : patchBody) });
+      if (!result.ok || !result.data?.bot) throw new Error(result.data?.error || roomCopy().botUnavailable || "Bot is not ready");
+      d.botId = result.data.bot.botId;
+      d.permissions = body.permissions;
+      const documents = [["SOUL.md", String(fd.get("soul") || "")], ["MEMORY.md", String(fd.get("memory") || "")]];
+      if (d.agentsSupported) documents.push(["AGENTS.md", String(fd.get("agents") || "")]);
+      for (const [name, content] of documents) {
+        requireSameDevice();
+        const saved = await apiFetch(`/api/ui/bots/${encodeURIComponent(d.botId)}/documents`, { method: "PUT", body: JSON.stringify({ name, content }) });
+        if (!saved.ok) throw new Error(saved.data?.error || roomCopy().botUnavailable || "Bot is not ready");
+      }
+      requireSameDevice();
+      const list = await apiFetch("/api/ui/bots");
+      requireSameDevice();
+      if (list.ok && Array.isArray(list.data?.bots)) state.botList = list.data.bots;
+      state.botEditor = null;
+      pushToast(roomCopy().botSaved || "Bot saved");
+    } catch (err) {
+      pushToast(err?.message || roomCopy().botUnavailable || "Bot is not ready", true);
+    } finally {
+      state.botSaving = false;
+      render({ skipHistorySync: true });
+    }
+    return;
+  }
   if (e.target.id === "connect-manual-form") {
     e.preventDefault();
     const epEl = document.getElementById("connect-endpoint-input");
@@ -31757,24 +32709,26 @@ document.addEventListener("submit", async (e) => {
     const ownerLabel = String(fd.get("ownerLabel") || "").trim();
     const defaultEngine = String(fd.get("defaultEngine") || "").trim().toLowerCase();
     const note = String(fd.get("note") || "").trim();
-    if (!uri) return;
+    const editingId = state.externalContactEditingId;
+    if (!uri && !editingId) return;
+    if (!editingId && state.externalContactPreview?.uri !== uri) return;
+    stopExternalContactCamera();
+    if (editingId) state.externalContactEditDraft = { alias, ownerLabel, defaultEngine, note };
     state.addingExternalContact = true;
     render({ skipHistorySync: true });
     try {
-      const res = await unifiedFetch("/api/peers/join", {
-        method: "POST",
-        body: JSON.stringify({
-          uri,
-          ...(alias ? { alias } : {}),
-          contactType: "contact",
-          ...(defaultEngine ? { allowedEngines: [defaultEngine] } : {}),
-          contactProfile: {
-            ownerLabel,
-            defaultEngine,
-            allowedEngines: defaultEngine ? [defaultEngine] : [],
-            note,
-          },
-        }),
+      const existing = (state.peersDevices || []).find((item) => item.deviceId === editingId && item.contactType === "contact");
+      if (editingId && !existing) throw new Error("Contact not found");
+      const allowedEngines = editingId && defaultEngine === String(existing.contactProfile?.defaultEngine || "")
+        ? existing.allowedEngines || existing.contactProfile?.allowedEngines || []
+        : defaultEngine ? [defaultEngine] : [];
+      const body = editingId ? {
+        alias,
+        allowedEngines,
+        contactProfile: { ...existing.contactProfile, ownerLabel, defaultEngine, allowedEngines, note },
+      } : { uri, contactType: "contact" };
+      const res = await unifiedFetch(editingId ? `/api/peers/${encodeURIComponent(editingId)}` : "/api/peers/join", {
+        method: editingId ? "PATCH" : "POST", body: JSON.stringify(body),
       });
       const data = await res.json().catch(() => null);
       if (!res.ok || !data?.ok) {
@@ -31782,9 +32736,15 @@ document.addEventListener("submit", async (e) => {
         return;
       }
       state.showAddExternalContactModal = false;
+      state.externalContactEditingId = "";
+      state.externalContactDraft = "";
+      state.externalContactPreview = null;
+      state.externalContactEditDraft = null;
       const name = data?.peer?.alias || data?.peer?.hostname || data?.peer?.deviceId || "";
-      pushToast((roomCopy().externalContactAddedToast || "Added external agent: {name}").replace("{name}", name));
+      pushToast(editingId ? roomCopy().saveBtn || "Saved" : (roomCopy().externalContactAddedToast || "Added external agent: {name}").replace("{name}", name));
       await refreshWebPeers({ silent: true, renderAfter: false });
+    } catch (err) {
+      pushToast(err?.message || wbCopy().peers?.pairError || "Failed", true);
     } finally {
       state.addingExternalContact = false;
       render({ skipHistorySync: true });
@@ -31949,16 +32909,11 @@ document.addEventListener("submit", async (e) => {
   if (e.target.id === "room-template-form") {
     e.preventDefault();
     const fd = new FormData(e.target);
-    const mountsRaw = String(fd.get("mountBoundaries") || "").trim();
     const payload = {
       name: String(fd.get("name") || "").trim(),
       engine: String(fd.get("engine") || "auto").trim(),
       defaultModel: String(fd.get("defaultModel") || "").trim(),
-      sandboxRoot: String(fd.get("sandboxRoot") || "").trim(),
-      mountBoundaries: mountsRaw ? mountsRaw.split(",").map((s) => s.trim()).filter(Boolean) : [],
-      policyMd: String(fd.get("policyMd") || "").trim(),
-      policyAckToken: String(fd.get("policyAckToken") || "").trim(),
-      rolePrompt: String(fd.get("rolePrompt") || "").trim(),
+      defaultEffort: String(fd.get("defaultEffort") || "").trim(),
     };
     const res = await apiFetch("/api/ui/bot-templates", {
       method: "POST",
@@ -31966,6 +32921,8 @@ document.addEventListener("submit", async (e) => {
     });
     if (res.ok && res.data?.template) {
       pushToast((roomCopy().templateSavedToast || 'Template "{name}" saved').replace("{name}", res.data.template.name));
+      const nameInput = document.getElementById("tpl-name");
+      if (nameInput) nameInput.value = "";
       await refreshRoomsList({ silent: false });
       render();
     } else {

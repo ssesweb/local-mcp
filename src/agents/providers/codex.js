@@ -313,6 +313,9 @@ export function createCodexAdapter({
       const approval = approvalPolicy || mode;
       const bin = findBin();
       const cliAuthed = Boolean(bin && inspectCodexAuth({ home: effectiveHome, env: effectiveEnv }).loggedIn);
+      if (profile === "rpc" && (foreground || !bin || !cliAuthed)) {
+        throw new Error("Codex app-server is unavailable; native RPC is required.");
+      }
       if (!wantsDesktop && (foreground || !bin || !cliAuthed)) {
         await winState.refresh();
         if (winState.get().detected) {
@@ -443,9 +446,12 @@ export function createCodexAdapter({
       }
       return { supported: false, reason: "no_active_codex_rpc_turn" };
     },
-    async pushMessage({ targetId = "", message, title = "", cwd, model = "", effort = "", mode = "", profile = "", deliveryMode = "auto", foreground = false, taskId, store }) {
+    async pushMessage({ targetId = "", message, title = "", cwd, model = "", effort = "", mode = "", profile = "", deliveryMode = "auto", foreground = false, taskId, store, strictNativePermission = false }) {
       const bin = findBin();
       const cliAuthed = Boolean(bin && inspectCodexAuth({ home: effectiveHome, env: effectiveEnv }).loggedIn);
+      if (strictNativePermission && (!bin || !targetId || !cliAuthed || foreground || !resolveCodexApprovalPolicy(mode))) {
+        throw new Error("Codex native permission policy cannot be enforced for this session.");
+      }
       if (foreground || !bin || !targetId || !cliAuthed) {
         await winState.refresh();
         if (winState.get().detected && (foreground || !bin || !targetId || !cliAuthed)) {
@@ -468,14 +474,14 @@ export function createCodexAdapter({
         cuaClient,
         message,
         title,
-        allowCuaFallback: true,
+        allowCuaFallback: !strictNativePermission,
       });
       if (guard.cuaResult) return guard.cuaResult;
 
       const resolvedPushCwd = cwd ? resolveCwdPath(cwd) : "";
       if (resolvedPushCwd) ensureCodexProjectRegistered(resolvedPushCwd, effectiveHome, { env: effectiveEnv });
       const wantRpc =
-        profile === "rpc" ||
+        strictNativePermission || profile === "rpc" ||
         appServerOption === true ||
         typeof spawnAppServer === "function" ||
         (await detectAppServerSupport(bin));
@@ -490,12 +496,14 @@ export function createCodexAdapter({
             model,
             effort,
             ...(mode ? { approvalPolicy: mode } : {}),
+            strictNativePermission,
             deliveryMode,
             taskId,
             store,
           });
         } catch (err) {
           if (err?.code === "CODEX_ACTIVE_WRITER" && isUuid(targetId)) {
+            if (strictNativePermission) throw err;
             const queued = await desktop.pushExisting({
               threadId: targetId,
               cwd: resolvedPushCwd || cwd,
@@ -507,7 +515,7 @@ export function createCodexAdapter({
             throw err;
           }
           if (
-            profile === "rpc" ||
+            strictNativePermission || profile === "rpc" ||
             appServerOption === true ||
             typeof spawnAppServer === "function" ||
             codexRpc.hasInitializedClient(bin)

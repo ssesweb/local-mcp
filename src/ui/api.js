@@ -71,6 +71,9 @@ import { createPeersRouter } from "../peers/router.js";
 import { createPeerStore } from "../peers/store.js";
 import { createRoomsHttpHandler } from "../rooms/router.js";
 import { createRoomService } from "../rooms/service.js";
+import { createBotsHttpHandler } from "../bots/router.js";
+import { createCodexMemorySummarizer } from "../bots/distill.js";
+import { resolveBotDataDir } from "../bots/catalog.js";
 import { renderShareShellHtml, renderShareUnavailableHtml, SHARE_PAGE_CSP } from "./share-page.js";
 import {
   FILE_SHARE_PAGE_CSP,
@@ -118,7 +121,7 @@ const P2P_HTTP_FORWARD_HEADERS = new Set([
 ]);
 const UI_CORS_ALLOW_METHODS = "GET, POST, PUT, PATCH, DELETE, OPTIONS";
 const UI_CORS_ALLOW_HEADERS =
-  "Content-Type, Authorization, Accept, If-None-Match, X-LocalMCP-Client, X-LocalMCP-Device, X-Session-Id, X-Attachment-Name, X-Workspace-Cwd, x-secret-key, X-Peer-Token, X-Idempotency-Key, Idempotency-Key";
+  "Content-Type, Authorization, Accept, If-None-Match, X-LocalMCP-Client, X-LocalMCP-Device, X-Session-Id, X-Attachment-Name, X-Workspace-Cwd, X-Upload-Id, X-Chunk-Index, x-secret-key, X-Peer-Token, X-Idempotency-Key, Idempotency-Key";
 const UI_CORS_EXPOSE_HEADERS =
   "ETag, X-LocalMCP-Renewed-Token, X-LocalMCP-Token-Expires-At, X-LocalMCP-Peer-Device, X-LocalMCP-Apk-Sha256, X-Original-Size, X-Original-Type, X-Preview-Format, X-Preview-Size, X-Preview-Width, X-Preview-Height, X-Original-Width, X-Original-Height, X-Cache-Status";
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
@@ -611,6 +614,8 @@ export function createUiRouter({
   shareStore: providedShareStore = null,
   fileShareStore: providedFileShareStore = null,
   sharesDir = "",
+  botDataDir = "",
+  botMemorySummarize = null,
 }) {
   const androidUpdateProxy = providedAndroidUpdateProxy || createAndroidUpdateProxy({ now });
   const loginFailures = new Map();
@@ -746,15 +751,28 @@ export function createUiRouter({
       now,
     });
 
-  function loadSessionForShare(sessionId) {
+  async function loadSessionForShare(sessionId) {
     const cleanId = String(sessionId || "").trim();
     if (!cleanId) return null;
-    try {
-      const res = sessionCtl.getSessionDetail(cleanId, { limit: 2000, forceFullParse: true });
-      return res?.session || null;
-    } catch {
-      return null;
+    const store = await getBotStore();
+    if (store.hasPendingMemoryPrivacy()) {
+      const error = new Error("Public sharing is paused until the private Bot memory session is identified. Open Bot privacy recovery to retry.");
+      error.code = "BOT_PRIVACY_PENDING";
+      throw error;
     }
+    const chain = sessionCtl.sessionChains?.getChainForSession?.(cleanId);
+    const keys = [cleanId, ...(chain?.allSessionKeys || [])];
+    if (keys.some((key) => store.isPrivateSession(key))) throw new Error("Bot sessions cannot be publicly shared.");
+    const res = sessionCtl.getSessionDetail(cleanId, { limit: 2000, forceFullParse: true });
+    const detail = res?.session || null;
+    if (detail && /\[Bot (?:SOUL|MEMORY|AGENTS)\]/.test(JSON.stringify(detail))) {
+      throw new Error("Bot sessions cannot be publicly shared.");
+    }
+    return detail;
+  }
+
+  async function authorizeSharedSession(sessionId) {
+    try { return Boolean(await loadSessionForShare(sessionId)); } catch { return false; }
   }
 
   async function resolveUploadWorkspaceDir({ sessionId = "", clientCwd = "" } = {}) {
@@ -1965,6 +1983,7 @@ export function createUiRouter({
       attachmentStore,
       buildEnhancedPrompt,
       audit,
+      getBotStore: () => getBotStore(),
       onEvent: (ev) => broadcastLiveEvent(ev),
       enableScheduleTimer: enableRoomScheduleTimer,
     });
@@ -1975,6 +1994,77 @@ export function createUiRouter({
     roomService,
     sendJson: (res, status, payload) => sendJson(res, status, payload, SECURITY_HEADERS),
     readJsonBody,
+  });
+  let botStore = null;
+  let botStorePromise = null;
+  function reconcilePrivateMemory(store) {
+    const pending = store.listPendingPrivateTasks();
+    for (const item of pending) {
+      const task = item.task_id && agentHub?.store?.getTask?.(item.task_id);
+      if (task) { try { store.resolvePrivateTask(task); } catch {} }
+    }
+    if (pending.some((item) => !item.task_id)) {
+      for (const task of agentHub?.store?.listTasks?.({ limit: 1000 }) || []) {
+        try { store.resolvePrivateTask(task); } catch {}
+      }
+    }
+  }
+  async function recoverPrivateMemory(store, { pendingId = "", sessionKey = "" } = {}) {
+    reconcilePrivateMemory(store);
+    const id = String(pendingId || "").trim();
+    const key = String(sessionKey || "").trim();
+    if (key && !id) throw new Error("A pending privacy record is required.");
+    if (id && key) {
+      const pending = store.listPendingPrivateTasks().find((item) => item.id === id);
+      if (!pending) throw new Error("Pending privacy record not found.");
+      const session = sessionCtl.resolveSessionTarget(key)?.session;
+      if (!session || session.engine !== "codex" || key !== `codex:${session.sessionId}`) throw new Error("The Codex session could not be verified.");
+      const detail = sessionCtl.getSessionDetail(key, { rawSegment: true, limit: 2000, forceFullParse: true });
+      if (!detail?.session || !JSON.stringify(detail.session).includes(`[Bot MEMORY JOB ${id}]`)) throw new Error("This session does not contain the matching memory task marker.");
+      store.recordPrivateSession(pending.bot_id, "codex", String(session.sessionId), id);
+    }
+    const pending = store.listPendingPrivateTasks().map((item) => ({ pendingId: item.id, botId: item.bot_id, taskId: item.task_id || "", createdAt: item.created_at }));
+    return { publicSharingBlocked: pending.length > 0, pending };
+  }
+  async function getBotStore() {
+    if (botStore) return botStore;
+    if (!botStorePromise) {
+      botStorePromise = import("../bots/store.js").then(({ createBotStore }) => {
+        const dataDir = resolveBotDataDir({ botDataDir, config, homeDir });
+        botStore = createBotStore({ dataDir, deviceId: String(config?.state?.deviceId || "local"), now });
+        reconcilePrivateMemory(botStore);
+        for (const bot of botStore.list()) {
+          for (const delivery of botStore.listOpenDeliveries(bot.botId)) {
+            const task = delivery.task_id && agentHub?.store?.getTask?.(delivery.task_id);
+            if (task) { try { botStore.bindCreatedTask(task); } catch {} }
+            if (task && ["completed", "failed", "cancelled"].includes(task.status)) {
+              try { botStore.completeDeliveryByTask(delivery.task_id, task.status); } catch {}
+            }
+          }
+        }
+        return botStore;
+      }).catch((error) => { botStorePromise = null; throw error; });
+    }
+    return botStorePromise;
+  }
+  const handleBotsRoute = createBotsHttpHandler({
+    getStore: getBotStore,
+    getOwnerId: () => roomService.getOwnerProfile()?.ownerId || "",
+    sessionCtl,
+    getTask: (taskId) => agentHub?.store?.getTask?.(taskId) || null,
+    recoverPrivateMemory,
+    summarizeMemory: botMemorySummarize || createCodexMemorySummarizer({ agentHub, sessionCtl, getBotStore }),
+    readJsonBody,
+    sendJson: (res, status, payload) => sendJson(res, status, payload, SECURITY_HEADERS),
+  });
+  const unsubBotTask = agentHub?.store?.onTaskUpdate?.(({ task }) => {
+    if (botStore && task?.taskId) {
+      try { botStore.resolvePrivateTask(task); } catch {}
+      try { botStore.bindCreatedTask(task); } catch {}
+      if (["completed", "failed", "cancelled"].includes(task.status)) {
+        try { botStore.completeDeliveryByTask(task.taskId, task.status); } catch {}
+      }
+    }
   });
 
   function resolveEffectivePeerCredential(peerDeviceId = "", rawPeerToken = "") {
@@ -2300,6 +2390,12 @@ export function createUiRouter({
       }
       const allowProxyTicket = pathname === "/api/ui/stream" || /\/ui\/stream$/.test(pathname);
       const proxyAuth = isPeerUiPath ? resolveUiAuth(req, url, { allowWsTicket: allowProxyTicket }) : null;
+      const isConnectionInfoProxy = /^\/api\/peers\/[^/]+\/ui\/connection-info\/?$/.test(pathname) ||
+        (pathname === "/api/ui/connection-info" && isPeerUiPath);
+      if (isConnectionInfoProxy && (internalP2pAuth || !proxyAuth?.authenticated || proxyAuth.session?.kind === "peer")) {
+        sendJson(res, 403, { ok: false, code: "OWNER_REQUIRED", error: "Owner authorization required." }, SECURITY_HEADERS);
+        return true;
+      }
       if (isPeerUiPath) {
         res._lmcpUiCorsManaged = true;
         const proxyRenewal = proxyAuth?.authenticated
@@ -2387,7 +2483,7 @@ export function createUiRouter({
           explicitLang,
           config.state.uiLanguage || "auto"
         );
-        let joinOrigin = extractRequestOrigin(req, config.state.port);
+        let joinOrigin = extractRequestOrigin(req, config.state.port, config);
         if (config.state.publicMcpUrl) {
           try {
             const reqHost = new URL(joinOrigin).hostname.toLowerCase();
@@ -2469,6 +2565,7 @@ export function createUiRouter({
         const publicShare = await shareStore.getPublicShare(shareToken, {
           liveDetailLoader: loadSessionForShare,
           attachmentStore,
+          authorizeSession: authorizeSharedSession,
         });
         if (!publicShare) {
           return sendSsrHtml(
@@ -2833,6 +2930,7 @@ export function createUiRouter({
         const payload = await shareStore.getPublicShare(shareToken, {
           liveDetailLoader: loadSessionForShare,
           attachmentStore,
+          authorizeSession: authorizeSharedSession,
         });
         if (!payload) {
           sendJson(res, 404, { ok: false, code: "SHARE_NOT_FOUND", error: "Share link not found or expired." }, shareApiHeaders);
@@ -2844,7 +2942,7 @@ export function createUiRouter({
       if (parts.length === 3 && parts[1] === "artifact") {
         const shareToken = decodeURIComponent(parts[0]);
         const artifactId = decodeURIComponent(parts[2]);
-        const resolved = await shareStore.resolvePublicArtifact(shareToken, artifactId);
+        const resolved = await shareStore.resolvePublicArtifact(shareToken, artifactId, { authorizeSession: authorizeSharedSession });
         if (!resolved.found) {
           sendJson(res, 404, { ok: false, code: "ARTIFACT_NOT_FOUND", error: "Artifact not found." }, shareApiHeaders);
           return true;
@@ -2876,7 +2974,7 @@ export function createUiRouter({
       if (parts.length === 4 && parts[1] === "artifact" && parts[3] === "raw") {
         const shareToken = decodeURIComponent(parts[0]);
         const artifactId = decodeURIComponent(parts[2]);
-        const resolved = await shareStore.resolvePublicArtifact(shareToken, artifactId);
+        const resolved = await shareStore.resolvePublicArtifact(shareToken, artifactId, { authorizeSession: authorizeSharedSession });
         if (!resolved.found) {
           sendJson(res, 404, { ok: false, code: "ARTIFACT_NOT_FOUND", error: "Artifact not found." }, shareApiHeaders);
           return true;
@@ -3235,6 +3333,36 @@ export function createUiRouter({
       );
       return true;
     }
+    const externalRoomMessageMatch = !isOwner && req.method === "POST" &&
+      pathname.match(/^\/api\/ui\/rooms\/([^/]+)\/messages$/);
+    const peerIdForRoom = String(peerAuth?.peerDeviceId || peerAuth?.deviceId || "").trim();
+    const peerRecordForRoom = peerContext?.localRecord || (peerIdForRoom ? peerStore?.getPeer?.(peerIdForRoom) : null);
+    if (externalRoomMessageMatch && peerAuth?.permission === "readonly" && peerRecordForRoom?.contactType === "contact") {
+      try {
+        const roomId = decodeURIComponent(externalRoomMessageMatch[1]);
+        const body = await readJsonBody(req, 512 * 1024);
+        const member = roomService.resolveExternalRoomMember(roomId, peerIdForRoom, body?.senderAlias || "");
+        const content = String(body?.content || "").trim();
+        if (!content) throw new Error("Message content is required.");
+        const result = await roomService.postAgentMessage(roomId, {
+          memberId: member.id,
+          alias: member.alias,
+          content,
+          source: "room_post",
+          peerDeviceId: peerIdForRoom,
+        });
+        sendJson(res, 200, result, SECURITY_HEADERS);
+      } catch (error) {
+        sendJson(res, 403, { ok: false, error: error?.message || "Room membership required." }, SECURITY_HEADERS);
+      }
+      return true;
+    }
+    // External contacts have room membership, not access to the owner's UI,
+    // native session history, files, task streams, or share administration.
+    if (!isOwner && peerRecordForRoom?.contactType === "contact" && pathname !== "/api/ui/ping") {
+      sendJson(res, 403, { ok: false, code: "CONTACT_SCOPE_DENIED", error: "This endpoint is unavailable to external contacts." }, SECURITY_HEADERS);
+      return true;
+    }
     if (
       peerAuth &&
       req.method !== "GET" &&
@@ -3265,6 +3393,10 @@ export function createUiRouter({
           agents: false,
         }
       : config.getCapabilities();
+
+    if (pathname === "/api/ui/bots" || pathname.startsWith("/api/ui/bots/")) {
+      return handleBotsRoute(req, res, url, { isOwner: isOwner && !peerContext && !peerAuth });
+    }
 
     if (req.method === "GET" && pathname === "/api/ui/ping") {
       sendJson(
@@ -3309,7 +3441,12 @@ export function createUiRouter({
       if (pathname === "/api/mobile/update-manifest") {
         try {
           const bypassCache = url.searchParams.get("refresh") === "1" || url.searchParams.get("refresh") === "true";
-          const manifest = await androidUpdateProxy.fetchManifest(channel, { bypassCache });
+          const selected = await androidUpdateProxy.fetchManifest(channel, { bypassCache });
+          // Legacy Android clients require the response channel to equal their requested preference.
+          // Preserve the selected release's URL, size and digest together; newer clients opt in to the source channel.
+          const manifest = channel === "preview" && selected.channel === "stable" && url.searchParams.get("sourceChannel") !== "1"
+            ? { ...selected, channel: "preview", sourceChannel: "stable" }
+            : selected;
           if (req.method === "HEAD") {
             const payload = Buffer.from(JSON.stringify(manifest), "utf8");
             res.writeHead(200, {
@@ -4033,6 +4170,7 @@ export function createUiRouter({
           model: body.model ? String(body.model).trim() : "",
           effort: body.effort ? String(body.effort).trim() : "",
           mode: body.mode ? String(body.mode).trim() : "",
+          profile: body.profile ? String(body.profile).trim() : "",
           prompt,
         });
         if (dedupKey) {
@@ -4158,6 +4296,7 @@ export function createUiRouter({
         });
         const result = await sessionCtl.handoffSession({
           fromSessionId,
+          requestId: clientMsgId,
           targetEngine: String(body.targetEngine || body.engine || ""),
           targetModel: body.targetModel || body.model ? String(body.targetModel || body.model).trim() : "",
           targetEffort: body.targetEffort || body.effort ? String(body.targetEffort || body.effort).trim() : "",
@@ -4199,7 +4338,7 @@ export function createUiRouter({
           sendIdempotencyCache.delete(dedupKey);
           resolveInflightDedup?.({ ok: false, statusCode: 400, result: null });
         }
-        sendJson(res, 400, { ok: false, error: err.message || "跨引擎交接失败" }, SECURITY_HEADERS);
+        sendJson(res, 400, { ok: false, error: err.message || "跨引擎交接失败", ...(String(err?.code || "").startsWith("HANDOFF_") ? { code: err.code } : {}) }, SECURITY_HEADERS);
       }
       return true;
     }
@@ -4291,6 +4430,7 @@ export function createUiRouter({
           if (curEngine && requestedTargetEngine !== curEngine) {
             const hRes = await sessionCtl.handoffSession({
               fromSessionId: sessionId,
+              requestId: clientMsgId,
               targetEngine: requestedTargetEngine,
               targetModel: body.model ? String(body.model).trim() : "",
               targetEffort: body.effort ? String(body.effort).trim() : "",
@@ -4365,6 +4505,7 @@ export function createUiRouter({
           {
             ok: false,
             error: err.message || "发送失败",
+            ...(String(err?.code || "").startsWith("HANDOFF_") ? { code: err.code } : {}),
             ...(err?.issue ? { issue: err.issue } : {}),
             ...(err?.engine ? { engine: err.engine } : {}),
             ...(err?.nextStep ? { nextStep: err.nextStep } : {}),
@@ -4676,6 +4817,7 @@ export function createUiRouter({
 
     if (req.method === "GET" && pathname === "/api/ui/shares") {
       const filterSessionId = String(url.searchParams.get("sessionId") || "").trim();
+      const privacyBlocked = (await getBotStore()).hasPendingMemoryPrivacy();
       const publicOrigin = auth.publicOrigin(req);
       const shares = shareStore.listShares({ sessionId: filterSessionId }).map((item) => ({
         ...item,
@@ -4688,6 +4830,8 @@ export function createUiRouter({
         {
           ok: true,
           enabled: config.state.allowPublicShare !== false,
+          publicSharingBlocked: privacyBlocked,
+          ...(privacyBlocked ? { code: "BOT_PRIVACY_PENDING", recoveryPath: "/api/ui/bots/privacy" } : {}),
           activeCount: stats.activeCount,
           totalBlobBytes: stats.totalBlobBytes,
           maxSnapshotBytes: stats.maxSnapshotBytes,
@@ -4711,7 +4855,7 @@ export function createUiRouter({
       try {
         const body = await readJsonBody(req);
         const sid = String(body.sessionId || "").trim();
-        const detail = loadSessionForShare(sid);
+        const detail = await loadSessionForShare(sid);
         if (!detail) {
           sendJson(res, 404, { ok: false, error: "Session not found" }, SECURITY_HEADERS);
           return true;
@@ -4740,7 +4884,7 @@ export function createUiRouter({
           SECURITY_HEADERS
         );
       } catch (err) {
-        sendJson(res, 400, { ok: false, error: err?.message || "Failed to create share" }, SECURITY_HEADERS);
+        sendJson(res, err?.code === "BOT_PRIVACY_PENDING" ? 409 : 400, { ok: false, ...(err?.code ? { code: err.code } : {}), error: err?.message || "Failed to create share", ...(err?.code === "BOT_PRIVACY_PENDING" ? { recoveryPath: "/api/ui/bots/privacy" } : {}) }, SECURITY_HEADERS);
       }
       return true;
     }
@@ -4763,7 +4907,9 @@ export function createUiRouter({
           sendJson(res, 404, { ok: false, error: "Share not found" }, SECURITY_HEADERS);
           return true;
         }
-        const detail = body.refreshSnapshot === false ? null : loadSessionForShare(existing.sessionId);
+        const shareDetail = await loadSessionForShare(existing.sessionId);
+        if (!shareDetail) throw new Error("Session not found.");
+        const detail = body.refreshSnapshot === false ? null : shareDetail;
         const meta = await shareStore.refreshShare(shareId, {
           detail,
           mode: body.mode,
@@ -4780,7 +4926,7 @@ export function createUiRouter({
           SECURITY_HEADERS
         );
       } catch (err) {
-        sendJson(res, 400, { ok: false, error: err?.message || "Failed to refresh share" }, SECURITY_HEADERS);
+        sendJson(res, err?.code === "BOT_PRIVACY_PENDING" ? 409 : 400, { ok: false, ...(err?.code ? { code: err.code } : {}), error: err?.message || "Failed to refresh share", ...(err?.code === "BOT_PRIVACY_PENDING" ? { recoveryPath: "/api/ui/bots/privacy" } : {}) }, SECURITY_HEADERS);
       }
       return true;
     }
@@ -4955,15 +5101,20 @@ export function createUiRouter({
 
     if (req.method === "GET" && pathname === "/api/ui/shares/export") {
       try {
+        if ((await getBotStore()).hasPendingMemoryPrivacy()) {
+          const error = new Error("Public sharing is paused until the private Bot memory session is identified. Open Bot privacy recovery to retry.");
+          error.code = "BOT_PRIVACY_PENDING";
+          throw error;
+        }
         const shareId = String(url.searchParams.get("shareId") || "").trim();
         const sid = String(url.searchParams.get("sessionId") || "").trim();
         const explicitLang = url.searchParams.get("lang") || "";
         const { lang } = detectAuthPageLanguage(req, explicitLang, config.state.uiLanguage || "auto");
         let exported = null;
         if (shareId) {
-          exported = await shareStore.exportOfflineHtmlByShareId(shareId, { lang });
+          exported = await shareStore.exportOfflineHtmlByShareId(shareId, { lang, authorizeSession: authorizeSharedSession });
         } else if (sid) {
-          const detail = loadSessionForShare(sid);
+          const detail = await loadSessionForShare(sid);
           if (detail) {
             exported = await shareStore.exportOfflineHtmlDirect({ detail, attachmentStore, lang });
           }
@@ -4984,7 +5135,7 @@ export function createUiRouter({
         });
         res.end(buf);
       } catch (err) {
-        sendJson(res, 400, { ok: false, error: err?.message || "Failed to export HTML" }, SECURITY_HEADERS);
+        sendJson(res, err?.code === "BOT_PRIVACY_PENDING" ? 409 : 400, { ok: false, ...(err?.code ? { code: err.code } : {}), error: err?.message || "Failed to export HTML", ...(err?.code === "BOT_PRIVACY_PENDING" ? { recoveryPath: "/api/ui/bots/privacy" } : {}) }, SECURITY_HEADERS);
       }
       return true;
     }
@@ -5877,6 +6028,47 @@ export function createUiRouter({
       return true;
     }
 
+    if (req.method === "GET" && pathname === "/api/ui/connection-info") {
+      const trustedPeer = peerContext?.localRecord;
+      const trustedForward = Boolean(peerContext && trustedPeer && peerContext.permission === "readwrite" &&
+        trustedPeer.contactType === "device" && trustedPeer.permission === "full" && trustedPeer.peerTokenHash &&
+        trustedPeer.ownerAccessBinding === trustedPeer.peerTokenHash);
+      if ((!isOwner && !trustedForward) || internalP2pAuth) {
+        sendJson(res, 403, { ok: false, code: peerContext ? "OWNER_DEVICE_NOT_CONFIRMED" : "OWNER_REQUIRED", error: "Owner authorization required." }, SECURITY_HEADERS);
+        return true;
+      }
+      let origin = "";
+      if (trustedForward) {
+        const ownEndpoints = peerStore?.getSelfEndpoints?.()?.endpoints || {};
+        const publicUrl = String(config.state.publicMcpUrl || ownEndpoints.publicHttpUrl || "").trim();
+        try {
+          const parsedOrigin = new URL(publicUrl);
+          if ((parsedOrigin.protocol === "https:" || parsedOrigin.protocol === "http:") && !parsedOrigin.username && !parsedOrigin.password) origin = parsedOrigin.origin;
+        } catch {}
+        if (!origin) {
+          const lanAddress = [...(ownEndpoints.lanAddresses || []), ...(ownEndpoints.ipv6Addresses || [])][0];
+          if (lanAddress) {
+            try {
+              const parsedOrigin = new URL(`http://${lanAddress}`);
+              if (!parsedOrigin.username && !parsedOrigin.password) origin = parsedOrigin.origin;
+            } catch {}
+          }
+        }
+      } else {
+        origin = auth.publicOrigin(req).replace(/\/+$/, "");
+      }
+      const secretKey = String(config.state.secretKey || "");
+      const base = origin ? `${origin}/mcp` : "";
+      const url = !base || config.state.connectionMode === "local" || !secretKey
+        ? base
+        : `${base}?secret-key=${encodeURIComponent(secretKey)}`;
+      sendJson(res, 200, { ok: true, deviceId: String(config.state.deviceId || ""), url, secretKey }, {
+        ...SECURITY_HEADERS,
+        "Cache-Control": "no-store",
+      });
+      return true;
+    }
+
     if (req.method === "GET" && pathname === "/api/ui/qr") {
       if (!isOwner) {
         sendJson(res, 403, { ok: false, error: "Owner authorization required." }, SECURITY_HEADERS);
@@ -6201,7 +6393,13 @@ export function createUiRouter({
     const wsAuth = peerContext
       ? { authenticated: true, via: "peer-proxy", session: null, token: "", isBearerLike: false, selectedSubprotocol: "" }
       : resolveUiAuth(req, url, { allowWsSubprotocol: true, allowWsTicket: true });
-    const wsPeerAuth = peerContext || (wsAuth.authenticated ? null : resolveUiPeerAuth(req, url));
+    const wsPeerAuth = peerContext || (wsAuth.authenticated && wsAuth.session?.kind !== "peer" ? null : resolveUiPeerAuth(req, url));
+    const wsPeerId = String(wsPeerAuth?.peerDeviceId || wsPeerAuth?.deviceId || "").trim();
+    const wsPeerRecord = wsPeerAuth?.localRecord || (wsPeerId ? peerStore?.getPeer?.(wsPeerId) : null);
+    if (wsPeerRecord?.contactType === "contact") {
+      try { socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"); socket.destroy(); } catch {}
+      return true;
+    }
     if (!peerContext && !checkUiOriginForRequest(req, wsAuth)) {
       try {
         socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
@@ -6378,6 +6576,8 @@ export function createUiRouter({
   }
 
   function close() {
+    unsubBotTask?.();
+    botStore?.close?.();
     if (pulseTimer) {
       clearInterval(pulseTimer);
       pulseTimer = null;

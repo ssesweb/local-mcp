@@ -741,6 +741,32 @@ export function renderRoomPopoverMarkup({
   return "";
 }
 
+export function renderVideoAttachmentChip(att, copy, icons, action) {
+  const phase = att.uploading ? att.phase : "done";
+  const label = phase === "compress" ? copy.videoCompressing
+    : phase === "prepare" ? copy.filePreparing
+    : phase === "done" ? copy.fileUploaded : copy.fileUploading;
+  const percent = Math.max(0, Math.min(100, Number(att.uploadProgress) || 0));
+  const measured = phase === "compress" || phase === "upload";
+  const size = formatBytesCompact(att.size);
+  const poster = /^data:image\/jpeg;base64,/.test(att.poster || "")
+    ? `<img alt="" src="${esc(att.poster)}">` : icons.fileVideo;
+  return `<span id="transfer-${esc(att.localId)}" data-phase="${phase}" class="composer-chip composer-att-chip video-transfer">
+    <span class="transfer-poster" aria-hidden="true">${poster}</span>
+    <span class="transfer-body">
+      <span class="composer-att-name" title="${esc(att.name)}">${esc(att.name)}</span>
+      <span class="transfer-info">
+        <span class="transfer-icon" aria-hidden="true">${att.uploading ? icons.loader : icons.check}</span>
+        <span>${esc(label)}</span>
+        ${measured ? `<span class="transfer-percent">${percent}%</span>` : ""}
+        <span class="transfer-size">${esc(size)}</span>
+      </span>
+      ${att.uploading ? `<progress aria-label="${esc(label)}" max="100" ${measured ? `value="${percent}"` : ""}></progress>` : ""}
+    </span>
+    <button type="button" class="composer-chip-remove" data-action="${action}" data-local-id="${esc(att.localId)}" aria-label="${esc(copy.removeFileAttachment)}">${icons.close}</button>
+  </span>`;
+}
+
 export function renderRoomComposerChipsMarkup({
   attachments = [],
   skills = [],
@@ -777,7 +803,10 @@ export function renderRoomComposerChipsMarkup({
 
   const metaItemsHtml = [
     ...fileAtts.map((att) => {
-      const sizeText = att.uploading ? wbCopy.uploadingFile || "Uploading..." : formatBytesCompact(att.size);
+      if (att.isVideo) return renderVideoAttachmentChip(att, wbCopy, icons, "room-remove-attachment");
+      const sizeText = att.uploading
+        ? Number.isFinite(att.uploadProgress) ? `${att.uploadProgress}%` : wbCopy.uploadingFile || "Uploading..."
+        : formatBytesCompact(att.size);
       return `
         <span class="composer-chip composer-att-chip${att.uploading ? " is-uploading" : ""}" title="${esc(att.name)}${sizeText ? ` · ${esc(sizeText)}` : ""}">
           <span class="composer-att-icon">${icons.paperclip || ""}</span>

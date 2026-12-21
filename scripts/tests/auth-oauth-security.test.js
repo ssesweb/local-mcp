@@ -2,6 +2,7 @@ import { execFile, execFileSync, spawn } from "node:child_process";
 import assert from "node:assert/strict";
 import { randomUUID, createHash, createHmac } from "node:crypto";
 import { EventEmitter, once } from "node:events";
+import fs from "node:fs";
 import { get as httpGet, createServer as createHttpServer } from "node:http";
 import { chmod, cp, mkdtemp, mkdir, readdir, readFile, realpath, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { PassThrough, Readable } from "node:stream";
@@ -25,7 +26,120 @@ import { createAgentHub } from "../../src/agents/hub.js";
 import { createRuntimeConfig } from "../../src/core/config.js";
 import { installMesh, uninstallMesh, meshInstalled } from "../../src/core/mesh.js";
 import { createAuthService } from "../../src/core/auth.js";
+import { extractRequestOrigin } from "../../src/core/remote-links.js";
 import { root, temporary } from "./backend-test-helpers.mjs";
+
+test("Windows OAuth atomic writes retry temporary rename failures without overwriting existing data", { skip: process.platform !== "win32" }, async (t) => {
+  const dir = await temporary(t);
+  const config = createRuntimeConfig({ cwd: dir, env: { SECRET_KEY: randomUUID() } });
+  const auth = createAuthService({ config });
+  const store = path.join(config.state.artifactDir, "oauth-clients.json");
+  const originalRename = fs.renameSync;
+  let failures = 2;
+  let attempts = 0;
+  fs.renameSync = (source, destination) => {
+    if (String(destination) === store) {
+      attempts += 1;
+      if (failures > 0) {
+        failures -= 1;
+        throw Object.assign(new Error("busy"), { code: "EBUSY" });
+      }
+    }
+    return originalRename(source, destination);
+  };
+  const register = async (name) => {
+    const req = Object.assign(Readable.from([Buffer.from(JSON.stringify({ client_name: name, redirect_uris: ["http://localhost/callback"] }))]), { method: "POST", headers: { host: "localhost" } });
+    const res = { writeHead(status) { this.status = status; return this; }, end(body) { this.body = body; } };
+    await auth.handleRegister(req, res);
+    return res;
+  };
+  try {
+    assert.equal((await register("first")).status, 201);
+    assert.equal(attempts, 3);
+    const before = await readFile(store, "utf8");
+    failures = 7;
+    attempts = 0;
+    assert.equal((await register("second")).status, 503);
+    assert.equal(attempts, 7);
+    assert.equal(await readFile(store, "utf8"), before);
+    assert.equal((await readdir(path.dirname(store))).some((name) => name.startsWith("oauth-clients.json.") && name.endsWith(".tmp")), false);
+  } finally {
+    fs.renameSync = originalRename;
+  }
+});
+
+test("public links reject forged forwarded hosts and preserve actual direct local addresses", () => {
+  const config = { state: { publicMcpUrl: "https://trusted.example/mcp", port: 8787 } };
+  const socket = { localAddress: "192.168.1.12", localPort: 8787 };
+  assert.equal(extractRequestOrigin({ headers: { host: "evil.example", "x-forwarded-host": "evil.example", "x-forwarded-proto": "https" }, socket }, 8787, config), "https://trusted.example");
+  assert.equal(extractRequestOrigin({ headers: { host: "evil.example" }, socket }, 8787, config), "https://trusted.example");
+  assert.equal(extractRequestOrigin({ headers: { host: "192.168.1.12:8787" }, socket }, 8787, config), "http://192.168.1.12:8787");
+  assert.equal(extractRequestOrigin({ headers: { host: "127.0.0.1:8787" }, socket: { localAddress: "127.0.0.1", localPort: 8787 } }, 8787, config), "http://127.0.0.1:8787");
+  assert.equal(extractRequestOrigin({ headers: { host: "evil.example", "x-forwarded-proto": "https" }, socket }, 8787), "http://127.0.0.1:8787");
+});
+
+test("OAuth registration is bounded and never evicts existing registered clients at capacity", async (t) => {
+  const dir = await temporary(t);
+  const config = createRuntimeConfig({ cwd: dir, env: { SECRET_KEY: randomUUID() } });
+  let time = 1000;
+  const auth = createAuthService({ config, now: () => time });
+  const response = () => ({ writeHead(status, headers = {}) { Object.assign(this, { status, headers }); return this; }, end(body) { this.body = body; } });
+  const request = (n) => Object.assign(Readable.from([Buffer.from(JSON.stringify({ client_name: `Client ${n}`, redirect_uris: ["http://localhost/callback"] }))]), {
+    method: "POST", headers: { host: "localhost", "x-forwarded-for": `203.0.113.${n % 250}` },
+  });
+  let firstId = "";
+  for (let n = 0; n < 128; n += 1) {
+    if (n && n % 20 === 0) time += 60000;
+    const res = response();
+    await auth.handleRegister(request(n), res);
+    assert.equal(res.status, 201);
+    if (!firstId) {
+      firstId = JSON.parse(res.body).client_id;
+      const fields = new URLSearchParams({ client_id: firstId, redirect_uri: "http://localhost/callback", code_challenge: createHash("sha256").update("registered-client").digest("base64url"), approve: "1", pin: config.state.secretKey });
+      const approved = response();
+      await auth.handleAuthorize(Object.assign(Readable.from([Buffer.from(fields.toString())]), { method: "POST", headers: {} }), approved, new URL("http://localhost/oauth/authorize"));
+      assert.equal(approved.status, 302);
+    }
+  }
+  const full = response();
+  await auth.handleRegister(request(128), full);
+  assert.equal(full.status, 503);
+  const authorize = response();
+  const challenge = createHash("sha256").update("registered-client").digest("base64url");
+  const url = new URL(`http://localhost/oauth/authorize?${new URLSearchParams({ client_id: firstId, redirect_uri: "http://localhost/callback", code_challenge: challenge })}`);
+  await auth.handleAuthorize(Object.assign(Readable.from([]), { method: "GET", headers: {} }), authorize, url);
+  assert.equal(authorize.status, 200);
+  const afterRestart = response();
+  await createAuthService({ config, now: () => time }).handleAuthorize(
+    Object.assign(Readable.from([]), { method: "GET", headers: {} }), afterRestart, url
+  );
+  assert.equal(afterRestart.status, 200);
+  time += 31 * 60000;
+  const spaceRecovered = response();
+  await auth.handleRegister(request(129), spaceRecovered);
+  assert.equal(spaceRecovered.status, 201);
+  const approvedStillValid = response();
+  await createAuthService({ config, now: () => time }).handleAuthorize(
+    Object.assign(Readable.from([]), { method: "GET", headers: {} }), approvedStillValid, url
+  );
+  assert.equal(approvedStillValid.status, 200);
+
+  time += 60000;
+  const limiter = createAuthService({ config: createRuntimeConfig({ cwd: await temporary(t), env: { SECRET_KEY: randomUUID() } }), now: () => time });
+  for (let n = 0; n < 20; n += 1) {
+    const res = response();
+    await limiter.handleRegister(request(n), res);
+    assert.equal(res.status, 201);
+  }
+  const limited = response();
+  await limiter.handleRegister(request(21), limited);
+  assert.equal(limited.status, 429);
+  assert.equal(limited.headers["Retry-After"], "60");
+  time += 60000;
+  const recovered = response();
+  await limiter.handleRegister(request(22), recovered);
+  assert.equal(recovered.status, 201);
+});
 
 test("OAuth requires local approval and exchanges a bound S256 code once", async t => {
   const config = createRuntimeConfig({ cwd: await temporary(t), env: { SECRET_KEY: randomUUID() } });
@@ -224,6 +338,11 @@ test("ChatGPT secret-key mode strips mixed-auth securitySchemes while blocking u
     assert.equal(asRes.status, 200);
     const asMeta = await asRes.json();
     assert.equal(asMeta.issuer, namedOrigin);
+    const forgedMeta = await (await fetch(origin + "/.well-known/oauth-authorization-server", {
+      headers: { "x-forwarded-host": "attacker.example", "x-forwarded-proto": "https" },
+    })).json();
+    assert.equal(forgedMeta.issuer, namedOrigin);
+    assert.equal(forgedMeta.token_endpoint, `${namedOrigin}/oauth/token`);
 
     // 2. Unauthenticated remote tunnel POST /mcp (initialize / tools/list) is strictly blocked with 401 + WWW-Authenticate
     const unauthPost = await fetch(origin + "/mcp", {

@@ -1,3 +1,4 @@
+import { skipOrFailPlaywright } from "./helpers/playwright-gate.js";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -370,7 +371,7 @@ test("Mobile history stack controller enforces strict 4-tier pop priority, manua
 test("Mobile & Tablet Playwright E2E verifies Android Back layering, manual close lock, 3-column spatial swipes & anti-false-trigger guards", async (t) => {
   const pyBin = resolvePythonPlaywrightBin();
   if (!pyBin) {
-    t.skip("Python playwright package is unavailable in this environment");
+    skipOrFailPlaywright(t, "Python playwright package is unavailable in this environment");
     return;
   }
 
@@ -480,7 +481,7 @@ test("Mobile & Tablet Playwright E2E verifies Android Back layering, manual clos
   const cookiePair = (loginRes.headers.get("set-cookie") || "").split(";", 1)[0];
 
   const pyScript = `
-import sys, time
+import sys, time, json
 from playwright.sync_api import sync_playwright
 
 origin = sys.argv[1]
@@ -559,10 +560,34 @@ with sync_playwright() as p:
     page.wait_for_timeout(50)
     assert page.evaluate("() => document.getElementById('cockpit-body').classList.contains('right-panel-open')")
 
+    # A private Bot task blocks sharing until the server confirms recovery.
+    recoveries = []
+    def privacy_recovery(route):
+        recoveries.append(route.request.post_data_json)
+        route.fulfill(status=200, content_type="application/json", body=json.dumps({"ok": True, "publicSharingBlocked": len(recoveries) == 1}))
+    page.route('**/api/ui/shares?*', lambda route: route.fulfill(status=200, content_type="application/json", body=json.dumps({"ok": True, "enabled": True, "publicSharingBlocked": True, "shares": []})))
+    page.route('**/api/ui/bots/privacy/recover', privacy_recovery)
+
     # Open modal over right panel (share modal triggered cleanly over right drawer)
     page.locator('#detail-header-region [data-action="open-share-modal"]').evaluate('el => el.click()')
     page.wait_for_selector('.modal-card', timeout=5000)
-    page.wait_for_timeout(50)
+    page.wait_for_selector('[data-action="share-privacy-recover"]', timeout=5000)
+    assert page.locator('[data-action="share-create"]').count() == 0
+    assert page.locator('a[href*="/api/ui/shares/export"]').count() == 0
+    for width, height in [(375, 812), (768, 1024), (1024, 768), (1180, 820), (1440, 900), (2560, 1080), (812, 375)]:
+        page.set_viewport_size({"width": width, "height": height})
+        page.locator('.share-modal-card').wait_for(state='visible', timeout=5000)
+        bounds = page.locator('.share-modal-card').bounding_box()
+        assert bounds and bounds['x'] >= -1 and bounds['y'] >= -1 and bounds['x'] + bounds['width'] <= width + 1 and bounds['y'] + bounds['height'] <= height + 1, f"Privacy modal exceeds {width}x{height}: {bounds}"
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth + 1'), f"Privacy modal overflows at {width}x{height}"
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.click('[data-action="share-privacy-recover"]')
+    page.wait_for_timeout(100)
+    assert page.locator('[data-action="share-privacy-recover"]').count() == 1
+    page.click('[data-action="share-privacy-recover"]')
+    page.wait_for_selector('[data-action="share-create"]', timeout=5000)
+    assert recoveries == [{}, {}], f"Unexpected privacy recovery requests: {recoveries}"
+    assert page.locator('a[href*="/api/ui/shares/export"]').count() == 1
 
     # Back #1: must close modal ONLY, right panel remains open
     page.evaluate("() => history.back()")
@@ -749,7 +774,7 @@ with sync_playwright() as p:
 
   const pyRes = await runPythonAsync(pyBin, ["-c", pyScript, origin, cookiePair, `antigravity:${sid1}`, `antigravity:${sid2}`], 75000);
   if (String(pyRes.stdout || "").includes("NO_BROWSER")) {
-    t.skip("No Chromium/Edge/Chrome browser binary available for Playwright");
+    skipOrFailPlaywright(t, "No Chromium/Edge/Chrome browser binary available for Playwright");
     return;
   }
   assert.equal(pyRes.status, 0, `Mobile back & swipe E2E failed:\nSTDOUT:\n${pyRes.stdout}\nSTDERR:\n${pyRes.stderr}`);

@@ -27,6 +27,7 @@ import {
   statSourceFingerprint,
 } from "../src/ui/sessions/controller-helpers.js";
 import { createSessionController } from "../src/ui/sessions/controller.js";
+import { launchRequiredChromium } from "./tests/playwright-test-helpers.mjs";
 
 const require = createRequire(import.meta.url);
 
@@ -281,6 +282,7 @@ async function startFixtureServer(t, { providers, homeSetup } = {}) {
     }
     res.writeHead(404).end("not found");
   });
+  server.on("upgrade", (req, socket, head) => router.handleUpgrade(req, socket, head));
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address();
   const baseUrl = `http://127.0.0.1:${port}`;
@@ -753,10 +755,7 @@ test("Model catalog discovers Gemini/WorkBuddy and POST /api/ui/sessions/create 
 
 test("Playwright E2E: single-RTT boot, live zero-F5 SSE update, 0ms optimistic send + rollback, stop capability UI, and New Session model picker", async (t) => {
   const pw = loadPlaywrightNode();
-  if (!pw) {
-    t.skip("Playwright Node module not available in this environment");
-    return;
-  }
+  if (!pw) throw new Error("Playwright is required; run npm ci before browser tests");
 
   let failNextSend = false;
   const createdPayloads = [];
@@ -811,17 +810,8 @@ test("Playwright E2E: single-RTT boot, live zero-F5 SSE update, 0ms optimistic s
     remoteStopSupported: false,
   });
 
-  let browser = null;
-  for (const ch of ["chrome", "msedge", undefined]) {
-    try {
-      browser = await pw.chromium.launch(ch ? { channel: ch, headless: true } : { headless: true });
-      break;
-    } catch {}
-  }
-  if (!browser) {
-    t.skip("No Chromium/Chrome/Edge browser executable available");
-    return;
-  }
+  const browser = await launchRequiredChromium(t, pw);
+  if (!browser) return;
   t.after(async () => {
     await browser.close().catch(() => {});
   });
@@ -868,9 +858,11 @@ test("Playwright E2E: single-RTT boot, live zero-F5 SSE update, 0ms optimistic s
   await page.locator('.session-item[data-id="opencode:opencode-unsup-run-1"]').click();
   await page.waitForSelector('#detail-header-region [data-stop-mode="unsupported"]', { timeout: 8000 });
   const unsupDisabled = await page.locator('#detail-header-region [data-stop-mode="unsupported"]').isDisabled();
-  const unsupTitle = await page.locator('#detail-header-region [data-stop-mode="unsupported"]').getAttribute("title");
+  const unsupTitle = await page.locator('#detail-header-region [data-stop-mode="unsupported"]').getAttribute("data-tip");
+  const unsupAria = await page.locator('#detail-header-region [data-stop-mode="unsupported"]').getAttribute("aria-label");
   assert.equal(unsupDisabled, true, "Unsupported-stop session should disable Stop button");
-  assert.ok(unsupTitle && unsupTitle.length >= 4, "Unsupported Stop button must explain why in title");
+  assert.ok(unsupTitle && unsupTitle.length >= 4, "Unsupported Stop button must explain why in its tooltip");
+  assert.equal(unsupAria, unsupTitle, "Unsupported Stop button must expose the same reason to assistive technology");
 
   // 3. Switch to Antigravity JSONL session and verify live zero-F5 SSE update + concurrent list refresh immunity
   const agFullId = `antigravity:${agSid}`;
@@ -936,28 +928,18 @@ test("Playwright E2E: single-RTT boot, live zero-F5 SSE update, 0ms optimistic s
     { timeout: 4_000 }
   );
 
-  // 6. Verify New Session modal direct engine + custom/catalog model + effort selection
-  await page.locator('[data-action="open-create"]').first().click();
-  await page.waitForSelector("#create-session-form", { timeout: 5_000 });
-  // Switch engine to codex
-  await page.locator('[data-combo="create-engine"]').click();
+  // 6. Verify the draft composer preserves engine, model and effort selection.
+  await page.locator('.topbar-actions [data-action="open-create"]').click();
+  await page.waitForSelector(".draft-session-stage", { timeout: 5_000 });
+  await page.locator('[data-combo="draft-engine"]').click();
   await page.locator('[data-action="pick-create-engine"][data-engine="codex"]').click();
-  // Model field MUST be visible; open and pick gpt-5.4-codex
-  await page.waitForSelector('[data-combo="create-model"]', { timeout: 3_000 });
-  await page.locator('[data-combo="create-model"]').click();
-  await page.locator('[data-action="pick-create-model"][data-model="gpt-5.4-codex"]').click();
-  // Pick effort xhigh
-  await page.waitForSelector('[data-combo="create-effort"]', { timeout: 3_000 });
-  await page.locator('[data-combo="create-effort"]').click();
-  await page.locator('[data-action="pick-create-effort"][data-effort="xhigh"]').click();
-
-  await page.fill("#create-session-form textarea", "Launch codex directly with gpt-5.4-codex xhigh");
-  await page.locator('#create-session-form button[type="submit"]').click();
-  await page.waitForFunction(
-    () => !document.getElementById("create-session-form"),
-    null,
-    { timeout: 6_000 }
-  );
+  await page.locator('[data-combo="composer-model"]').click();
+  await page.locator('[data-action="pick-composer-model"][data-model="gpt-5.4-codex"]').click();
+  await page.locator('[data-combo="composer-model"]').click();
+  await page.locator('[data-action="pick-composer-effort"][data-effort="xhigh"]').click();
+  await page.fill("#composer-input", "Launch codex directly with gpt-5.4-codex xhigh");
+  await page.locator('#composer-form button[type="submit"]').click();
+  await page.waitForFunction(() => !document.querySelector(".draft-session-stage"), null, { timeout: 6_000 });
 
   assert.equal(createdPayloads.length, 1);
   assert.equal(createdPayloads[0].engine, "codex");

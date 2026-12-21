@@ -204,6 +204,27 @@ async function waitForCondition(fn, { timeoutMs = 4000, intervalMs = 40 } = {}) 
   return null;
 }
 
+test("owner device trust is explicit, bound to pairing credentials and revoked on downgrade", async (t) => {
+  const dir = await temporary(t);
+  const config = createRuntimeConfig({ cwd: dir, env: { SECRET_KEY: "owner-trust-test", CONNECTION_MODE: "tunnel", LOCALMCP_RUNTIME_DIR: dir, LOCAL_CONTROL_ROOTS: dir } });
+  const store = createPeerStore({ config });
+  const id = "confirmed-own-device";
+  store.upsertPeer({ deviceId: id, permission: "full", peerToken: "lmcp_pt_first" });
+  assert.equal(store.getPeer(id).ownerAccess, false);
+  assert.equal(store.updatePeer(id, { ownerAccess: true }).ownerAccess, true);
+  assert.equal(createPeerStore({ config }).getPeer(id).ownerAccess, true);
+  store.upsertPeer({ deviceId: id, permission: "full", peerToken: "lmcp_pt_rotated" });
+  assert.equal(store.getPeer(id).ownerAccess, false);
+  store.updatePeer(id, { ownerAccess: true });
+  assert.equal(store.updatePeer(id, { publicKey: "changed-identity" }).ownerAccess, false);
+  store.updatePeer(id, { ownerAccess: true });
+  assert.equal(store.updatePeer(id, { permission: "readonly" }).ownerAccess, false);
+  assert.equal(store.updatePeer(id, { permission: "full" }).ownerAccess, false);
+  store.updatePeer(id, { ownerAccess: true });
+  assert.equal(store.updatePeer(id, { contactType: "contact" }).ownerAccess, false);
+  assert.throws(() => store.updatePeer(id, { ownerAccess: true }), /fully authorized/);
+});
+
 test("PeerStore isolates profiles, preserves custom displayName, and zero-leaks root SECRET_KEY", async (t) => {
   const dirA = await temporary(t);
   const dirB = await temporary(t);
@@ -303,6 +324,31 @@ test("PeerStore isolates profiles, preserves custom displayName, and zero-leaks 
   assert.equal(detectTunnelInfo({ publicMcpUrl: "https://my-mac.ts.net/mcp" }).isTemporaryTunnel, false);
 });
 
+test("contact pairing and later profile edits preserve contact permission", async (t) => {
+  const source = await startIsolatedPeerNode(t, { name: "ContactSource" });
+  const target = await startIsolatedPeerNode(t, { name: "ContactTarget" });
+  const headers = { "content-type": "application/json", "x-secret-key": source.secretKey };
+  const invite = await (await fetch(`${target.origin}/api/peers/invite`, {
+    method: "POST", headers: { "content-type": "application/json", "x-secret-key": target.secretKey },
+    body: JSON.stringify({ permission: "readonly" }),
+  })).json();
+  const join = await fetch(`${source.origin}/api/peers/join`, {
+    method: "POST", headers, body: JSON.stringify({ uri: invite.uri, targetOrigin: target.origin, contactType: "contact" }),
+  });
+  assert.equal(join.status, 200);
+  const peer = (await join.json()).peer;
+  assert.equal(peer.contactType, "contact");
+  const update = await fetch(`${source.origin}/api/peers/${encodeURIComponent(peer.deviceId)}`, {
+    method: "PATCH", headers, body: JSON.stringify({ alias: "Alice", allowedEngines: ["codex", "claude"], contactProfile: { ownerLabel: "Owner", defaultEngine: "codex", defaultSessionId: "session-1", allowedEngines: ["codex", "claude"], note: "Note" } }),
+  });
+  assert.equal(update.status, 200);
+  const edited = (await update.json()).peer;
+  assert.equal(edited.alias, "Alice");
+  assert.equal(edited.contactProfile.defaultSessionId, "session-1");
+  assert.deepEqual(edited.allowedEngines, ["codex", "claude"]);
+  assert.equal(edited.permission, "readonly");
+});
+
 test("HTTP invite -> join pairing issues per-device peerToken, enforces readonly/full, and revokes cleanly", async (t) => {
   const hubA = await startIsolatedPeerNode(t, {
     name: "Hub-Alpha",
@@ -341,6 +387,35 @@ test("HTTP invite -> join pairing issues per-device peerToken, enforces readonly
   assert.equal(invJson.isTemporaryTunnel, true);
   assert.equal(invJson.uri.includes(hubA.secretKey), false);
   assert.equal(invJson.uri.includes("SHOULD_NOT_LEAK"), false);
+
+  // Inspection is owner-only and must neither expose the token nor consume the invite.
+  const inspectBody = JSON.stringify({ uri: invJson.uri });
+  const anonymousInspect = await fetch(`${peerB.origin}/api/peers/inspect-invite`, {
+    method: "POST", headers: { "content-type": "application/json" }, body: inspectBody,
+  });
+  assert.equal(anonymousInspect.status, 401);
+  const inspect = await fetch(`${peerB.origin}/api/peers/inspect-invite`, {
+    method: "POST", headers: { "content-type": "application/json", "x-secret-key": peerB.secretKey }, body: inspectBody,
+  });
+  const inspected = await inspect.json();
+  assert.equal(inspect.status, 200);
+  assert.equal(inspected.preview.name, "Hub-Alpha");
+  assert.equal(inspected.preview.platform, "win32");
+  assert.equal(inspected.preview.online, null);
+  assert.equal(JSON.stringify(inspected).includes(invJson.uri), false);
+  assert.equal(Object.hasOwn(inspected.preview, "token"), false);
+  const shortInspect = await fetch(`${peerB.origin}/api/peers/inspect-invite`, {
+    method: "POST", headers: { "content-type": "application/json", "x-secret-key": peerB.secretKey },
+    body: JSON.stringify({ uri: invJson.shortCode }),
+  });
+  assert.deepEqual((await shortInspect.json()).preview, {
+    name: null, platform: null, deviceId: null, online: null,
+  });
+  const selfInspect = await fetch(`${hubA.origin}/api/peers/inspect-invite`, {
+    method: "POST", headers: { "content-type": "application/json", "x-secret-key": hubA.secretKey },
+    body: inspectBody,
+  });
+  assert.equal(selfInspect.status, 400);
 
   // Peer B joins Hub A using the localmcp:// URI
   const joinResB = await fetch(`${peerB.origin}/api/peers/join`, {
@@ -399,6 +474,8 @@ test("HTTP invite -> join pairing issues per-device peerToken, enforces readonly
   // Peer token MUST NOT access /api/peers management or /api/ui/qr (which has secretKey)
   assert.equal((await fetch(`${hubA.origin}/api/peers`, { headers: { "x-peer-token": tokenBtoA } })).status, 401);
   assert.equal((await fetch(`${hubA.origin}/api/ui/qr`, { headers: { "x-peer-token": tokenBtoA } })).status, 403);
+  assert.equal((await fetch(`${hubA.origin}/api/ui/connection-info`, { headers: { "x-peer-token": tokenBtoA } })).status, 403);
+  assert.equal((await fetch(`${hubA.origin}/api/ui/connection-info`, { headers: { "x-peer-token": tokenCtoA } })).status, 403);
 
   const readCallB = await fetch(`${hubA.origin}/mcp`, {
     method: "POST",

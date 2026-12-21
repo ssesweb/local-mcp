@@ -1827,7 +1827,7 @@ class RuntimeManager extends EventEmitter {
     execPath = process.execPath,
   } = {}) {
     const useElectronAsNode =
-      Boolean(electronVersion) && (this.isBundled || !fs.existsSync(this.nodeBinary));
+      Boolean(electronVersion) && (this.isBundled || !this.isNodeBinarySupported(this.nodeBinary));
     if (useElectronAsNode && execPath) {
       return execPath;
     }
@@ -2014,6 +2014,12 @@ class RuntimeManager extends EventEmitter {
       if (process.arch !== "arm64") return fallbackPage;
       return downloads.macZip || downloads.macDmg || fallbackPage;
     }
+    if (process.platform === "linux") {
+      if (process.arch === "arm64") {
+        return downloads.linuxArm64AppImage || downloads.linuxArm64Deb || fallbackPage;
+      }
+      return downloads.linuxAppImage || downloads.linuxDeb || fallbackPage;
+    }
     if (this.mode === "portable") return downloads.winPortable || fallbackPage;
     return downloads.winPortable || downloads.winSetup || fallbackPage;
   }
@@ -2062,7 +2068,7 @@ class RuntimeManager extends EventEmitter {
       let manifestMirrors = [];
 
       if (data?.version) {
-        const platformKey = process.platform === "darwin" ? "mac" : process.platform === "win32" ? "win" : "";
+        const platformKey = process.platform === "darwin" ? "mac" : process.platform === "win32" ? "win" : process.platform === "linux" ? "linux" : "";
         const perPlatformVer =
           platformKey && data?.platformVersions && typeof data.platformVersions === "object"
             ? String(data.platformVersions[platformKey] || "").trim()
@@ -2131,6 +2137,7 @@ class RuntimeManager extends EventEmitter {
         let sumsMain = "";
         let sumsWin = "";
         let sumsMac = "";
+        let sumsLinux = "";
         if (Array.isArray(data.assets)) {
           for (const a of data.assets) {
             const name = String(a?.name || "");
@@ -2145,18 +2152,26 @@ class RuntimeManager extends EventEmitter {
             else if (name.endsWith("-win-x64-portable.zip")) assetDownloads.winPortable = dl;
             else if (name.endsWith("-mac-arm64.zip")) assetDownloads.macZip = dl;
             else if (name.endsWith("-mac-arm64.dmg")) assetDownloads.macDmg = dl;
+            else if (/-linux-(?:x64|x86_64)\.AppImage$/i.test(name)) assetDownloads.linuxAppImage = dl;
+            else if (/-linux-(?:x64|amd64)\.deb$/i.test(name)) assetDownloads.linuxDeb = dl;
+            else if (/-linux-arm64\.AppImage$/i.test(name)) assetDownloads.linuxArm64AppImage = dl;
+            else if (/-linux-arm64\.deb$/i.test(name)) assetDownloads.linuxArm64Deb = dl;
             else if (name.endsWith("-app.zip")) assetDownloads.appDeltaZip = dl;
             else if (name === "LocalMCP-app-manifest.json") assetDownloads.appManifestUrl = dl;
             else if (name === "SHA256SUMS.txt" || name === "SHA256SUMS-preview.txt") sumsMain = dl;
             else if (name === "SHA256SUMS-win.txt") sumsWin = dl;
             else if (name === "SHA256SUMS-mac.txt") sumsMac = dl;
+            else if (name === "SHA256SUMS-linux.txt") sumsLinux = dl;
           }
         }
         downloadUrl = this.pickPlatformDownloadUrl(assetDownloads, releasePage);
         var appDeltaZip = String(assetDownloads.appDeltaZip || "").trim();
         var appManifestUrl = String(assetDownloads.appManifestUrl || "").trim();
         expectedBytes = Number(assetSizes[downloadUrl] || 0);
-        checksumsUrl = sumsMain || (process.platform === "darwin" ? sumsMac : sumsWin) || "";
+        checksumsUrl =
+          sumsMain ||
+          (process.platform === "darwin" ? sumsMac : process.platform === "linux" ? sumsLinux : sumsWin) ||
+          "";
       }
 
       if (!latestVersion) {
@@ -3730,7 +3745,7 @@ class RuntimeManager extends EventEmitter {
     const baseName =
       path.basename(parsed.pathname) || `LocalMCP-${this.updateInfo.latestVersion || "latest"}-win-x64-portable.zip`;
     const ext = path.extname(baseName).toLowerCase();
-    if (![".exe", ".dmg", ".zip", ".msi"].includes(ext)) {
+    if (![".exe", ".dmg", ".zip", ".msi", ".appimage", ".deb"].includes(ext)) {
       throw new Error("当前更新链接为网页地址，请在浏览器打开下载");
     }
     if (process.platform === "darwin") {
@@ -3739,6 +3754,14 @@ class RuntimeManager extends EventEmitter {
       }
       if (ext !== ".zip" && ext !== ".dmg") {
         throw new Error("macOS 更新包格式不匹配，已拒绝下载");
+      }
+    } else if (process.platform === "linux") {
+      if (useHotDelta) {
+        if (ext !== ".zip") {
+          throw new Error("Linux 增量更新包格式不匹配，已拒绝下载");
+        }
+      } else if (ext !== ".appimage" && ext !== ".deb" && !((this.enableWinPrestage || this.enableMacPrestage) && ext === ".zip")) {
+        throw new Error("Linux 更新包格式不匹配，已拒绝下载");
       }
     } else if (process.platform === "win32") {
       if (this.mode === "portable" && ext !== ".zip") {
@@ -4193,6 +4216,24 @@ class RuntimeManager extends EventEmitter {
     this.appendBoundedLog(this.mainLogPath, line);
   }
 
+  isNodeBinarySupported(binPath, minMajor = 24) {
+    if (!binPath || !fs.existsSync(binPath)) return false;
+    if (!this._nodeMajorCache) this._nodeMajorCache = new Map();
+    if (this._nodeMajorCache.has(binPath)) {
+      return this._nodeMajorCache.get(binPath) >= minMajor;
+    }
+    let major = 0;
+    try {
+      const out = execFileSync(binPath, ["-v"], { encoding: "utf8", timeout: 3000, windowsHide: true });
+      const parsed = Number.parseInt(String(out || "").trim().replace(/^v/i, "").split(".")[0], 10);
+      if (Number.isFinite(parsed)) major = parsed;
+    } catch {
+      major = 0;
+    }
+    this._nodeMajorCache.set(binPath, major);
+    return major >= minMajor;
+  }
+
   resolveNodeBinary() {
     const startupCfgPath = path.join(this.artifactDir, "startup-config.json");
     try {
@@ -4283,6 +4324,9 @@ class RuntimeManager extends EventEmitter {
       path.join(this.rootDir, ".bin", `cloudflared${ext}`),
       process.platform === "darwin" ? "/opt/homebrew/bin/cloudflared" : "",
       process.platform === "darwin" ? "/usr/local/bin/cloudflared" : "",
+      process.platform === "linux" ? path.join(os.homedir(), ".local", "bin", "cloudflared") : "",
+      process.platform === "linux" ? "/usr/local/bin/cloudflared" : "",
+      process.platform === "linux" ? "/usr/bin/cloudflared" : "",
     ];
     for (const c of candidates) {
       if (c && fs.existsSync(c)) return c;
@@ -6404,7 +6448,8 @@ class RuntimeManager extends EventEmitter {
       });
     }
     const useElectronAsNode =
-      Boolean(process.versions.electron) && (this.isBundled || !fs.existsSync(this.nodeBinary));
+      Boolean(process.versions.electron) &&
+      (this.isBundled || !this.isNodeBinarySupported(this.nodeBinary));
     const bin = useElectronAsNode ? process.execPath : this.nodeBinary;
     const bindHost = this.getBackendBindHost();
     this.backendBindHost = bindHost;
@@ -11026,7 +11071,7 @@ class RuntimeManager extends EventEmitter {
       }
       let port = await this.resolveStickyLocalPort();
       const useElectronAsNode =
-        Boolean(process.versions.electron) && (this.isBundled || !fs.existsSync(this.nodeBinary));
+        Boolean(process.versions.electron) && (this.isBundled || !this.isNodeBinarySupported(this.nodeBinary));
       const bin = useElectronAsNode ? process.execPath : this.nodeBinary;
       const serverArgs = ["--optimize-for-size", "--max-old-space-size=192", path.join(this.rootDir, "src", "server.js")];
 

@@ -187,12 +187,12 @@ class AppUpdater(
 
         executor.execute {
             try {
-                val fetched = fetchManifestWithFallback(targetChannel, manual)
+                val fetched = fetchBestManifest(targetChannel, manual)
                 val manifest = fetched.first
                 val usedProxy = fetched.second
-                prefs.edit().putLong(KEY_LAST_CHECK_MS, System.currentTimeMillis()).apply()
                 synchronized(stateLock) {
                     if (channel != targetChannel) return@execute
+                    prefs.edit().putString(KEY_CHANNEL, targetChannel).putLong(KEY_LAST_CHECK_MS, System.currentTimeMillis()).apply()
                     viaProxy = usedProxy
                     if (manifest.versionCode > currentVersionCode) {
                         latestManifest = manifest
@@ -236,7 +236,7 @@ class AppUpdater(
             val existingVerified = verifiedApkPath.takeIf {
                 it.isNotBlank() && verifiedApkSha256 == manifest.sha256 && File(it).isFile
             }
-            Triple(manifest, existingVerified, channel)
+            Triple(manifest, existingVerified, manifest.channel)
         }
         val manifest = snapshot.first
         val existingVerifiedPath = snapshot.second
@@ -430,6 +430,13 @@ class AppUpdater(
         onInstallIntentReady(installIntent)
     }
 
+    private fun fetchBestManifest(targetChannel: String, manual: Boolean): Pair<AndroidUpdateManifest, Boolean> {
+        val channels = if (targetChannel == CHANNEL_PREVIEW) listOf(CHANNEL_PREVIEW, CHANNEL_STABLE) else listOf(CHANNEL_STABLE)
+        return AndroidUpdateSelection.select(channels, { fetchManifestWithFallback(it, manual) }) { a, b ->
+            AndroidUpdateSelection.compare(a.first.versionCode, a.first.versionName, b.first.versionCode, b.first.versionName)
+        }
+    }
+
     private fun fetchManifestWithFallback(targetChannel: String, manual: Boolean): Pair<AndroidUpdateManifest, Boolean> {
         val active = deviceStore.getActiveDevice()
         if (active != null && hasDeviceCredential(active) && EndpointPolicy.isAllowedNetworkUrl(active.origin)) {
@@ -437,11 +444,16 @@ class AppUpdater(
                 append(active.origin.trimEnd('/'))
                 append("/api/mobile/update-manifest?channel=")
                 append(targetChannel)
+                append("&sourceChannel=1")
                 if (manual) append("&refresh=1")
             }
             try {
                 val raw = fetchSmallTextFromProxy(proxyUrl, active)
-                val parsed = parseAndValidateManifest(raw, targetChannel)
+                val proxyChannel = JSONObject(raw).optString("channel", "").trim().lowercase(Locale.US)
+                if (proxyChannel != targetChannel && !(targetChannel == CHANNEL_PREVIEW && proxyChannel == CHANNEL_STABLE)) {
+                    throw IOException("Manifest channel mismatch")
+                }
+                val parsed = parseAndValidateManifest(raw, proxyChannel)
                 return Pair(parsed, true)
             } catch (_: Exception) {
             }
@@ -476,7 +488,8 @@ class AppUpdater(
                 try {
                     if (conn.responseCode == HttpURLConnection.HTTP_OK) {
                         streamResponseToFile(conn, destFile, manifest.sizeBytes)
-                        return true
+                        if (verifyDownloadedApk(destFile, manifest.sha256)) return true
+                        destFile.delete()
                     }
                 } finally {
                     conn.disconnect()

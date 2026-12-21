@@ -878,7 +878,13 @@ export function buildServerInstructions({ config, guideRawOverride, peerGateway 
       : instrLocale === "ja"
       ? "agent_dispatch / agent_result が返すキー不要の sessionUrl（または localmcp_info / agent_list の sessionUrlTemplate と { engine, sessionId } による連結URL）を共有すると、ユーザーはリモートワークベンチで即座にライブ確認できます。"
       : "拿到 agent_dispatch / agent_result 返回的无密钥 sessionUrl（或用 localmcp_info / agent_list 的 sessionUrlTemplate 拼接 { engine, sessionId }）时，可直接发给用户打开远程工作台实时预览或接管。";
-  lines.push("", "Default working practices:", ...defaults.map((d) => `- ${d}`), `- ${sessionPreviewHint}`);
+  const sessionReadHint =
+    instrLocale === "en"
+      ? "When given a session ID or Remote Workbench session link, prefer agent_notify(action=\"session_read\", to_agent=\"<session_or_url>\") to read clean recent turns; manually scanning raw .jsonl files on disk is not recommended."
+      : instrLocale === "ja"
+      ? "セッションIDやリモートワークベンチのセッションURLを受け取った場合は、agent_notify(action=\"session_read\", to_agent=\"<session_or_url>\") で直近のクリーンな会話履歴を優先取得してください（ディスク上の生 .jsonl を手作業で探して解析することは非推奨です）。"
+      : "拿到会话 ID 或远程工作台会话链接时，优先调用 agent_notify(action=\"session_read\", to_agent=\"<会话或链接>\") 快速读取近期干净对话，不建议直接去磁盘翻找解析原始 .jsonl 文件。";
+  lines.push("", "Default working practices:", ...defaults.map((d) => `- ${d}`), `- ${sessionPreviewHint}`, `- ${sessionReadHint}`);
 
   const peers = peerGateway?.listPeers?.() || [];
   if (peers.length > 0) {

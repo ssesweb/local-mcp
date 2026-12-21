@@ -1,3 +1,4 @@
+import { skipOrFailPlaywright } from "./helpers/playwright-gate.js";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -323,7 +324,7 @@ test("bgTasks CSS and 9-locale copy obey theme variable, font >=13px, radius <=3
 test("Playwright 375x812 and 1440x900 live bar, log tail drawer, running card state, and idle zero footprint", async (t) => {
   const pyBin = resolvePlaywrightPython();
   if (!pyBin) {
-    t.skip("Python Playwright not available in this environment");
+    skipOrFailPlaywright(t, "Python Playwright not available in this environment");
     return;
   }
 
@@ -585,9 +586,122 @@ print("PLAYWRIGHT_OK")
   writeFileSync(pyPath, pyScript, "utf8");
   const runRes = await runPythonCheck(pyBin, [pyPath, baseUrl, parentUrl, idleUrl, cookie], 90000);
   if (runRes.stdout.includes("NO_BROWSER")) {
-    t.skip("Chromium/Edge browser unavailable for Playwright");
+    skipOrFailPlaywright(t, "Chromium/Edge browser unavailable for Playwright");
     return;
   }
   assert.equal(runRes.status, 0, `Playwright check failed:\nSTDOUT:\n${runRes.stdout}\nSTDERR:\n${runRes.stderr}`);
   assert.match(runRes.stdout, /PLAYWRIGHT_OK/);
+});
+
+test("Codex history shows memory citations separately without inventing tool calls", async (t) => {
+  const pyBin = resolvePlaywrightPython();
+  if (!pyBin) return skipOrFailPlaywright(t, "Python Playwright not available in this environment");
+  const tmpRoot = realpathSync.native(mkdtempSync(path.join(os.tmpdir(), "lmcp-citation-e2e-")));
+  const home = path.join(tmpRoot, "home");
+  const repo = path.join(tmpRoot, "repo");
+  const sid = "77777777-7777-4777-8777-777777777777";
+  const dir = path.join(home, ".codex", "sessions", "2026", "12", "19");
+  mkdirSync(dir, { recursive: true });
+  mkdirSync(repo, { recursive: true });
+  const citation = "<oai-mem-citation>\n<citation_entries>\nMEMORY.md:12-13|note=[source]\n</citation_entries>\n<rollout_ids>\n019c6e27-e55b-73d1-87d8-4e01f1f75043\n</rollout_ids>\n</oai-mem-citation>";
+  const now = new Date().toISOString();
+  const message = (role, text, phase) => ({ timestamp: now, type: "response_item", payload: { type: "message", role, ...(phase ? { phase } : {}), content: [{ type: role === "user" ? "input_text" : "output_text", text }] } });
+  writeFileSync(path.join(dir, `rollout-2026-12-19-${sid}.jsonl`), [
+    { timestamp: now, type: "session_meta", payload: { id: sid, cwd: repo } },
+    message("user", "Example marker: " + citation),
+    message("assistant", "Normal answer.\n\n" + citation, "final_answer"),
+    message("user", "Show an example"),
+    message("assistant", "Example code:\n```xml\n" + citation + "\n```", "final_answer"),
+    { timestamp: now, type: "event_msg", payload: { type: "task_complete" } },
+  ].map((row) => JSON.stringify(row)).join("\n") + "\n", "utf8");
+  const secret = "citation-e2e-secret";
+  const config = createRuntimeConfig({ cwd: repo, env: { SECRET_KEY: secret, CONNECTION_MODE: "tunnel", LOCAL_CONTROL_ROOTS: repo, ALLOW_AGENTS: "1", ALLOW_WRITES: "1", ALLOW_SHELL: "1" } });
+  const auth = createAuthService({ config });
+  const audit = createAuditLogger({ auditDir: config.state.auditDir });
+  const hub = createAgentHub({ baseDir: config.state.artifactDir, homeDir: home, defaultCwd: repo, getAllowedRoots: () => [repo], resolveAllowedCwd: async (p) => p || repo, audit: async () => {}, providers: new Map([["codex", { probe: () => ({ engine: "codex", installed: true, available: true }) }]]) });
+  const router = createUiRouter({ config, auth, audit, agentHub: hub, homeDir: home, dbPath: "", enableRoomScheduleTimer: false });
+  const srv = http.createServer((req, res) => { void router.handle(req, res, new URL(req.url || "/", "http://127.0.0.1")); });
+  srv.on("upgrade", (req, socket, head) => router.handleUpgrade(req, socket, head));
+  await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  t.after(async () => { router.close(); await hub.close(); srv.closeAllConnections?.(); await new Promise((resolve) => srv.close(resolve)); rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 }); });
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  const login = await fetch(`${base}/api/ui/login`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ key: secret }) });
+  assert.equal(login.status, 200);
+  const cookie = (login.headers.get("set-cookie") || "").split(";")[0];
+  assert.ok(cookie);
+  const pyScript = `
+import sys
+from playwright.sync_api import sync_playwright
+origin, url, cookie = sys.argv[1:4]
+name, value = cookie.split('=', 1)
+with sync_playwright() as p:
+    browser = None
+    for channel in ('msedge', 'chrome', None):
+        try:
+            browser = p.chromium.launch(channel=channel, headless=True) if channel else p.chromium.launch(headless=True)
+            break
+        except Exception:
+            pass
+    if browser is None:
+        print('NO_BROWSER')
+        sys.exit(0)
+    ctx = browser.new_context(viewport={'width': 375, 'height': 812}, locale='zh-CN')
+    ctx.add_cookies([{'name': name, 'value': value, 'url': origin}])
+    page = ctx.new_page()
+    page.add_init_script('''(() => {
+      const Original = window.WebSocket;
+      window.WebSocket = class extends Original {
+        constructor(...args) { super(...args); window.__citationTestSocket = this; }
+      };
+    })()''')
+    errors = []
+    page.on('pageerror', lambda e: errors.append(str(e)))
+    page.goto(url, wait_until='domcontentloaded')
+    page.wait_for_selector('.assistant-memory-citation', timeout=20000)
+    card = page.locator('.assistant-memory-citation')
+    assert card.count() == 1
+    assert '记忆引用' in card.locator('summary').inner_text()
+    answer = card.locator('xpath=..')
+    assert answer.locator('.md-prose').inner_text().strip() == 'Normal answer.'
+    assert answer.locator('[data-action="copy-raw"]').get_attribute('data-copy') == 'Normal answer.'
+    assert page.locator('.tool-row').count() == 0
+    card.locator('summary').click()
+    assert 'MEMORY.md:12-13' in card.inner_text()
+    assert '<oai-mem-citation>' in page.locator('.turn-user').first.inner_text()
+    assert '<oai-mem-citation>' in page.locator('.turn-assistant').last.inner_text()
+    for width, height in [(375,812),(768,1024),(1024,768),(1180,820),(1440,900),(2560,1080),(812,375)]:
+        page.set_viewport_size({'width':width,'height':height})
+        page.evaluate('() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
+        card.locator('summary').wait_for(state='visible', timeout=5000)
+        assert page.evaluate('document.documentElement.scrollWidth - innerWidth') <= 1, (width,height)
+        rect = card.locator('summary').bounding_box()
+        assert rect and rect['x'] >= 0 and rect['x'] + rect['width'] <= width + 1, (width,height,rect)
+    # Deliver the same incremental session events as a running provider uses.
+    page.wait_for_function('window.__citationTestSocket && window.__citationTestSocket.readyState === 1')
+    seq = page.evaluate("Math.max(...Array.from(document.querySelectorAll('[data-turn-seq]'), el => Number(el.dataset.turnSeq) || 0)) + 1")
+    def push(text, status):
+        page.evaluate('''([seq, text, status]) => window.__citationTestSocket.dispatchEvent(new MessageEvent('message', {data: JSON.stringify({
+          type:'session_delta', sessionId:'codex:77777777-7777-4777-8777-777777777777', status,
+          tailItems:[{seq, kind:'assistant', text}], totalTurns:seq, oldestSeq:1, newestSeq:seq
+        })}))''', [seq, text, status])
+    push('Live answer.\\n\\n<oai-mem-', 'running')
+    page.wait_for_function("seq => Array.from(document.querySelectorAll('[data-turn-seq]')).find(e => Number(e.dataset.turnSeq) === seq)?.querySelector('.md-prose')?.textContent.includes('Live answer.')", arg=seq)
+    live = page.locator("[data-turn-seq='%s']" % seq)
+    assert '<oai-mem-' not in live.inner_text()
+    push('Live answer.\\n\\n<oai-mem-citation>\\n<citation_entries>\\nMEMORY.md:12-13|note=[source]\\n</citation_entries>\\n<rollout_ids>\\n019c6e27-e55b-73d1-87d8-4e01f1f75043\\n</rollout_ids>\\n</oai-mem-citation>', 'running')
+    page.wait_for_selector("[data-turn-seq='%s'] .assistant-memory-citation" % seq)
+    assert live.locator('.md-prose').inner_text().strip() == 'Live answer.'
+    push('Live answer.\\n\\n<oai-mem-citation>ordinary text', 'ready')
+    page.wait_for_function("seq => Array.from(document.querySelectorAll('[data-turn-seq]')).find(e => Number(e.dataset.turnSeq) === seq)?.querySelector('.md-prose')?.textContent.includes('ordinary text')", arg=seq)
+    assert live.locator('.assistant-memory-citation').count() == 0
+    assert not errors, errors
+    browser.close()
+print('PLAYWRIGHT_OK')
+`;
+  const pyPath = path.join(tmpRoot, "citation_e2e.py");
+  writeFileSync(pyPath, pyScript, "utf8");
+  const result = await runPythonCheck(pyBin, [pyPath, base, `${base}/remote/chat/${encodeURIComponent(config.state.deviceId)}/codex/session/${sid}`, cookie], 120000);
+  if (result.stdout.includes("NO_BROWSER")) return skipOrFailPlaywright(t, "Chromium/Edge browser unavailable for Playwright");
+  assert.equal(result.status, 0, `Playwright failed:\n${result.stdout}\n${result.stderr}`);
+  assert.match(result.stdout, /PLAYWRIGHT_OK/);
 });

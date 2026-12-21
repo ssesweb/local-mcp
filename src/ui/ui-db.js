@@ -228,6 +228,7 @@ function rowToSession(row) {
     sourceMtimeMs: Number(row.source_mtime_ms) || 0,
     sourceSize: Number(row.source_size) || 0,
     totalTurns: Number(row.total_turns) || 0,
+    ...(Number(row.turns_mtime_ms) > 0 ? { turnsMtimeMs: Number(row.turns_mtime_ms) } : {}),
     ...(row.is_subagent || meta.isSubagent ? { isSubagent: true } : {}),
     ...(usage ? { usage } : {}),
   };
@@ -1824,8 +1825,11 @@ export function openUiDb(dbPath) {
 
     const hasQuery = Boolean(String(q || "").trim());
     const subagentFilter = hasQuery ? "" : " AND COALESCE(is_subagent, 0) = 0";
-    const scopeBaseWhere = "1=1" + subagentFilter;
-    const baseWhere = statusWhereClause + subagentFilter;
+    const handoffFilter = hasQuery
+      ? ""
+      : " AND (status IN ('running', 'waiting') OR NOT EXISTS (SELECT 1 FROM session_chains AS hc JOIN sessions AS hn ON hn.id = hc.next_session_key WHERE hc.prev_session_key = sessions.id AND NOT (hc.prev_engine = 'antigravity' AND hc.next_engine = 'antigravity' AND COALESCE(sessions.source_path, '') NOT LIKE '%antigravity-cli%')))";
+    const scopeBaseWhere = "1=1" + subagentFilter + handoffFilter;
+    const baseWhere = statusWhereClause + subagentFilter + handoffFilter;
     const totalCountRow = db.prepare(`SELECT COUNT(*) AS cnt FROM sessions WHERE ${baseWhere}`).get();
     const totalCount = Number(totalCountRow?.cnt || 0);
 

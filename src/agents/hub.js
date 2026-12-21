@@ -3355,7 +3355,7 @@ export class AgentHub {
             effort: effectiveDispatchEffort,
             profile,
             mode,
-            ...(resolvedEngine === "codex" && profile === "desktop" ? { sandbox, approvalPolicy } : {}),
+            ...(resolvedEngine === "codex" && (profile === "desktop" || profile === "rpc") ? { sandbox, approvalPolicy } : {}),
             headless: Boolean(headless),
             taskId: task.taskId,
             store: this.store,

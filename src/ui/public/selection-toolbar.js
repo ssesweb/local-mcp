@@ -229,6 +229,7 @@ export function createSelectionToolbarController({
   let touchDragging = false;
   let activeSnapshot = null;
   let bound = false;
+  const editableRevisions = new WeakMap();
 
   function getBarEl() {
     return document.getElementById(BAR_ID);
@@ -521,11 +522,39 @@ export function createSelectionToolbarController({
     el.dispatchEvent(new Event("input", { bubbles: true }));
   }
 
+  function captureCurrentEditableSnapshot(snap, actionName) {
+    const el = snap?.targetEl;
+    if (!isEditableTextControl(el) || !el.isConnected) return null;
+    const active = document.activeElement;
+    if (active && active !== el && active !== document.body && active !== document.documentElement) return null;
+    const value = String(el.value || "");
+    const start = Math.max(0, Math.min(value.length, Number(el.selectionStart ?? 0)));
+    const end = Math.max(start, Math.min(value.length, Number(el.selectionEnd ?? start)));
+    if ((actionName === "copy" || actionName === "cut") && end <= start) return null;
+    return { ...snap, selStart: start, selEnd: end, text: value.slice(start, end), sourceValue: value, revision: editableRevisions.get(el) || 0 };
+  }
+
+  function isEditableSnapshotCurrent(snap) {
+    const el = snap?.targetEl;
+    return Boolean(
+      isEditableTextControl(el) && el.isConnected && String(el.value || "") === snap.sourceValue &&
+      Number(el.selectionStart) === snap.selStart && Number(el.selectionEnd) === snap.selEnd &&
+      (editableRevisions.get(el) || 0) === snap.revision
+    );
+  }
+
   async function executeAction(actionName) {
-    const snap = activeSnapshot;
+    let snap = activeSnapshot;
     if (!snap) {
       hide();
       return;
+    }
+    if (snap.editable && (actionName === "copy" || actionName === "cut" || actionName === "paste")) {
+      snap = captureCurrentEditableSnapshot(snap, actionName);
+      if (!snap) {
+        hide();
+        return;
+      }
     }
     const c = getCopy() || {};
     onHaptic();
@@ -548,7 +577,7 @@ export function createSelectionToolbarController({
       const e = snap.selEnd;
       hide();
       const ok = await copyText(text);
-      if (ok) {
+      if (ok && isEditableSnapshotCurrent(snap)) {
         applyEditableTextReplacement(el, s, e, "");
         onToast(c.selCutToast || "Cut", false);
       }
@@ -566,6 +595,7 @@ export function createSelectionToolbarController({
         return;
       }
       if (!clipText) return;
+      if (!isEditableSnapshotCurrent(snap)) return;
       applyEditableTextReplacement(el, s, e, clipText);
       onToast(c.selPastedToast || "Pasted", false);
       return;
@@ -679,8 +709,10 @@ export function createSelectionToolbarController({
     if (bound) return;
     bound = true;
     document.addEventListener("selectionchange", () => scheduleUpdate(100));
-    document.addEventListener("input", () => {
-      if (activeSnapshot?.stickyCollapsed) hide();
+    document.addEventListener("input", (event) => {
+      const target = event.target;
+      if (isEditableTextControl(target)) editableRevisions.set(target, (editableRevisions.get(target) || 0) + 1);
+      if (activeSnapshot?.stickyCollapsed || (activeSnapshot?.editable && activeSnapshot.targetEl === target)) hide();
     });
     document.addEventListener("mouseup", (e) => {
       const t = e.target instanceof Element ? e.target : null;

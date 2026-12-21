@@ -801,6 +801,7 @@ export function createCodexAppServerPool({
     model = "",
     effort = "",
     approvalPolicy = "",
+    strictNativePermission = false,
     sandbox = "",
     deliveryMode = "auto",
     taskId = "",
@@ -899,6 +900,9 @@ export function createCodexAppServerPool({
     diskLogger?.logStart?.({ pid: entry.rpc.pid || null });
 
     const existingActiveRun = resolvedThreadId ? activeRunsByThreadId.get(resolvedThreadId) : null;
+    if (strictNativePermission && existingActiveRun && !existingActiveRun.settled) {
+      throw new Error("Cannot apply a new permission policy to an active Codex turn.");
+    }
     if (existingActiveRun && !existingActiveRun.settled && existingActiveRun.entry === entry && deliveryMode !== "queue") {
       if (!existingActiveRun.turnId && existingActiveRun.turnReadyPromise) {
         await Promise.race([
@@ -970,9 +974,11 @@ export function createCodexAppServerPool({
         await entry.rpc.request("thread/resume", {
           threadId: cleanThreadId,
           ...(resolvedProjectCwd ? { cwd: resolvedProjectCwd } : {}),
+          ...(approvalPolicy ? { approvalPolicy: cleanApprovalPolicy } : {}),
         });
       } catch (resumeErr) {
         const msg = resumeErr instanceof Error ? resumeErr.message : String(resumeErr || "");
+        if (strictNativePermission) throw resumeErr;
         if (/already has an active writer/i.test(msg)) {
           const activeWriterErr = new Error(msg || `thread ${cleanThreadId} already has an active writer`);
           activeWriterErr.code = "CODEX_ACTIVE_WRITER";
@@ -1032,6 +1038,7 @@ export function createCodexAppServerPool({
         input: [{ type: "text", text: prompt }],
         ...(effectiveModel ? { model: effectiveModel } : {}),
         ...(cleanEffort ? { effort: cleanEffort } : {}),
+        ...(approvalPolicy ? { approvalPolicy: cleanApprovalPolicy } : {}),
         cwd: cleanCwd,
       });
       if (!run.turnId && turnRes?.turn?.id) {

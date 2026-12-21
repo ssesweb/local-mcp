@@ -1,3 +1,4 @@
+import { skipOrFailPlaywright } from "./helpers/playwright-gate.js";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -458,7 +459,7 @@ test("HTTP /api/ui/workspace/file supports windowed 200k-line reads, function al
 test("Playwright 7-viewport E2E verifies line-link concise preview, upward expand anchor, 200k jump, and zero overflow", async (t) => {
   const pyBin = resolvePythonPlaywrightBin();
   if (!pyBin) {
-    t.skip("Python playwright not installed in this environment");
+    skipOrFailPlaywright(t, "Python playwright not installed in this environment");
     return;
   }
 

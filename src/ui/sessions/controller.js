@@ -1,10 +1,12 @@
 import { EventEmitter } from "node:events";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 import { normalizeRunningSendMode } from "../../core/config.js";
-import { resolveAcpAgentDefinition } from "../../agents/acp-registry.js";
+import { formatShortAgentId } from "../../agents/hub.js";
+import { detectAcpAgent, resolveAcpAgentDefinition } from "../../agents/acp-registry.js";
 import {
   detectAntigravityStorageFromPath,
   findAntigravityTranscriptLocation,
@@ -33,6 +35,7 @@ import { createDetailLoader } from "./detail-loader.js";
 import {
   buildAcpHandoffPromptBlocks,
   createHandoffSnapshotAsync,
+  createHandoffError,
   createInMemorySessionChainsRepository,
   formatNativeShortcutPrompt,
   readHandoffSnapshot,
@@ -52,6 +55,7 @@ export function createSessionController({
   env = process.env,
   fetchFn,
   enableTurnIndexer = true,
+  enableBackgroundSync = true,
   hasActiveConsumers = null,
 } = {}) {
   const events = new EventEmitter();
@@ -434,6 +438,22 @@ export function createSessionController({
     return Boolean(findAntigravityTranscriptLocation(sid, { brainDir: resolveAntigravityBrainDir(homeDir) }));
   }
 
+  function isAntigravityDesktopForkChain(chain, snap = null) {
+    const firstLink = Array.isArray(chain?.links) ? chain.links[0] : null;
+    if (!firstLink) return false;
+    if (String(firstLink.prevEngine || "").toLowerCase() !== "antigravity") return false;
+    if (String(firstLink.nextEngine || "").toLowerCase() !== "antigravity") return false;
+    const prevKey = normalizeSessionLookupId(firstLink.prevSessionKey || "");
+    if (!prevKey) return false;
+    const prevSess =
+      snap?.byKey?.get(prevKey) ||
+      uiDb?.getSession?.(prevKey) || {
+        engine: "antigravity",
+        sessionId: firstLink.prevSessionId || prevKey.slice("antigravity:".length),
+      };
+    return isDesktopOnlyAntigravityForAcp(prevSess);
+  }
+
   function buildAntigravityLiveEntry(res, fetchedAt = Date.now()) {
     const waiting = Boolean(res?.waiting);
     const running = !waiting && Boolean(res?.running);
@@ -807,6 +827,7 @@ export function createSessionController({
     discoveredCollabHints,
     snapshotStore,
     scheduleTaskInspectReconcile,
+    events,
   });
 
   const turnIndexer = createTurnIndexer({
@@ -875,9 +896,31 @@ export function createSessionController({
     const projectsRaw = snapshotStore.getCachedProjects(snap.sortedList, { force });
     turnIndexer.schedule();
 
+    let pinsMigrated = false;
+    for (const [key, entry] of pinnedSessions) {
+      const chain = sessionChains.getChainForSession(key);
+      const isForkHead =
+        isAntigravityDesktopForkChain(chain, snap) &&
+        normalizeSessionLookupId(key) === normalizeSessionLookupId(chain.headSessionKey);
+      const tail = chain?.tailSessionKey;
+      if (tail && tail !== key && !isForkHead && snap.byKey.has(tail) && !["running", "waiting"].includes(snap.byKey.get(key)?.status)) {
+        if (!pinnedSessions.has(tail)) pinnedSessions.set(tail, entry);
+        pinnedSessions.delete(key);
+        pinsMigrated = true;
+      }
+    }
+    if (pinsMigrated) persistSessionPrefs();
     const activePinnedMap = pinnedSessions.size > 0 ? pinnedSessions : null;
+    const useDbIndex = Boolean(uiDb && uiDb.countSessions() > 0);
+    const visibleIndex = useDbIndex || q ? snap.sortedList : snap.sortedList.filter((session) => {
+      const chain = sessionChains.getChainForSession(session.id);
+      const isForkHead =
+        isAntigravityDesktopForkChain(chain, snap) &&
+        normalizeSessionLookupId(session.id) === normalizeSessionLookupId(chain.headSessionKey);
+      return !chain || isForkHead || chain.tailSessionKey === session.id || !snap.byKey.has(chain.tailSessionKey) || session.status === "running" || session.status === "waiting";
+    });
     const paged =
-      uiDb && uiDb.countSessions() > 0
+      useDbIndex
         ? uiDb.querySessions(projectsRaw, {
             engineFilter,
             engineFilters,
@@ -894,7 +937,7 @@ export function createSessionController({
             ungroupedLimit,
             pinnedSessions: activePinnedMap,
           })
-        : paginateSessionsIndex(snap.sortedList, projectsRaw, {
+        : paginateSessionsIndex(visibleIndex, projectsRaw, {
             engineFilter,
             engineFilters,
             runningOnly,
@@ -1047,7 +1090,7 @@ export function createSessionController({
     }
   }
 
-  async function dispatchFollowUpNow(session, prompt, { model = "", effort = "", mode = "", clientMsgId = "" } = {}) {
+  async function dispatchFollowUpNow(session, prompt, { model = "", effort = "", mode = "", clientMsgId = "", strictNativePermission = false } = {}) {
     const cleanPrompt = String(prompt || "").trim();
     if (!cleanPrompt) throw new Error("请输入内容");
     if (!config.state.allowAgents) {
@@ -1064,6 +1107,7 @@ export function createSessionController({
     const cleanClientMsgId = String(clientMsgId || "").trim().slice(0, 128);
 
     if (session.registeredAgentId) {
+      if (strictNativePermission) throw new Error("Native session permissions cannot be verified for a registered agent.");
       const res = await agentHub.dispatchTask({
         target: session.registeredAgentId,
         prompt: cleanPrompt,
@@ -1108,6 +1152,7 @@ export function createSessionController({
         (session.engine === "antigravity" && !probe?.running && !probe?.foregroundPush && probe?.acpSupported)
     );
     if (isAcpSession) {
+      if (strictNativePermission) throw new Error("Native Codex permission enforcement requires its app-server transport.");
       const res = await agentHub.dispatchTask({
         target: `${session.engine}:${session.sessionId}`,
         engine: session.engine,
@@ -1154,7 +1199,7 @@ export function createSessionController({
     const initialBaselineMtimeMs = Number(session.sourceMtimeMs || session.mtimeMs || 0);
     const task = agentHub.store.createTask({
       engine: session.engine,
-      targetAgent: `${session.engine}:${session.sessionId.slice(0, 8)}`,
+      targetAgent: formatShortAgentId(session.engine, session.sessionId),
       fromAgent: "web-ui",
       sessionId: session.sessionId,
       title: summarizeTitle(cleanPrompt, session.title),
@@ -1172,6 +1217,8 @@ export function createSessionController({
       cwd,
       model: cleanModel,
       effort: cleanEffort,
+      mode: cleanMode,
+      strictNativePermission,
       asUser: true,
       taskId: task.taskId,
       store: agentHub.store,
@@ -1312,6 +1359,7 @@ export function createSessionController({
     model = "",
     effort = "",
     mode = "",
+    profile = "",
   }) {
     if (!config.state.allowAgents) {
       throw new Error("电脑端已关闭「智能体调度」权限");
@@ -1323,12 +1371,49 @@ export function createSessionController({
       cleanProj || shouldCreateProject
         ? undefined
         : await config.resolveAllowedPath(cwd || config.state.allowedRoots[0] || ".", { mustExist: true });
-    const cleanEngine = String(engine || "auto").trim();
+    const rawEngine = String(engine || "auto").trim();
+    const rawEngineLower = rawEngine.toLowerCase();
+    const cleanProfile = String(profile || "").trim().toLowerCase();
+    const isDoubaoEngine =
+      rawEngineLower === "doubao" ||
+      rawEngineLower === "doubao-cli" ||
+      rawEngineLower === "doubao_cli" ||
+      rawEngineLower === "doubao-acp";
+    const explicitCliProfile = cleanProfile === "cli" || cleanProfile === "doubao_cli";
+    const doubaoProvider = isDoubaoEngine ? agentHub.providers?.get?.("doubao") : null;
+    let shouldDefaultDoubaoAcp = false;
+    if (isDoubaoEngine && !explicitCliProfile && !doubaoProvider?.usesCustomSpawnCli) {
+      if (cleanProfile === "acp" || rawEngineLower === "doubao-acp") {
+        shouldDefaultDoubaoAcp = true;
+      } else {
+        const probeList = typeof agentHub.probeEngines === "function" ? agentHub.probeEngines() : [];
+        const doubaoProbe =
+          probeList.find((p) => String(p?.engine || "").toLowerCase() === "doubao") ||
+          doubaoProvider?.probe?.() ||
+          null;
+        const acpDetected = detectAcpAgent("doubao", { home: homeDir, env });
+        shouldDefaultDoubaoAcp = Boolean(
+          doubaoProbe?.acpSupported ||
+            agentHub.acpManager?.hasCustomClientFactory ||
+            acpDetected?.acpSupported ||
+            (!doubaoProbe && !doubaoProvider)
+        );
+      }
+    }
+    const cleanEngine = shouldDefaultDoubaoAcp ? "acp:doubao" : rawEngine;
+    const effectiveProfile = shouldDefaultDoubaoAcp
+      ? "acp"
+      : cleanProfile && !explicitCliProfile
+        ? cleanProfile
+        : "";
     const cleanModel = String(model || "").trim();
     const cleanEffort = normalizeEffortToken(effort);
-    const cleanMode = String(mode || "").trim() || (enginePermissionModes.get(cleanEngine) || "");
+    const permEngineKey = isDoubaoEngine || rawEngineLower === "acp:doubao" ? "doubao" : rawEngine;
+    const cleanMode =
+      String(mode || "").trim() || (enginePermissionModes.get(permEngineKey) || enginePermissionModes.get(rawEngine) || "");
     const res = await agentHub.dispatchTask({
       engine: cleanEngine,
+      ...(effectiveProfile ? { profile: effectiveProfile } : {}),
       prompt: cleanPrompt,
       ...(cleanProj ? { project: cleanProj } : {}),
       ...(resolvedCwd ? { cwd: resolvedCwd } : cwd ? { cwd } : {}),
@@ -1347,11 +1432,17 @@ export function createSessionController({
   }
 
   async function sendToSession(params) {
+    if (!config.state.allowAgents) {
+      throw new Error("电脑端已关闭「智能体调度」权限");
+    }
     const rawId = String(params?.id || "").trim();
     let lockKey = normalizeSessionLookupId(rawId);
     if (!params?.rawSegment && lockKey && sessionChains) {
       const chain = sessionChains.getChainForSession(lockKey);
-      if (chain?.tailSessionKey) lockKey = normalizeSessionLookupId(chain.tailSessionKey);
+      const isForkHead =
+        isAntigravityDesktopForkChain(chain) &&
+        lockKey === normalizeSessionLookupId(chain.headSessionKey);
+      if (chain?.tailSessionKey && !isForkHead) lockKey = normalizeSessionLookupId(chain.tailSessionKey);
     }
     return withSessionSendLock(lockKey, () => sendToSessionUnlocked(params));
   }
@@ -1368,6 +1459,7 @@ export function createSessionController({
     forceQueue = false,
     rawSegment = false,
     noQueueFallback = false,
+    strictNativePermission = false,
     clientMsgId = "",
   }) {
     const cleanPrompt = String(prompt || "").trim();
@@ -1377,7 +1469,10 @@ export function createSessionController({
     let chainRoutedFrom = "";
     if (!rawSegment && effectiveId && sessionChains) {
       const chain = sessionChains.getChainForSession(effectiveId);
-      if (chain?.tailSessionKey && chain.tailSessionKey !== effectiveId) {
+      const isForkHead =
+        isAntigravityDesktopForkChain(chain) &&
+        normalizeSessionLookupId(effectiveId) === normalizeSessionLookupId(chain.headSessionKey);
+      if (chain?.tailSessionKey && chain.tailSessionKey !== effectiveId && !isForkHead) {
         chainRoutedFrom = effectiveId;
         effectiveId = chain.tailSessionKey;
       }
@@ -1447,10 +1542,12 @@ export function createSessionController({
         (effectiveSession.engine === "antigravity" && !engineMeta?.running && !engineMeta?.foregroundPush && engineMeta?.acpSupported)
     );
     if (!rawSegment && isAcpSession && isDesktopOnlyAntigravityForAcp(effectiveSession)) {
-      const handoffRes = await handoffSession({
+      // 官方 ACP 隔离模式接力新建 CLI 会话：写入 session_chains 以支持新 CLI 单向继承前文，但老桌面端会话在读写路径均保持独立不劫持
+      const handoffRes = await handoffSessionUnlocked({
         fromSessionId: effectiveId,
         targetEngine: "antigravity",
         targetModel: model,
+        requestId: cleanClientMsgId,
         targetEffort: effort,
         mode: resolvedMode,
         prompt: cleanPrompt,
@@ -1652,6 +1749,9 @@ export function createSessionController({
     }
 
     if (wantQueue || ((isRunning || isWaiting) && !supportsLiveConcurrentPush)) {
+      if (noQueueFallback) {
+        return { ok: false, queued: false, fallbackReason: "session_busy", error: "Session is busy." };
+      }
       return enqueueToUiFollowUp();
     }
 
@@ -1659,6 +1759,7 @@ export function createSessionController({
       model,
       effort,
       mode: resolvedMode,
+      strictNativePermission,
       clientMsgId: cleanClientMsgId,
     });
     return {
@@ -1962,12 +2063,29 @@ export function createSessionController({
     }
 
     if (resolvedEngine === "dsh" && !isAcpTarget) {
-      const approved = !cancelled && (typeof allow === "boolean" ? allow : optionId !== "deny");
-      const denyText = String(userDenyInstruction || "").trim();
-      const followText = approved ? "Yes, proceed." : denyText || "No, do not proceed.";
-      const sent = await dispatchFollowUpNow(foundSession || { id, engine: "dsh", sessionId: resolvedSessionId }, followText, {});
-      emitChange({ type: "session_permission_resolved", sessionId: id || resolvedSessionId, taskId: sent?.taskId || resolvedTaskId });
-      return { ok: true, engine: "dsh", approved, ...sent };
+      const provider = agentHub?.providers?.get?.("dsh");
+      if (!provider || typeof provider.respondToPermission !== "function") {
+        throw new Error("当前 DSH 暂不支持远程权限审批，请在 DeepSeek Harness 桌面端完成审批");
+      }
+      const res = await provider.respondToPermission({
+        taskId: resolvedTaskId,
+        sessionId: resolvedSessionId,
+        requestId,
+        optionId,
+        allow,
+        cancelled: Boolean(cancelled),
+        userDenyInstruction,
+        responses,
+      });
+      if (!res?.ok) {
+        throw new Error(res?.error || "DSH 权限审批响应失败");
+      }
+      emitChange({
+        type: "session_permission_resolved",
+        sessionId: id || resolvedSessionId,
+        taskId: res.taskId || resolvedTaskId,
+      });
+      return { ok: true, engine: "dsh", ...res };
     }
 
     const res = await agentHub.respondToAcpPermission({
@@ -2288,21 +2406,23 @@ export function createSessionController({
     });
   }
 
-  const statsTimer = setInterval(() => {
-    try {
-      if (!snapshotStore.hasSnapshotCache()) return;
-      if (typeof hasActiveConsumers === "function" && !hasActiveConsumers() && !snapshotStore.hasActiveSessions()) {
-        return;
-      }
-      snapshotStore.scheduleBackgroundSync();
-    } catch {}
-  }, 15_000);
-  statsTimer.unref?.();
+  const statsTimer = enableBackgroundSync
+    ? setInterval(() => {
+        try {
+          if (!snapshotStore.hasSnapshotCache()) return;
+          if (typeof hasActiveConsumers === "function" && !hasActiveConsumers() && !snapshotStore.hasActiveSessions()) {
+            return;
+          }
+          snapshotStore.scheduleBackgroundSync();
+        } catch {}
+      }, 15_000)
+    : null;
+  statsTimer?.unref?.();
 
   function close() {
     closed = true;
     stopQueueTimer();
-    clearInterval(statsTimer);
+    if (statsTimer) clearInterval(statsTimer);
     if (ownsQuotaService) {
       quotaService.close();
     }
@@ -2416,14 +2536,22 @@ export function createSessionController({
     if (!chain || !Array.isArray(chain.allSessionKeys) || chain.allSessionKeys.length <= 1) {
       return loadSingleSessionDetailWithOverlay(id, snap, engines, opts);
     }
+    const isDesktopFork = isAntigravityDesktopForkChain(chain, snap);
+    if (isDesktopFork && normalizeSessionLookupId(id) === normalizeSessionLookupId(chain.headSessionKey)) {
+      // 桌面端→CLI 单向分叉：打开老的桌面端原会话时保持 100% 独立，持续实时显示桌面端最新回复
+      return loadSingleSessionDetailWithOverlay(id, snap, engines, opts);
+    }
 
     const segmentDetails = [];
-    for (const segKey of chain.allSessionKeys) {
+    const reqLimit = Math.max(Number(opts.limit) || 15, 15);
+    for (let sIdx = 0; sIdx < chain.allSessionKeys.length; sIdx += 1) {
+      const segKey = chain.allSessionKeys[sIdx];
       try {
-        const segRes = loadSingleSessionDetailWithOverlay(segKey, snap, engines, {
-          ...opts,
-          version: "",
-        });
+        const segOpts =
+          isDesktopFork && sIdx === 0
+            ? { ...opts, limit: Math.max(reqLimit, 120), version: "" }
+            : { ...opts, version: "" };
+        const segRes = loadSingleSessionDetailWithOverlay(segKey, snap, engines, segOpts);
         if (segRes?.session) {
           segmentDetails.push({ key: segKey, session: segRes.session });
         }
@@ -2457,8 +2585,38 @@ export function createSessionController({
           time: link.createdAt,
         });
       }
+      let segItems = Array.isArray(seg.session.timeline) ? seg.session.timeline : [];
+      if (isDesktopFork && i === 0 && chain.links[0]) {
+        const forkLink = chain.links[0];
+        const cutoffMs = Date.parse(forkLink.createdAt || "") || 0;
+        if (cutoffMs > 0) {
+          segItems = segItems.filter((item) => {
+            const itemMs = item?.time ? Date.parse(item.time) : 0;
+            return !itemMs || itemMs <= cutoffMs + 2000;
+          });
+        }
+        if (segItems.length === 0) {
+          const fallbackSnap = readHandoffSnapshot(forkLink.handoffId, { handoffDir });
+          if (Array.isArray(fallbackSnap?.messages) && fallbackSnap.messages.length > 0) {
+            segItems = fallbackSnap.messages.map((m, mIdx) => {
+              const txt = Array.isArray(m?.content)
+                ? m.content.filter((b) => b?.type === "text" && b?.text).map((b) => b.text).join("\n")
+                : String(m?.content || "");
+              return {
+                kind: m?.role === "assistant" ? "assistant" : "user",
+                text: txt,
+                time: m?.time || "",
+                seq: `hof_pre:${mIdx + 1}`,
+              };
+            });
+          }
+        }
+        if (!opts.before && segItems.length > reqLimit) {
+          segItems = segItems.slice(segItems.length - reqLimit);
+        }
+      }
       let strippedFirst = false;
-      for (const item of Array.isArray(seg.session.timeline) ? seg.session.timeline : []) {
+      for (const item of segItems) {
         if (i > 0 && !strippedFirst && item && item.kind === "user" && typeof item.text === "string") {
           const st = stripLeadingHandoffShortcut(item.text);
           if (st.matched) {
@@ -2488,7 +2646,7 @@ export function createSessionController({
     const mergedSession = applyCustomTitle({
       ...tailSeg,
       id: tailSeg.id || chain.tailSessionKey,
-      title: headSeg.title || tailSeg.title,
+      title: isDesktopFork ? tailSeg.title || headSeg.title : headSeg.title || tailSeg.title,
       timeline: mergedTimeline,
       turns: mergedTurns,
       version: compositeVersion,
@@ -2510,13 +2668,29 @@ export function createSessionController({
     return { unchanged: false, session: mergedSession, engines };
   }
 
-  async function handoffSession({
+  const handoffsInFlight = new Set();
+
+  async function handoffSession(params = {}) {
+    const source = normalizeSessionLookupId(params.fromSessionId);
+    if (!source) throw new Error("fromSessionId is required.");
+    if (handoffsInFlight.has(source)) throw createHandoffError("HANDOFF_IN_PROGRESS", "交接正在进行，请稍候");
+    handoffsInFlight.add(source);
+    try {
+      return await withSessionSendLock(source, () => handoffSessionUnlocked(params));
+    } finally {
+      handoffsInFlight.delete(source);
+    }
+  }
+
+  async function handoffSessionUnlocked({
     fromSessionId,
     targetEngine,
     targetModel = "",
     targetEffort = "",
     prompt,
     mode = "",
+    requestId = "",
+    linkChain = true,
   } = {}) {
     if (!config.state.allowAgents) {
       throw new Error("电脑端已关闭「智能体调度」权限");
@@ -2528,11 +2702,63 @@ export function createSessionController({
     if (!cleanTargetEngine) throw new Error("targetEngine is required.");
     if (!cleanPrompt) throw new Error("请输入任务内容");
 
+    if (!sessionChains.durableHandoffs) throw createHandoffError("HANDOFF_STORAGE_UNAVAILABLE", "无法保存交接状态，已阻止启动新会话");
+    const sourceKey = normalizeSessionLookupId(cleanFromId);
+    const cleanRequestId = String(requestId || "").trim().slice(0, 128) || randomUUID();
+    const fingerprint = createHash("sha256").update(JSON.stringify([cleanTargetEngine, String(targetModel || ""), String(targetEffort || ""), String(mode || ""), cleanPrompt])).digest("hex");
+    function existingResult(record) {
+      if (!record) return null;
+      if (record.requestId !== cleanRequestId || record.fingerprint !== fingerprint) {
+        throw createHandoffError("HANDOFF_CONFLICT", "此会话已有交接记录，请检查交接结果并从最新会话继续");
+      }
+      if (record.state === "completed" && record.result) return { ...record.result, deduplicated: true };
+      throw createHandoffError("HANDOFF_RESULT_UNKNOWN", "交接结果尚未确认，请先检查目标会话，系统不会重复启动");
+    }
+    const prior = existingResult(sessionChains.getHandoffRequest(sourceKey));
+    if (prior) return prior;
+
     const mergedRes = loadMergedSessionDetail(cleanFromId, { limit: 120 });
     const prevDetail = mergedRes?.session || null;
     const resolvedTarget = resolveSessionTarget(prevDetail?.chain?.tailSessionKey || cleanFromId);
     const prevSession = resolvedTarget.session || prevDetail;
     if (!prevSession) throw new Error("未找到源会话");
+
+    if (normalizeSessionLookupId(prevSession.id || cleanFromId) !== sourceKey) {
+      throw createHandoffError("HANDOFF_CONFLICT", "此会话已交接，请从最新会话继续");
+    }
+    const sourceEngine = String(prevSession.engine || "").toLowerCase();
+    const sourceSid = String(prevSession.sessionId || "").trim();
+    if (sourceEngine !== "antigravity" || !sourceSid || isAcpBackedAntigravity(prevSession)) {
+      throw createHandoffError("HANDOFF_SOURCE_UNVERIFIED", "无法确认当前引擎会话已空闲，已阻止交接");
+    }
+    async function assertSourceIdle() {
+      let sourceLive;
+      let sourceDetail;
+      try {
+        const provider = agentHub?.providers?.get?.("antigravity");
+        if (typeof provider?.getAllLiveStatuses !== "function" || typeof provider?.getLiveInteraction !== "function") throw new Error("unavailable");
+        const status = await provider.getAllLiveStatuses({ maxDetailProbes: 12 });
+        sourceLive = status?.bySessionId instanceof Map ? status.bySessionId.get(sourceSid) : null;
+        sourceDetail = await provider.getLiveInteraction(sourceSid);
+      } catch {
+        throw createHandoffError("HANDOFF_SOURCE_UNVERIFIED", "无法确认源会话状态，已阻止交接");
+      }
+      const activeTasks = agentHub?.store?.listTasks?.({ limit: 500 }) || [];
+      const taskActive = activeTasks.some((task) => {
+        const sameSource = (String(task.engine || "").toLowerCase() === sourceEngine && String(task.sessionId || "") === sourceSid) ||
+          String(task.targetAgent || "").toLowerCase() === `${sourceEngine}:${sourceSid}`.toLowerCase();
+        return sameSource && ["working", "input_required", "waiting_user", "queued", "running"].includes(String(task.status || "").toLowerCase());
+      });
+      if (!sourceLive || sourceLive.idle !== true || sourceLive.running || sourceLive.waiting ||
+          !sourceDetail || String(sourceDetail.sessionId || "") !== sourceSid ||
+          !/^(?:CASCADE_RUN_STATUS_)?(?:IDLE|COMPLETED|DONE)$/i.test(String(sourceDetail.runStatus || "")) ||
+          sourceDetail.idle !== true || sourceDetail.running || sourceDetail.waiting ||
+          !Array.isArray(sourceDetail.activeBackgroundTasks) || sourceDetail.activeBackgroundTasks.length > 0 ||
+          !Array.isArray(sourceDetail.pendingSubagentIds) || sourceDetail.pendingSubagentIds.length > 0 || taskActive) {
+        throw createHandoffError("HANDOFF_SOURCE_BUSY", "源会话仍在执行、等待处理或状态未知，已阻止交接");
+      }
+    }
+    await assertSourceIdle();
 
     const prevKey = prevSession.id || cleanFromId;
     const prevEngine = prevSession.engine || (prevKey.includes(":") ? prevKey.split(":", 1)[0] : "");
@@ -2590,45 +2816,59 @@ export function createSessionController({
       from_agent: "web-ui-handoff",
     };
 
+    await assertSourceIdle();
+    const claim = sessionChains.claimHandoff(sourceKey, cleanRequestId, fingerprint);
+    if (!claim.claimed) return existingResult(claim.request);
     const res = await agentHub.dispatchTask(dispatchArgs);
     const task = res?.task || {};
     const nextSid = String(task.sessionId || task.taskId || `${Date.now()}`);
     const nextEngine = String(task.engine || cleanTargetEngine);
     const nextSessionKey = task.sessionId ? `${nextEngine}:${nextSid}` : `task:${task.taskId}`;
 
-    const { chain, link } = sessionChains.appendLink({
-      chainId: existingChain?.chainId || "",
-      prevEngine,
-      prevSessionId: prevSid,
-      prevSessionKey: prevKey,
-      nextEngine,
-      nextSessionId: nextSid,
-      nextSessionKey,
-      nextModel: cleanModel,
-      handoffId,
-      shortId,
-      deliveryMode,
-      cwd: resolvedCwd,
-    });
-
-    emitChange({
-      type: "session_chain_updated",
-      chainId: chain?.chainId || "",
-      prevSessionKey: prevKey,
-      nextSessionKey,
-      handoffId,
-      shortId,
-    });
-
+    let chain = null;
+    let link = null;
     let mergedSession = null;
-    try {
-      mergedSession = loadMergedSessionDetail(nextSessionKey, { limit: 120 })?.session || null;
-    } catch {
-      mergedSession = null;
+    if (linkChain) {
+      const appended = sessionChains.appendLink({
+        chainId: existingChain?.chainId || "",
+        prevEngine,
+        prevSessionId: prevSid,
+        prevSessionKey: prevKey,
+        nextEngine,
+        nextSessionId: nextSid,
+        nextSessionKey,
+        nextModel: cleanModel,
+        handoffId,
+        shortId,
+        deliveryMode,
+        cwd: resolvedCwd,
+      });
+      chain = appended.chain;
+      link = appended.link;
+
+      emitChange({
+        type: "session_chain_updated",
+        chainId: chain?.chainId || "",
+        prevSessionKey: prevKey,
+        nextSessionKey,
+        handoffId,
+        shortId,
+      });
+
+      try {
+        mergedSession = loadMergedSessionDetail(nextSessionKey, { limit: 120 })?.session || null;
+      } catch {
+        mergedSession = null;
+      }
     }
 
-    return {
+    const result = {
       ok: true,
+      safetyBoundary: {
+        sessionIdleVerified: true,
+        detachedProcessesVerified: false,
+        exclusiveOwnershipVerified: false,
+      },
       chain,
       link,
       handoff: {
@@ -2647,6 +2887,8 @@ export function createSessionController({
       task,
       ...(mergedSession ? { session: mergedSession } : {}),
     };
+    sessionChains.completeHandoff(sourceKey, cleanRequestId, result);
+    return result;
   }
 
   async function prewarmEngine({ engine = "", cwd = "" } = {}) {

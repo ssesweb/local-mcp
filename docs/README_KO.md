@@ -1,8 +1,6 @@
 <div align="center">
 
-<a href="https://localmcp.net/ko/">
-  <img src="https://localmcp.net/favicon.svg" width="56" height="56" alt="LocalMCP" />
-</a>
+<a href="https://localmcp.net/ko/"><img src="https://localmcp.net/favicon.svg" width="56" height="56" alt="LocalMCP" /></a>
 
 <h1>LocalMCP</h1>
 
@@ -23,45 +21,36 @@
   <a href="https://github.com/ssesweb/local-mcp/stargazers"><img src="https://img.shields.io/github/stars/ssesweb/local-mcp?style=flat&color=dfb053&labelColor=151412" alt="GitHub Stars" /></a>
 </p>
 
-<p>
-  <a href="../README.md">English</a> · <a href="README_ZH.md">简体中文</a> · <a href="README_ZH_HANT.md">繁體中文</a> · <a href="README_JA.md">日本語</a> · <a href="README_ES.md">Español</a> · <strong>한국어</strong> · <a href="README_FR.md">Français</a> · <a href="README_DE.md">Deutsch</a> · <a href="README_PT.md">Português</a> · <a href="https://localmcp.net/ko/"><strong>localmcp.net</strong></a>
-</p>
+<p><a href="../README.md">English</a> · <a href="README_ZH.md">简体中文</a> · <a href="README_ZH_HANT.md">繁體中文</a> · <a href="README_JA.md">日本語</a> · <a href="README_ES.md">Español</a> · <strong>한국어</strong> · <a href="README_FR.md">Français</a> · <a href="README_DE.md">Deutsch</a> · <a href="README_PT.md">Português</a> · <a href="https://localmcp.net/ko/"><strong>localmcp.net</strong></a></p>
 
 </div>
 
 <p align="center">
-  <a href="https://localmcp.net/ko/">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/screenshots/surfaces-ko-dark.webp?v=20261219v3" />
-      <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/screenshots/surfaces-ko-light.webp?v=20261219v3" />
-      <img src="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/screenshots/surfaces-ko-dark.webp?v=20261219v3" width="900" alt="하나의 런타임으로 연결되는 PC · Mac · 모바일 · 서버" />
-    </picture>
-  </a>
+  <a href="https://localmcp.net/ko/"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/screenshots/surfaces-ko-dark.webp?v=20261219v3" />
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/screenshots/surfaces-ko-light.webp?v=20261219v3" />
+    <img src="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/screenshots/surfaces-ko-dark.webp?v=20261219v3" width="900" alt="하나의 런타임으로 연결되는 PC · Mac · 모바일 · 서버" />
+  </picture></a>
 </p>
 <p align="center"><sub><strong>하나의 런타임으로 연결되는 PC · Mac · 모바일 · 서버</strong> — 내 하드웨어로 직접 이어지는 LAN 및 암호화 터널. 계정 불필요, 클라우드 중계 제로.</sub></p>
 
-<br>
-
 ## 다운로드
-
-> **localmcp.net**: [https://localmcp.net/ko/](https://localmcp.net/ko/) · **AI Docs (`llms.txt`)**: [https://localmcp.net/llms.txt](https://localmcp.net/llms.txt) · **SHA-256 & Releases**: [GitHub Releases](https://github.com/ssesweb/local-mcp/releases/latest)
 
 | 플랫폼 | 유형 | 직접 다운로드 (최신 버전) |
 | :--- | :--- | :--- |
 | **Windows x64** | Windows 원클릭 MSI 설치 파일 (권장) | [LocalMCP-win-x64.msi](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-win-x64.msi) |
 | **Windows x64** | Windows 포터블 ZIP (무설치 실행) | [LocalMCP-win-x64-portable.zip](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-win-x64-portable.zip) |
 | **macOS** | macOS 네이티브 데스크톱 DMG (Apple Silicon) | [LocalMCP-mac-arm64.dmg](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-mac-arm64.dmg) |
-| **Android** | Android 네이티브 클라이언트 프리뷰 (순수 Kotlin APK) | [LocalMCP-android-preview.apk](https://github.com/ssesweb/local-mcp/releases/download/preview/LocalMCP-android-preview.apk) |
+| **Linux x64** | 데스크톱 (AppImage / deb, 다음 정식 버전에서 제공 예정) | [정식 버전](https://github.com/ssesweb/local-mcp/releases/latest) · [프리뷰](https://github.com/ssesweb/local-mcp/releases/tag/preview) |
+| **Android** | Android 네이티브 클라이언트 프리뷰 (순수 Kotlin APK) | [LocalMCP-android.apk](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-android.apk) |
 
-- **AI 에이전트 원프롬프트 자동 설치**: [AGENT_SETUP.md](AGENT_SETUP.md)
+- **AI 원클릭 자동 설치 및 설정** ([AGENT_SETUP.md](AGENT_SETUP.md)) — 한 번의 프롬프트로 설치·고정 주소 설정·문제 해결:
 
 ```text
-https://raw.githubusercontent.com/ssesweb/local-mcp/main/docs/AGENT_SETUP.md 문서를 읽고 이 기기(또는 Linux 호스트)에 LocalMCP를 자동 설치 및 시작해 주세요
+https://raw.githubusercontent.com/ssesweb/local-mcp/main/docs/AGENT_SETUP.md 문서를 읽고 이 기기에 LocalMCP를 자동 설치·설정(고정 주소 포함)하고 시작해 주세요
 ```
 
-- **헤드리스 CLI 및 Linux 서버 (Node >= 24)**: [CLI.md](CLI.md) — `npx localmcp-cli` · `npx localmcp-cli --read-only --root . --tunnel local --daemon` · `localmcp status / ui / stop`
-
-<br>
+- **헤드리스 CLI (Node >= 24)**: `npx localmcp-cli` ([CLI.md](CLI.md)) · [AI 문서 (`llms.txt`)](https://localmcp.net/llms.txt) · [GitHub Releases 및 SHA-256](https://github.com/ssesweb/local-mcp/releases/latest)
 
 ## 3단계 빠른 시작
 
@@ -86,106 +75,49 @@ https://raw.githubusercontent.com/ssesweb/local-mcp/main/docs/AGENT_SETUP.md 문
 </table>
 
 <details>
-<summary><strong>ChatGPT 웹 커스텀 MCP 연결 데모 보기</strong></summary>
-<br>
-<p align="center">
-  <img src="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/demos/step2-chatgpt-en.webp" width="760" alt="ChatGPT Custom MCP Demo" />
-</p>
+<summary><strong>휴대폰 연결 및 Android 설치</strong></summary>
+
+연결 후 **워크벤치**를 열어 카메라로 스캔해 웹을 열거나, Android 앱에서 **QR 스캔으로 PC 연결**을 누르세요 (**워크벤치 → Android 앱 다운로드**, iPhone은 브라우저 사용).
+
+<p align="center"><img src="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/tutorials/mobile-ko.webp?v=20261219v3" width="720" alt="휴대폰 연결 및 Android 앱 설치 방법" /></p>
 </details>
 
-<details>
-<summary><strong>보안, 트레이 및 스킬</strong></summary>
-<br>
-
-- **연결 URL 비공개 유지**: `secret-key`가 포함된 URL은 허용 폴더에 대한 열쇠와 같습니다. 본인 클라이언트에만 입력하고 필요 시 **랜덤** 버튼으로 기존 링크를 즉시 폐기하세요.
-- **창을 닫아 메모리 절약**: 연결 중 `×` 버튼을 눌러도 끊기지 않고 시스템 트레이에서 가볍게 상주하며 UI 메모리를 자동 해제합니다.
-- **전역 규칙 및 자주 쓰는 스킬 고정**: 전역 `AGENTS.md` 연결 및 최대 10개 핵심 스킬 고정으로 연결 즉시 우선 반영됩니다.
-
-</details>
-
-### 휴대폰으로 연결
-
-연결 후 워크벤치에서 공개 또는 같은 네트워크의 LAN을 선택하세요. 카메라로 스캔하면 웹이 열립니다. Android 앱에서는 QR 스캔으로 PC 연결을 누르세요.
-
-<details>
-<summary><strong>휴대폰 연결 및 Android 앱 설치 방법</strong></summary>
-
-**워크벤치 → Android 앱 다운로드** · 브라우저로 다운로드 코드를 스캔해 설치하세요. 연결로 돌아가 앱에서 워크벤치 연결 코드를 스캔하세요. iPhone에서는 브라우저를 사용하세요.
-
-<p align="center">
-  <img src="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/tutorials/mobile-ko.webp?v=20261219v3" width="720" alt="휴대폰 연결 및 Android 앱 설치 방법" />
-</p>
-</details>
-
-<h3 id="lock-fixed-domain">고정 주소 선택</h3>
-
-다시 연결할 때 임시 주소가 바뀔 수 있습니다. 연결하기 전에 연결 화면에서 **스마트 라우팅** 메뉴를 열고 고정 터널을 선택하세요.
+<details id="lock-fixed-domain">
+<summary><strong>고정 주소 설정 (Cloudflare / Tailscale / FRP)</strong></summary>
 
 - 도메인 보유 → **CF 고정 도메인** (Cloudflare)
 - 도메인 없음 → **Tailscale Funnel**
-- 서버 보유 → **사용자 FRP**
+- 서버 보유 → **사용자 FRP** · [터널 설정 가이드](https://localmcp.net/web/doc/tunnel/#lock-fixed-domain)
 
-또는 **튜토리얼 → 같은 주소 유지 → 에이전트용 설정 복사** 를 선택하고 로컬 에이전트에 붙여 넣으세요.
-
-<details>
-<summary><strong>터널 설정 가이드</strong></summary>
-
-<p align="center">
-  <img src="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/tutorials/domain-ko.webp?v=20261219v3" width="720" alt="고정 주소 선택" />
-</p>
-
-[터널 설정 가이드](https://localmcp.net/web/doc/tunnel/#lock-fixed-domain)
-
+<p align="center"><img src="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/tutorials/domain-ko.webp?v=20261219v3" width="720" alt="고정 주소 선택" /></p>
 </details>
 
-<br>
+<details>
+<summary><strong>ChatGPT 데모 · 보안 및 트레이</strong></summary>
 
-## 로컬 아웃바운드 MCP 스위치
+- **연결 URL 비공개 유지**: `secret-key`가 포함된 URL은 허용 폴더 열쇠와 같습니다. 본인 클라이언트에만 사용하고 **랜덤**으로 기존 링크를 즉시 폐기할 수 있습니다.
+- **창을 닫아 메모리 절약**: 연결 중 `×` 버튼을 눌러도 시스템 트레이에서 가볍게 상주하며 UI 메모리를 해제합니다.
+- **전역 `AGENTS.md` 및 고정 스킬 10개**: 연결 즉시 클라우드 AI가 프리셋 규칙과 핵심 스킬을 자동 반영합니다.
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/screenshots/mcp-switch-dark.webp" />
-    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/screenshots/mcp-switch-light.webp" />
-    <img src="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/screenshots/mcp-switch-dark.webp" width="900" alt="로컬 시스템 기능을 그대로 표준 외부 MCP로" />
-  </picture>
-</p>
-<p align="center"><sub><code>↖ 클라우드 AI</code> · <code>↙ 로컬 워크스테이션</code> · <code>↗ 멀티 에이전트 협업</code> · <code>↘ 사용자 간 상호 연결</code><br><strong>로컬 시스템 기능을 그대로 표준 외부 MCP로</strong> — 암호화된 /mcp URL 하나로 즉시 연결. 허용 폴더 목록과 원클릭 키 폐기로 안전하게 보호합니다.</sub></p>
+<p align="center"><img src="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/demos/step2-chatgpt-en.webp" width="760" alt="ChatGPT Custom MCP Demo" /></p>
+</details>
 
-| 업링크 AI 클라이언트 (`4 IN`) | 로컬 시스템 기능 (`6 OUT · 30개 도구`) |
-| :--- | :--- |
-| **Gemini 웹 / 앱** (`클라우드`) — 암호화 /mcp URL 붙여넣기로 로컬 앱 직결 | **밀리초 파일 검색** (`search_files`) — Everything · Spotlight 로컬 고속 인덱싱 |
-| **ChatGPT 웹 / 앱** (`클라우드`) — 커스텀 커넥터 직결 · OAuth 설정 불필요 | **파일 편집 및 멀티 패치** (`apply_patch`) — 허용 루트 내에서만 안전한 정밀 수정 |
-| **Claude Desktop / Code** (`로컬`) — 로컬 직접 연결 또는 암호화 터널 | **로컬 앱 백그라운드 제어** (`desktop_act`) — 클라우드 AI가 포커스 없이 로컬 앱 조작 |
-| **Cursor · Codex · 모든 MCP** (`로컬`) — 표준 /mcp로 로컬 IDE 및 CLI 통합 | **제어형 로컬 터미널** (`run_shell`) — 보안 정책 하에 빌드 및 스크립트 실행 |
-| — | **로컬 포트 원격 미리보기** (`expose_port`) — 암호화 터널로 localhost 웹 앱 즉시 확인 |
-| — | **로컬 에이전트 및 스킬** (`GUIDE.md`) — 로컬 AI 세션 및 GUIDE.md 규칙 연동 |
+## 핵심 기능
 
-<br>
+<p align="center"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/screenshots/mcp-switch-dark.webp" />
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/screenshots/mcp-switch-light.webp" />
+  <img src="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/screenshots/mcp-switch-dark.webp" width="900" alt="로컬 시스템 기능을 그대로 표준 외부 MCP로" />
+</picture></p>
+<p align="center"><sub><code>↖ 클라우드 AI</code> · <code>↙ 로컬 워크스테이션</code> · <code>↗ 멀티 에이전트 협업</code> · <code>↘ 사용자 간 상호 연결</code> — <strong>로컬 기능을 표준 외부 MCP로</strong>. 허용 폴더 제한과 원클릭 키 폐기 보호.</sub></p>
 
-## 멀티 엔진 오케스트레이션 및 원격 워크벤치
-
-### 하나로 통합하는 67+ 네이티브 AI 엔진
-
-기존 로컬 구독을 그대로 활용하세요. 중계 서버도 추가 수수료도 없이 모든 세션을 한곳에서 제어합니다.
-
-> **Antigravity** · **Claude Code** · **Codex** · **Gemini CLI** · **OpenCode** · **Pi** · **DSH** · **ZCode** · **WorkBuddy** · **CodeBuddy** · **Cursor** · **Windsurf** · **TRAE** · **Kiro** · **Copilot CLI** · **Kimi** · **Qwen Code** · **MiniMax Design** · **OpenClaw** + **50** ACP CLIs
-
-### 5단계 반응형 원격 워크벤치 (`/remote/chat`)
-
-- **세션 간 작업 전달 및 결과 수집**: `agent_dispatch`로 다른 엔진에 작업을 위임하고 `agent_project`로 프로젝트를 관리하며 `agent_result` / `agent_notify`로 결과를 수집합니다.
-- **밀리초 세션 검색 및 파일 편집**: **67+** 네이티브 로컬 AI 엔진 세션을 통합 탐색하고 `/remote/chat` 브라우저에서 즉시 파일을 미리보거나 편집합니다.
-- **미디어 스트리밍 및 모바일 QR 접속**: WebP 최적화 미리보기, HTTP `206` 오디오/비디오 스트리밍, 웹 터미널 및 데스크톱 QR 스캔 즉시 인증을 지원합니다.
-
-<br>
-
-## 내장 도구 및 스킬
-
-운영체제별로 필요한 도구만 자동 노출하며 `GUIDE.md` 규칙과 로컬 스킬(`~/.agents` / `~/.codex` / `~/.claude` / `~/.cursor` / `~/.dsh`)을 동기화합니다. `localmcp-calendar`는 9개 UI 언어를 네이티브 지원하며 `localmcp-mesh`와 기본 `GUIDE.md` 힌트는 `zh` / `en` / `ja` 자동 폴백을 지원합니다.
+- **30개 로컬 MCP 도구**: `Everything`/`Spotlight` 초고속 검색, 허용 경로 내 편집·패치, 제어형 터미널, `Cua` 백그라운드 데스크톱 제어, 무SSH `expose_port` 및 `/f/<token>` P2P 파일 공유.
+- **67+ 네이티브 AI 엔진**: 로컬 구독(`Antigravity`, `Claude Code`, `Codex`, `Gemini CLI`, `OpenCode`, `Pi`, `DSH`, `Cursor`, `Windsurf`, `TRAE`, `Kimi`, `Qwen`, `OpenClaw` + 50종 ACP CLI)을 하나의 워크벤치에서 통합 제어.
+- **적응형 원격 워크벤치 (`/remote/chat`) 및 Android 앱**: 통일 4탭 UI, LAN/WebRTC P2P 직접 연결, HTTP `206` 미디어 스트리밍, 세션 간 작업 위임 및 `agent_notify(action=session_read)` 이력 조회.
+- **9개 언어 내장 스킬 동기화**: `GUIDE.md`와 로컬 스킬(`~/.agents` / `~/.codex` / `~/.claude` / `~/.cursor` / `~/.dsh`) 자동 동기화 및 `localmcp-mesh`, `localmcp-calendar` 기본 포함.
 
 <details>
 <summary><strong>내장된 30개 MCP 도구 및 스킬 팩 전체 보기</strong></summary>
-
-<br>
 
 | 분류 | 도구 / 스킬 | 설명 |
 | :--- | :--- | :--- |
@@ -207,59 +139,32 @@ https://raw.githubusercontent.com/ssesweb/local-mcp/main/docs/AGENT_SETUP.md 문
 | 백그라운드 데스크톱 제어 | `open_target` | OS 기본 앱으로 URL, 로컬 파일 경로 또는 프로그램 실행 |
 | 백그라운드 데스크톱 제어 | `run_applescript` | macOS 네이티브 앱을 제어하는 AppleScript 자동화 실행 |
 | 멀티 에이전트 | `agent_list` / `agent_project` / `agent_register` | 로컬 AI 엔진, 프로젝트, 활성 세션 및 작업 검색 · 멀티 에이전트 협업을 위한 워크스페이스 프로젝트 관리 |
-| 멀티 에이전트 | `agent_dispatch` / `agent_result` / `agent_notify` | 로컬 에이전트에 작업을 전달하고 실시간 미리보기 링크 반환 · 전달된 에이전트 작업의 상태, 출력 조회 또는 취소 |
+| 멀티 에이전트 | `agent_dispatch` / `agent_result` / `agent_notify` | 로컬 에이전트에 작업을 전달하고 실시간 미리보기 반환 · 상태 조회, 세션 기록 읽기(`session_read`), 결과 반환 또는 취소 |
 | 스킬 팩 | `localmcp-mesh` | 로컬 멀티 에이전트 협업 스킬 팩 |
 | 스킬 팩 | `localmcp-calendar` | Windows 및 macOS 호환: 일정 생성, 미리 알림 설정, 예정된 일정 조회 및 RFC 5545 ICS 내보내기 |
 
 </details>
 
-<br>
+## 커뮤니티 및 라이선스
 
-## 커뮤니티
-
-- **X (Twitter)**: [@sses_alain](https://x.com/sses_alain)
-- **GitHub Issues**: [github.com/ssesweb/local-mcp/issues](https://github.com/ssesweb/local-mcp/issues)
-- **LINUX DO**: [linux.do](https://linux.do)
+- **X (Twitter)**: [@sses_alain](https://x.com/sses_alain) · **GitHub Issues**: [Issues](https://github.com/ssesweb/local-mcp/issues) · **LINUX DO**: [linux.do](https://linux.do)
 
 <details>
 <summary>WeChat 커뮤니티 그룹 및 QQ 그룹 (<code>801123215</code>) QR 코드</summary>
-<br>
 <table>
   <tr>
-    <td align="center">
-      <img src="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/community/wechat-group-qr.webp" width="156" alt="WeChat 그룹 (LocalMCP)" /><br />
-      <sub>WeChat 그룹 (LocalMCP)</sub>
-    </td>
-    <td align="center">
-      <img src="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/community/qq-group-qr.webp" width="156" alt="QQ 그룹 (801123215)" /><br />
-      <sub>QQ 그룹 (801123215)</sub>
-    </td>
-    <td align="center">
-      <img src="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/community/wechat-qr.webp" width="156" alt="개발자 WeChat (Quiet_Phoenix)" /><br />
-      <sub>개발자 WeChat (Quiet_Phoenix)</sub>
-    </td>
+    <td align="center"><img src="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/community/wechat-group-qr.webp" width="156" alt="WeChat 그룹 (LocalMCP)" /><br /><sub>WeChat 그룹 (LocalMCP)</sub></td>
+    <td align="center"><img src="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/community/qq-group-qr.webp" width="156" alt="QQ 그룹 (801123215)" /><br /><sub>QQ 그룹 (801123215)</sub></td>
+    <td align="center"><img src="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/community/wechat-qr.webp" width="156" alt="개발자 WeChat (Quiet_Phoenix)" /><br /><sub>개발자 WeChat (Quiet_Phoenix)</sub></td>
   </tr>
 </table>
 </details>
 
-<br>
+<a href="https://www.star-history.com/#ssesweb/local-mcp&Date"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=ssesweb/local-mcp&type=Date&theme=dark" />
+  <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=ssesweb/local-mcp&type=Date" />
+  <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=ssesweb/local-mcp&type=Date" />
+</picture></a>
 
-## Star History
-
-<a href="https://www.star-history.com/#ssesweb/local-mcp&Date">
- <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=ssesweb/local-mcp&type=Date&theme=dark" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=ssesweb/local-mcp&type=Date" />
-   <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=ssesweb/local-mcp&type=Date" />
- </picture>
-</a>
-
-<br>
-
-## 라이선스 및 개발자
-
-`secret-key`가 포함된 연결 URL은 기기 제어 권한과 직결되므로 본인의 신뢰할 수 있는 클라이언트에서만 사용하세요.
-
-[Apache License 2.0](../LICENSE) 라이선스로 배포됩니다 (Copyright © 2026 Tong Li / [@ssesweb](https://github.com/ssesweb)). 라이선스 제4(d)항에 따라 재배포 및 파생 저작물은 [NOTICE](../NOTICE) 파일을 유지해야 합니다. 서드파티 고지는 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), 공식 [개인정보처리방침](https://localmcp.net/privacy)은 `localmcp.net/privacy`에서 확인할 수 있습니다.
-
-**Tong Li (QuietPhoenix)**가 설계 및 유지보수합니다. **AI / 에이전트 엔지니어링 채용**, 기업 도입 및 기술 협업 문의는 X [@sses_alain](https://x.com/sses_alain), `tongfeng5861#foxmail.com`(`#`을 `@`로 변경) 또는 [www.quietphoenix.top](https://www.quietphoenix.top)으로 연락해 주세요.
+`secret-key`가 포함된 연결 URL은 신뢰할 수 있는 본인 클라이언트에서만 사용하세요. [Apache License 2.0](../LICENSE) 라이선스로 배포됩니다 (Copyright © 2026 Tong Li / [@ssesweb](https://github.com/ssesweb)); 재배포 시 [NOTICE](../NOTICE) 및 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)를 유지해야 합니다 ([개인정보처리방침](https://localmcp.net/privacy)).
+**Tong Li (QuietPhoenix)** 설계·유지보수 — **AI / 에이전트 엔지니어링 채용**, 기업 도입 및 협업 문의는 X [@sses_alain](https://x.com/sses_alain), `tongfeng5861#foxmail.com`(`#` → `@`) 또는 [www.quietphoenix.top](https://www.quietphoenix.top).

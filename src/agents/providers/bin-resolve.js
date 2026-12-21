@@ -407,14 +407,90 @@ export function findBundledZCodeCandidates({
   return [path.join(home, ".zcode", "cli-shim", "entry.cjs")];
 }
 
+export function deriveDshDesktopExeFromCliBin(cliBin, { platform = PLATFORM } = {}) {
+  const clean = String(cliBin || "").trim();
+  if (!clean) return "";
+  if (platform === "win32") {
+    const isWinStyle = /^[a-zA-Z]:[\\/]/.test(clean) || clean.includes("\\");
+    const pathApi = isWinStyle ? path.win32 : path.posix;
+    const norm = isWinStyle ? clean.replaceAll("/", "\\") : clean;
+    return pathApi.resolve(pathApi.dirname(norm), "..", "..", "..", "..", "DeepSeek Harness.exe");
+  }
+  if (platform === "darwin") {
+    const appPath = extractMacAppBundlePath(clean);
+    return /\/DeepSeek Harness\.app$/i.test(appPath) ? appPath : "";
+  }
+  return "";
+}
+
+function collectWindowsDriveRoots({ home = os.homedir(), env = process.env, driveRoots = null } = {}) {
+  if (Array.isArray(driveRoots)) {
+    return Array.from(new Set(driveRoots.map((d) => String(d || "").trim()).filter(Boolean)));
+  }
+  const roots = [];
+  const pushRoot = (root) => {
+    const clean = String(root || "").trim();
+    if (!clean) return;
+    if (!roots.some((item) => item.toLowerCase() === clean.toLowerCase())) {
+      roots.push(clean);
+    }
+  };
+  const rawPath = String(env?.PATH || env?.Path || "");
+  for (const seg of rawPath.split(";")) {
+    const m = seg.trim().match(/^([A-Za-z]:)[\\/]/);
+    if (m) pushRoot(`${m[1].toUpperCase()}\\`);
+  }
+  const isCustomHome = Boolean(home && path.resolve(home) !== path.resolve(os.homedir()));
+  if (!isCustomHome) {
+    for (const letter of ["D:\\", "E:\\", "F:\\"]) {
+      pushRoot(letter);
+    }
+  }
+  return roots;
+}
+
+function findWindowsNonDefaultDshInstallRoots({ home = os.homedir(), env = process.env, driveRoots = null } = {}) {
+  const roots = [];
+  const seen = new Set();
+  const addIfExists = (dir) => {
+    const clean = String(dir || "").trim();
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    if (existsSync(clean)) roots.push(clean);
+  };
+  const explicitDir = String(env?.DSH_INSTALL_DIR || env?.DEEPSEEK_HARNESS_DIR || "").trim();
+  if (explicitDir) addIfExists(explicitDir);
+
+  for (const driveRoot of collectWindowsDriveRoots({ home, env, driveRoots })) {
+    addIfExists(path.join(driveRoot, "DeepSeek Harness"));
+    addIfExists(path.join(driveRoot, "Programs", "DeepSeek Harness"));
+    addIfExists(path.join(driveRoot, "Program Files", "DeepSeek Harness"));
+  }
+  return roots;
+}
+
 export function findBundledDshCandidates({
   platform = PLATFORM,
   home = os.homedir(),
   env = process.env,
+  driveRoots = null,
 } = {}) {
   const localAppData = env.LOCALAPPDATA || path.join(home, "AppData", "Local");
+  const progFiles = env.ProgramFiles || "C:\\Program Files";
   if (platform === "win32") {
-    return [path.join(localAppData, "Programs", "DeepSeek Harness", "resources", "runtime", "cli", "bin", "dsh.cmd")];
+    const out = [
+      path.join(localAppData, "Programs", "DeepSeek Harness", "resources", "runtime", "cli", "bin", "dsh.cmd"),
+      path.join(progFiles, "DeepSeek Harness", "resources", "runtime", "cli", "bin", "dsh.cmd"),
+    ];
+    for (const installRoot of findWindowsNonDefaultDshInstallRoots({ home, env, driveRoots })) {
+      const cand = path.join(installRoot, "resources", "runtime", "cli", "bin", "dsh.cmd");
+      if (existsSync(cand) && !out.some((x) => x.toLowerCase() === cand.toLowerCase())) {
+        out.push(cand);
+      }
+    }
+    return out;
   }
   if (platform === "darwin") {
     const macAppsDir = env.LOCALMCP_MACOS_APPS_DIR || "/Applications";
@@ -455,9 +531,45 @@ export function findBundledDoubaoCandidates({
   ].filter(Boolean);
 }
 
-export function findBundledAppExecutable(engine, { platform = PLATFORM, home = os.homedir(), env = process.env } = {}) {
+export function findBundledAppExecutable(
+  engine,
+  { platform = PLATFORM, home = os.homedir(), env = process.env, cliBin = "", driveRoots = null } = {}
+) {
   const localAppData = env.LOCALAPPDATA || path.join(home, "AppData", "Local");
   const progFiles = env.ProgramFiles || "C:\\Program Files";
+  const progFilesX86 = env["ProgramFiles(x86)"] || "";
+  const resolveDshDesktopCandidates = () => {
+    if (platform === "win32") {
+      const out = [
+        path.join(localAppData, "Programs", "DeepSeek Harness", "DeepSeek Harness.exe"),
+        path.join(progFiles, "DeepSeek Harness", "DeepSeek Harness.exe"),
+        ...(progFilesX86 ? [path.join(progFilesX86, "DeepSeek Harness", "DeepSeek Harness.exe")] : []),
+      ];
+      const pushUnique = (cand) => {
+        if (!cand) return;
+        if (!out.some((x) => x.toLowerCase() === cand.toLowerCase())) out.push(cand);
+      };
+      if (cliBin) pushUnique(deriveDshDesktopExeFromCliBin(cliBin, { platform }));
+      const pathDsh = findExecutableOnPath(["dsh"], { env, platform });
+      if (pathDsh) pushUnique(deriveDshDesktopExeFromCliBin(pathDsh, { platform }));
+      for (const installRoot of findWindowsNonDefaultDshInstallRoots({ home, env, driveRoots })) {
+        pushUnique(path.join(installRoot, "DeepSeek Harness.exe"));
+      }
+      return out;
+    }
+    if (platform === "darwin") {
+      const macAppsDir = env.LOCALMCP_MACOS_APPS_DIR || "/Applications";
+      const out = [path.join(macAppsDir, "DeepSeek Harness.app")];
+      const pushUnique = (cand) => {
+        if (cand && !out.includes(cand)) out.push(cand);
+      };
+      if (cliBin) pushUnique(deriveDshDesktopExeFromCliBin(cliBin, { platform }));
+      const pathDsh = findExecutableOnPath(["dsh"], { env, platform });
+      if (pathDsh) pushUnique(deriveDshDesktopExeFromCliBin(pathDsh, { platform }));
+      return out;
+    }
+    return [];
+  };
   const map = {
     antigravity: platform === "win32"
       ? [path.join(localAppData, "Programs", "antigravity", "Antigravity.exe"), path.join(progFiles, "Antigravity", "Antigravity.exe")]
@@ -478,11 +590,7 @@ export function findBundledAppExecutable(engine, { platform = PLATFORM, home = o
       : platform === "darwin"
       ? ["/Applications/Codex.app"]
       : [],
-    dsh: platform === "win32"
-      ? [path.join(localAppData, "Programs", "DeepSeek Harness", "DeepSeek Harness.exe"), path.join(progFiles, "DeepSeek Harness", "DeepSeek Harness.exe")]
-      : platform === "darwin"
-      ? ["/Applications/DeepSeek Harness.app"]
-      : [],
+    dsh: resolveDshDesktopCandidates(),
     claude: platform === "win32"
       ? [findNewestGlobFile(path.join(progFiles, "WindowsApps"), "Claude_", ["app", "claude.exe"]), path.join(localAppData, "AnthropicClaude", "claude.exe")]
       : platform === "darwin"

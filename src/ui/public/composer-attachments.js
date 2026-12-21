@@ -21,12 +21,79 @@ export function isVideoAttachmentFile(file) {
   return false;
 }
 
-// MediaRecorder is optional: unsupported codecs, suspended playback and recording
-// errors must never prevent an attachment from being sent.
-export async function compressVideoFileForUpload(file, { timeoutMs = 0 } = {}) {
+export async function videoPoster(file) {
+  const video = document.createElement("video");
+  const url = URL.createObjectURL(file);
+  let timer;
+  try {
+    await new Promise((resolve, reject) => {
+      timer = setTimeout(reject, 5000);
+      video.onloadeddata = resolve;
+      video.onerror = reject;
+      video.muted = true;
+      video.playsInline = true;
+      video.preload = "auto";
+      video.src = url;
+      video.load();
+    });
+    const canvas = document.createElement("canvas");
+    const size = computeScaledDimensions(video.videoWidth, video.videoHeight, 192);
+    canvas.width = size.width;
+    canvas.height = size.height;
+    canvas.getContext("2d").drawImage(video, 0, 0, size.width, size.height);
+    return canvas.toDataURL("image/jpeg", 0.8);
+  } finally {
+    clearTimeout(timer);
+    video.onloadeddata = video.onerror = null;
+    video.removeAttribute("src");
+    video.load();
+    URL.revokeObjectURL(url);
+  }
+}
+
+// Some encoders finish with a non-empty audio-only file when video startup lags.
+async function verifyRecordedVideo(blob, duration, needsAudio) {
+  if (!blob.size) return false;
+  const probe = document.createElement("video");
+  const url = URL.createObjectURL(blob);
+  let timer;
+  let stream;
+  try {
+    const loaded = await new Promise((resolve) => {
+      timer = setTimeout(() => resolve(false), 5000);
+      probe.onloadeddata = () => resolve(true);
+      probe.onerror = () => resolve(false);
+      probe.preload = "auto";
+      probe.muted = true;
+      probe.src = url;
+      probe.load();
+    });
+    if (!loaded || !probe.videoWidth || !probe.videoHeight) return false;
+    // Live WebM recordings may report infinite duration until the first seek.
+    if (Number.isFinite(probe.duration) && probe.duration < duration * 0.95) return false;
+    if (!needsAudio) return true;
+    stream = probe.captureStream();
+    return stream.getAudioTracks().length > 0;
+  } finally {
+    clearTimeout(timer);
+    probe.onloadeddata = probe.onerror = null;
+    for (const track of stream?.getTracks() || []) track.stop();
+    probe.removeAttribute("src");
+    probe.load();
+    URL.revokeObjectURL(url);
+  }
+}
+
+// A cold video encoder can miss the entire first pass of a short clip.
+export async function compressVideoFileForUpload(file, { timeoutMs = 0, onProgress, signal } = {}) {
+  const result = await recordVideoForUpload(file, timeoutMs, true, onProgress, signal);
+  return result ?? recordVideoForUpload(file, timeoutMs, false, onProgress, signal);
+}
+
+async function recordVideoForUpload(file, timeoutMs, canRetry, onProgress, signal) {
   const originalSize = Number(file?.size || 0);
   const original = { file, compressed: false, originalSize, finalSize: originalSize };
-  if (!isVideoAttachmentFile(file) || originalSize <= VIDEO_COMPRESS_THRESHOLD_BYTES ||
+  if (signal?.aborted || !isVideoAttachmentFile(file) || originalSize <= VIDEO_COMPRESS_THRESHOLD_BYTES ||
       typeof document === "undefined" || typeof MediaRecorder === "undefined" || typeof MediaStream === "undefined" ||
       typeof MediaRecorder.isTypeSupported !== "function") return original;
   let mime;
@@ -52,6 +119,7 @@ export async function compressVideoFileForUpload(file, { timeoutMs = 0 } = {}) {
   let timer;
   let drawTimer;
   let visibilityHandler;
+  let abortHandler;
   try {
     video.preload = "auto";
     video.muted = true;
@@ -61,6 +129,8 @@ export async function compressVideoFileForUpload(file, { timeoutMs = 0 } = {}) {
     const blob = await new Promise((resolve, reject) => {
       let settled = false;
       const fail = () => { if (!settled) { settled = true; reject(new Error("video compression unavailable")); } };
+      abortHandler = fail;
+      signal?.addEventListener("abort", fail, { once: true });
       const resetTimer = (ms) => {
         clearTimeout(timer);
         timer = setTimeout(fail, ms);
@@ -103,6 +173,8 @@ export async function compressVideoFileForUpload(file, { timeoutMs = 0 } = {}) {
           };
           video.onended = () => { if (recorder?.state === "recording") recorder.stop(); else fail(); };
           recorder.start(1000);
+          onProgress?.(0);
+          video.ontimeupdate = () => onProgress?.(Math.min(99, Math.floor(video.currentTime * 100 / video.duration)));
           const draw = () => { try { context.drawImage(video, 0, 0, canvas.width, canvas.height); } catch { fail(); } };
           draw();
           drawTimer = setInterval(draw, 1000 / 24);
@@ -112,7 +184,12 @@ export async function compressVideoFileForUpload(file, { timeoutMs = 0 } = {}) {
       };
       video.load();
     });
-    if (!blob.size || blob.size >= originalSize) return original;
+    clearInterval(drawTimer);
+    if (blob.size >= originalSize) return original;
+    const needsAudio = outputStream.getAudioTracks().length > 0;
+    if (!(await verifyRecordedVideo(blob, video.duration, needsAudio))) {
+      return canRetry && !timeoutMs && !document.hidden && video.duration <= 8 ? null : original;
+    }
     const ext = blob.type === "video/mp4" ? ".mp4" : ".webm";
     const name = String(file.name || "video").replace(/\.[a-z0-9]{1,8}$/i, "") + ext;
     const result = new File([blob], name, { type: blob.type, lastModified: file.lastModified || Date.now() });
@@ -123,7 +200,8 @@ export async function compressVideoFileForUpload(file, { timeoutMs = 0 } = {}) {
     clearTimeout(timer);
     clearInterval(drawTimer);
     if (visibilityHandler) document.removeEventListener("visibilitychange", visibilityHandler);
-    video.onloadedmetadata = video.onended = video.onerror = null;
+    if (abortHandler) signal?.removeEventListener("abort", abortHandler);
+    video.ontimeupdate = video.onloadedmetadata = video.onended = video.onerror = null;
     if (recorder?.state === "recording") { try { recorder.stop(); } catch {} }
     for (const track of [...(inputStream?.getTracks() || []), ...(outputStream?.getTracks() || [])]) track.stop();
     video.pause();
@@ -476,10 +554,13 @@ export async function uploadFileWithChunks({
   for (const idx of receivedSet) {
     uploadedBytes += chunkBytes(idx);
   }
+  const inFlight = new Map();
   const reportProgress = () => {
     if (typeof onProgress !== "function") return;
-    const percent = totalSize > 0 ? Math.min(99, Math.round((uploadedBytes / totalSize) * 100)) : 0;
-    onProgress({ loaded: uploadedBytes, total: totalSize, percent, totalChunks });
+    let loaded = uploadedBytes;
+    for (const bytes of inFlight.values()) loaded += bytes;
+    const percent = totalSize > 0 ? Math.min(99, Math.floor((loaded / totalSize) * 100)) : 0;
+    onProgress({ loaded, total: totalSize, percent, totalChunks });
   };
   reportProgress();
 
@@ -489,7 +570,7 @@ export async function uploadFileWithChunks({
   }
 
   const concurrency = weakNet ? 1 : 2;
-  await runWithConcurrency(missingIndices, concurrency, async (idx) => {
+  const results = await runWithConcurrency(missingIndices, concurrency, async (idx) => {
     const start = idx * effectiveChunkSize;
     const end = Math.min(totalSize, start + effectiveChunkSize);
     const sliceBlob = file.slice(start, end);
@@ -507,12 +588,12 @@ export async function uploadFileWithChunks({
         const chunkResp = await fetchFn(toUrl(`/api/ui/attachments/upload/chunk?${qs.toString()}`), {
           method: "POST",
           signal,
-          headers: {
-            "Content-Type": "application/octet-stream",
-            "X-Upload-Id": uploadId,
-            "X-Chunk-Index": String(idx),
-          },
+          headers: { "Content-Type": "application/octet-stream" },
           body: sliceBlob,
+          onUploadProgress: (loaded) => {
+            inFlight.set(idx, Math.min(end - start, loaded));
+            reportProgress();
+          },
           skipDefaultJsonContentType: true,
         });
         const chunkData = await chunkResp.json().catch(() => ({}));
@@ -524,10 +605,12 @@ export async function uploadFileWithChunks({
           }
           throw err;
         }
+        inFlight.delete(idx);
         uploadedBytes += end - start;
         reportProgress();
         return;
       } catch (err) {
+        inFlight.delete(idx);
         lastErr = err;
         if (err?.noRetry || err?.name === "AbortError" || attempt >= maxChunkRetries) {
           throw err;
@@ -538,6 +621,9 @@ export async function uploadFileWithChunks({
     }
     throw lastErr || new Error(`Chunk ${idx} upload failed`);
   });
+
+  const failed = results.find((result) => result.status === "rejected");
+  if (failed) throw failed.reason;
 
   const completeResp = await fetchFn(toUrl("/api/ui/attachments/upload/complete"), {
     method: "POST",

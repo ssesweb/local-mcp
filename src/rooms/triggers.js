@@ -325,6 +325,52 @@ export async function evaluateScheduleProbe(trigger, { execProbeFn = defaultExec
   };
 }
 
+// This policy only decides whether to run. Callers must persist the returned state
+// and serialize reservations before starting a model to enforce the daily cap.
+export async function evaluateBotTrigger(trigger, state = {}, { now = () => Date.now(), execProbeFn, cwd } = {}) {
+  const current = Number(now());
+  const day = 24 * 60 * 60 * 1000;
+  const days = (value, fallback) => Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : fallback;
+  const limits = trigger?.guardrails || {};
+  const timeValue = (value) => {
+    if (typeof value === "number") return value;
+    const text = String(value || "").trim();
+    return /^\d+$/.test(text) ? Number(text) : Date.parse(text);
+  };
+  const throttleAfter = days(limits.idleThrottleDays, 7) * day;
+  const pauseAfter = days(limits.idlePauseDays, 14) * day;
+  const permissionTimeout = days(limits.permissionTimeoutHours, 24) * 60 * 60 * 1000;
+  const blocked = (reason, extra = {}) => ({ shouldWake: false, reason, ...extra });
+  if (!Number.isFinite(current)) return blocked("invalid_clock");
+  if (!trigger?.enabled || !["schedule_probe", "webhook"].includes(trigger.triggerType)) return blocked("disabled");
+  if (trigger.expiresAt != null) {
+    const expires = timeValue(trigger.expiresAt);
+    if (!Number.isFinite(expires)) return blocked("invalid_expiry", { pause: true });
+    if (current >= expires) return blocked("expired", { pause: true });
+  }
+  if (state.paused) return blocked("paused");
+  if (state.permissionBlockedAt != null && !Number.isFinite(timeValue(state.permissionBlockedAt))) return blocked("invalid_permission_time", { pause: true });
+  if (state.permissionBlockedAt != null && current - timeValue(state.permissionBlockedAt) >= permissionTimeout) {
+    return blocked("permission_timeout", { pause: true, notify: true });
+  }
+  const baseline = state.lastInteractionAt ?? trigger.createdAt;
+  if (trigger.interactive && (baseline == null || !Number.isFinite(timeValue(baseline)))) return blocked("missing_interaction_baseline");
+  const idle = baseline == null ? 0 : Math.max(0, current - timeValue(baseline));
+  if (trigger.interactive && idle >= pauseAfter) return blocked("idle_pause", { pause: true, notify: true });
+  const slowed = Boolean(trigger.interactive && idle >= throttleAfter);
+  if (slowed && state.lastWakeAt != null && !Number.isFinite(timeValue(state.lastWakeAt))) return blocked("invalid_wake_time", { pause: true });
+  if (slowed && state.lastWakeAt != null && current - timeValue(state.lastWakeAt) < day) {
+    return blocked("idle_throttle", { notify: true });
+  }
+  const today = new Date(current).toISOString().slice(0, 10);
+  const wakeCount = state.wakeDay === today ? Math.max(0, Number(state.wakeCount) || 0) : 0;
+  const limit = Math.max(1, Math.floor(days(trigger.dailyWakeLimit ?? limits.dailyWakeLimit, 24)));
+  if (wakeCount >= limit) return blocked("daily_limit");
+  const probe = await evaluateScheduleProbe({ ...trigger, triggerType: "schedule_probe" }, { execProbeFn, cwd });
+  if (!probe.shouldWake) return { ...probe, notify: slowed };
+  return { shouldWake: true, reason: "ready", notify: slowed, wakeDay: today, wakeCount: wakeCount + 1, lastWakeAt: current };
+}
+
 function safeStrEqual(a, b) {
   const left = Buffer.from(String(a || ""), "utf8");
   const right = Buffer.from(String(b || ""), "utf8");

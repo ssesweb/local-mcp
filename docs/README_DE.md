@@ -1,8 +1,6 @@
 <div align="center">
 
-<a href="https://localmcp.net/de/">
-  <img src="https://localmcp.net/favicon.svg" width="56" height="56" alt="LocalMCP" />
-</a>
+<a href="https://localmcp.net/de/"><img src="https://localmcp.net/favicon.svg" width="56" height="56" alt="LocalMCP" /></a>
 
 <h1>LocalMCP</h1>
 
@@ -23,47 +21,38 @@
   <a href="https://github.com/ssesweb/local-mcp/stargazers"><img src="https://img.shields.io/github/stars/ssesweb/local-mcp?style=flat&color=dfb053&labelColor=151412" alt="GitHub Stars" /></a>
 </p>
 
-<p>
-  <a href="../README.md">English</a> · <a href="README_ZH.md">简体中文</a> · <a href="README_ZH_HANT.md">繁體中文</a> · <a href="README_JA.md">日本語</a> · <a href="README_ES.md">Español</a> · <a href="README_KO.md">한국어</a> · <a href="README_FR.md">Français</a> · <strong>Deutsch</strong> · <a href="README_PT.md">Português</a> · <a href="https://localmcp.net/de/"><strong>localmcp.net</strong></a>
-</p>
+<p><a href="../README.md">English</a> · <a href="README_ZH.md">简体中文</a> · <a href="README_ZH_HANT.md">繁體中文</a> · <a href="README_JA.md">日本語</a> · <a href="README_ES.md">Español</a> · <a href="README_KO.md">한국어</a> · <a href="README_FR.md">Français</a> · <strong>Deutsch</strong> · <a href="README_PT.md">Português</a> · <a href="https://localmcp.net/de/"><strong>localmcp.net</strong></a></p>
 
 </div>
 
 <p align="center">
-  <a href="https://localmcp.net/de/">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/screenshots/surfaces-de-dark.webp?v=20261219v3" />
-      <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/screenshots/surfaces-de-light.webp?v=20261219v3" />
-      <img src="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/screenshots/surfaces-de-dark.webp?v=20261219v3" width="900" alt="Eine Runtime für PC, Mac, Mobil & Server" />
-    </picture>
-  </a>
+  <a href="https://localmcp.net/de/"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/screenshots/surfaces-de-dark.webp?v=20261219v3" />
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/screenshots/surfaces-de-light.webp?v=20261219v3" />
+    <img src="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/screenshots/surfaces-de-dark.webp?v=20261219v3" width="900" alt="Eine Runtime für PC, Mac, Mobil & Server" />
+  </picture></a>
 </p>
 <p align="center"><sub><strong>Eine Runtime für PC, Mac, Mobil & Server</strong> — Direktes LAN und verschlüsselte Tunnel zu deiner eigenen Hardware — ohne Konten, ohne Cloud-Relay.</sub></p>
 
-<br>
-
 ## Download
-
-> **localmcp.net**: [https://localmcp.net/de/](https://localmcp.net/de/) · **AI Docs (`llms.txt`)**: [https://localmcp.net/llms.txt](https://localmcp.net/llms.txt) · **SHA-256 & Releases**: [GitHub Releases](https://github.com/ssesweb/local-mcp/releases/latest)
 
 | Plattform | Paket | Direkt-Download |
 | :--- | :--- | :--- |
 | **Windows x64** | Windows Silent-MSI-Installer (Empfohlen) | [LocalMCP-win-x64.msi](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-win-x64.msi) |
 | **Windows x64** | Windows Portable ZIP (Ohne Installation) | [LocalMCP-win-x64-portable.zip](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-win-x64-portable.zip) |
 | **macOS** | macOS Native Desktop-DMG (Apple Silicon) | [LocalMCP-mac-arm64.dmg](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-mac-arm64.dmg) |
-| **Android** | Nativer Android-Client Vorschau (Reines Kotlin APK) | [LocalMCP-android-preview.apk](https://github.com/ssesweb/local-mcp/releases/download/preview/LocalMCP-android-preview.apk) |
+| **Linux x64** | Desktop (AppImage / deb; für die nächste stabile Version vorgesehen) | [Stabile Versionen](https://github.com/ssesweb/local-mcp/releases/latest) · [Vorschau](https://github.com/ssesweb/local-mcp/releases/tag/preview) |
+| **Android** | Nativer Android-Client Vorschau (Reines Kotlin APK) | [LocalMCP-android.apk](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-android.apk) |
 
-- **1-Prompt-Auto-Setup für KI-Agenten**: [AGENT_SETUP.md](AGENT_SETUP.md)
+- **KI-Auto-Setup & Konfiguration** ([AGENT_SETUP.md](AGENT_SETUP.md)) — installieren, feste Adresse setzen oder Fehler beheben mit einem Prompt:
 
 ```text
-Lies https://raw.githubusercontent.com/ssesweb/local-mcp/main/docs/AGENT_SETUP.md und installiere sowie starte LocalMCP automatisch auf diesem Gerät (oder meinem Linux-Host)
+Lies https://raw.githubusercontent.com/ssesweb/local-mcp/main/docs/AGENT_SETUP.md, um LocalMCP auf diesem Gerät automatisch zu installieren, einzurichten (inkl. fester Adresse) und zu starten
 ```
 
-- **Headless-CLI & Linux-Server (Node >= 24)**: [CLI.md](CLI.md) — `npx localmcp-cli` · `npx localmcp-cli --read-only --root . --tunnel local --daemon` · `localmcp status / ui / stop`
+- **Headless-CLI (Node >= 24)**: `npx localmcp-cli` ([CLI.md](CLI.md)) · [KI-Doku (`llms.txt`)](https://localmcp.net/llms.txt) · [GitHub Releases & SHA-256](https://github.com/ssesweb/local-mcp/releases/latest)
 
-<br>
-
-## Schnellstart in 3 Schritten
+## Schnellstart
 
 <table>
   <tr>
@@ -86,106 +75,49 @@ Lies https://raw.githubusercontent.com/ssesweb/local-mcp/main/docs/AGENT_SETUP.m
 </table>
 
 <details>
-<summary><strong>ChatGPT Web Custom-MCP-Verbindungsdemo ansehen</strong></summary>
-<br>
-<p align="center">
-  <img src="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/demos/step2-chatgpt-en.webp" width="760" alt="ChatGPT Custom MCP Demo" />
-</p>
+<summary><strong>Handy verbinden & Android installieren</strong></summary>
+
+Öffne nach dem Verbinden **Konsole** und scanne per Kamera für die Web-App, oder tippe auf **QR scannen** in der Android-App (**Konsole → Android-App laden**; iPhone nutzt den Browser).
+
+<p align="center"><img src="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/tutorials/mobile-de.webp?v=20261219v3" width="720" alt="Handy verbinden und Android-App installieren" /></p>
 </details>
 
-<details>
-<summary><strong>Sicherheit, Infobereich und Skills</strong></summary>
-<br>
-
-- **Verbindungs-URL privat halten**: Jede URL mit `secret-key` fungiert als Schlüssel zu deinen freigegebenen Ordnern — füge sie nur in eigene KI-Clients ein und klicke jederzeit auf **Zufall**, um alte Links sofort zu widerrufen.
-- **Fenster schließen spart Speicher**: Ein Klick auf `×` hält den Tunnel ressourcenschonend im System-Tray aktiv und gibt den UI-Speicher frei.
-- **Globale Regeln & Lieblingsskills**: Verknüpfe deine `AGENTS.md` und pinne bis zu 10 häufig genutzte Skills für sofortigen Kontext beim Verbinden.
-
-</details>
-
-### Handy verbinden
-
-Öffne nach dem Verbinden die Konsole. Wähle Öffentlich oder im selben Netz LAN. Scanne den Code mit der Kamera für die Webversion oder mit der Android-App für die Verbindung zum PC.
-
-<details>
-<summary><strong>Handy verbinden und Android-App installieren</strong></summary>
-
-**Konsole → Android-App laden** · Scanne den Downloadcode im Browser. Gehe nach der Installation zurück zur Verbindung und scanne den Konsolencode mit der App. Nutze auf dem iPhone den Browser.
-
-<p align="center">
-  <img src="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/tutorials/mobile-de.webp?v=20261219v3" width="720" alt="Handy verbinden und Android-App installieren" />
-</p>
-</details>
-
-<h3 id="lock-fixed-domain">Feste Adresse wählen</h3>
-
-Beim erneuten Verbinden kann sich die temporäre Adresse ändern. Öffne vorher **Smart-Route** unter Verbinden und wähle einen festen Tunnel.
+<details id="lock-fixed-domain">
+<summary><strong>Feste Adresse (Cloudflare / Tailscale / FRP)</strong></summary>
 
 - Eigene Domain → **CF-Domain** (Cloudflare)
 - Ohne Domain → **Tailscale Funnel**
-- Eigener Server → **Eigenes FRP**
+- Eigener Server → **Eigenes FRP** · [Anleitung für Tunnel](https://localmcp.net/web/doc/tunnel/#lock-fixed-domain)
 
-Oder öffne **Guide → Adresse beibehalten → Für Agent kopieren** und füge den Text in deinen lokalen Agenten ein.
-
-<details>
-<summary><strong>Anleitung für Tunnel</strong></summary>
-
-<p align="center">
-  <img src="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/tutorials/domain-de.webp?v=20261219v3" width="720" alt="Feste Adresse wählen" />
-</p>
-
-[Anleitung für Tunnel](https://localmcp.net/web/doc/tunnel/#lock-fixed-domain)
-
+<p align="center"><img src="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/tutorials/domain-de.webp?v=20261219v3" width="720" alt="Feste Adresse wählen" /></p>
 </details>
 
-<br>
+<details>
+<summary><strong>ChatGPT-Demo · Sicherheit & System-Tray</strong></summary>
 
-## Lokaler Outbound-MCP-Switch
+- **Verbindungs-URL privat halten**: URLs mit `secret-key` gewähren Ordnerzugriff — nur in eigenen Clients nutzen und alte Links jederzeit per **Zufall** widerrufen.
+- **Fenster schließen spart Speicher**: Ein Klick auf `×` hält den Tunnel leichtgewichtig im System-Tray aktiv und gibt UI-RAM frei.
+- **Globale `AGENTS.md` & 10 gepinnte Skills**: Cloud-KI lädt beim Verbinden automatisch deine Regeln und Top-Skills.
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/screenshots/mcp-switch-dark.webp" />
-    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/screenshots/mcp-switch-light.webp" />
-    <img src="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/screenshots/mcp-switch-dark.webp" width="900" alt="Lokale Power als Standard-MCP" />
-  </picture>
-</p>
-<p align="center"><sub><code>↖ Cloud-KI</code> · <code>↙ Lokale Workstation</code> · <code>↗ Multi-Agent-Mesh</code> · <code>↘ Nutzerübergreifender Link</code><br><strong>Lokale Power als Standard-MCP</strong> — Eine verschlüsselte /mcp-URL einfügen genügt — geschützt durch Ordner-Whitelist und Sofort-Key-Reset.</sub></p>
+<p align="center"><img src="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/demos/step2-chatgpt-en.webp" width="760" alt="ChatGPT Custom MCP Demo" /></p>
+</details>
 
-| Uplink-KI-Clients (`4 IN`) | Lokale Systemfunktionen (`6 OUT · 30 Tools`) |
-| :--- | :--- |
-| **Gemini Web / App** (`Cloud`) — Verschlüsselte /mcp-URL einfügen und lokal steuern | **Sofort-Dateisuche** (`search_files`) — Everything- & Spotlight-Lokalindex |
-| **ChatGPT Web / App** (`Cloud`) — Eigener Connector · ohne OAuth-Aufwand | **Dateien & Multi-Patch** (`apply_patch`) — Präzise Edits nur in erlaubten Ordnern |
-| **Claude Desktop / Code** (`Lokal`) — Direkt lokal oder per verschlüsseltem Tunnel | **Lokale Apps steuern** (`desktop_act`) — Cloud-KI bedient Desktop-Apps im Hintergrund |
-| **Cursor · Codex · Jedes MCP** (`Lokal`) — Lokale IDEs & CLIs über Standard-/mcp | **Geschützte Shell** (`run_shell`) — Builds & Skripte nach deinen Richtlinien |
-| — | **Lokale Port-Vorschau** (`expose_port`) — Localhost-Apps sicher über Tunnel prüfen |
-| — | **Lokale Agenten & Skills** (`GUIDE.md`) — An lokale KI-Sitzungen & GUIDE.md koppeln |
+## Kernfunktionen
 
-<br>
+<p align="center"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/screenshots/mcp-switch-dark.webp" />
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/screenshots/mcp-switch-light.webp" />
+  <img src="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/screenshots/mcp-switch-dark.webp" width="900" alt="Lokale Power als Standard-MCP" />
+</picture></p>
+<p align="center"><sub><code>↖ Cloud-KI</code> · <code>↙ Lokale Workstation</code> · <code>↗ Multi-Agent-Mesh</code> · <code>↘ Nutzerübergreifender Link</code> — <strong>Lokale Power als Standard-MCP</strong> mit Ordner-Whitelist und 1-Klick-Key-Reset.</sub></p>
 
-## Multi-Engine-Orchestrierung & Remote-Workbench
-
-### Vereine 67+ Native KI-Engines
-
-Nutze alle bestehenden Abos in einer Workbench. Kein Relay, keine Zwischengebühren.
-
-> **Antigravity** · **Claude Code** · **Codex** · **Gemini CLI** · **OpenCode** · **Pi** · **DSH** · **ZCode** · **WorkBuddy** · **CodeBuddy** · **Cursor** · **Windsurf** · **TRAE** · **Kiro** · **Copilot CLI** · **Kimi** · **Qwen Code** · **MiniMax Design** · **OpenClaw** + **50** ACP CLIs
-
-### Adaptive 5-Stufen Remote-Workbench (`/remote/chat`)
-
-- **Sitzungsübergreifendes Dispatching**: Delegiere Aufgaben zwischen lokalen Engines (`agent_dispatch`), verwalte Projekte (`agent_project`) und empfange strukturierte Ergebnisse (`agent_result` / `agent_notify`).
-- **Millisekunden-Suche & Dateieditor**: Durchsuche Sitzungen über **67+** native KI-Engines hinweg und bearbeite Dateien direkt im Browser unter `/remote/chat`.
-- **Medien-Streaming & Mobil-QR**: Adaptive WebP-Bildvorschau, HTTP-`206`-Audio/Video-Streaming, Web-Terminal und Sofort-Login per QR-Scan.
-
-<br>
-
-## Integrierte Tools & Skills
-
-Passt die bereitgestellten Tools je nach Betriebssystem automatisch an und synchronisiert `GUIDE.md`-Regeln sowie lokale Skills (`~/.agents` / `~/.codex` / `~/.claude` / `~/.cursor` / `~/.dsh`); `localmcp-calendar` unterstützt nativ alle 9 UI-Sprachen, während `localmcp-mesh` und Standard-`GUIDE.md`-Hinweise `zh` / `en` / `ja` mit automatischem Fallback nutzen.
+- **30 Lokale MCP-Tools**: Blitzsuche (`Everything`/`Spotlight`), erlaubte Datei-Patches, geschützte Shell, Hintergrund-Steuerung (`Cua`), `expose_port` ohne SSH & `/f/<token>` P2P-Dateifreigabe.
+- **67+ Native KI-Engines**: Nutze bestehende lokale Abos (`Antigravity`, `Claude Code`, `Codex`, `Gemini CLI`, `OpenCode`, `Pi`, `DSH`, `Cursor`, `Windsurf`, `TRAE`, `Kimi`, `Qwen`, `OpenClaw` + 50 ACP CLIs) in einer Workbench.
+- **Adaptive Remote-Workbench (`/remote/chat`) & Android-App**: Einheitliche 4-Tab-Oberfläche, LAN/WebRTC-P2P-Direktlink, HTTP-`206`-Media-Streaming, sitzungsübergreifendes Dispatching & `agent_notify(action=session_read)`.
+- **Integrierte Skills in 9 Sprachen**: Synchronisiert `GUIDE.md` & lokale Skills (`~/.agents` / `~/.codex` / `~/.claude` / `~/.cursor` / `~/.dsh`), inkl. `localmcp-mesh` und `localmcp-calendar`.
 
 <details>
 <summary><strong>Alle 30 integrierten MCP-Tools & Skill-Pakete anzeigen</strong></summary>
-
-<br>
 
 | Kategorie | Tool / Skill | Beschreibung |
 | :--- | :--- | :--- |
@@ -207,59 +139,32 @@ Passt die bereitgestellten Tools je nach Betriebssystem automatisch an und synch
 | Hintergrund-UI-Steuerung | `open_target` | URL, lokalen Pfad oder Anwendung mit Standardprogramm öffnen |
 | Hintergrund-UI-Steuerung | `run_applescript` | AppleScript-Automatisierung für native macOS-Apps ausführen |
 | Multi-Agent | `agent_list` / `agent_project` / `agent_register` | Lokale KI-Engines, Projekte, Sitzungen und Tasks auflisten · Workspace-Projekte für Multi-Agent-Workflows verwalten |
-| Multi-Agent | `agent_dispatch` / `agent_result` / `agent_notify` | Aufgabe mit Live-Vorschau-Link an lokalen Agenten senden · Status, Ausgabe oder Abbruch eines gesendeten Tasks abfragen |
+| Multi-Agent | `agent_dispatch` / `agent_result` / `agent_notify` | Aufgabe mit Live-Vorschau senden · Status, Sitzungsverlauf (`session_read`), Ausgabe oder Abbruch abfragen |
 | Skill-Pakete | `localmcp-mesh` | Lokales Multi-Agent-Kollaborations-Skill-Paket |
 | Skill-Pakete | `localmcp-calendar` | Kompatibel mit Windows & macOS: Termine anlegen, Erinnerungen setzen, anstehende Termine abrufen & ICS exportieren |
 
 </details>
 
-<br>
+## Community & Lizenz
 
-## Community
-
-- **X (Twitter)**: [@sses_alain](https://x.com/sses_alain)
-- **GitHub Issues**: [github.com/ssesweb/local-mcp/issues](https://github.com/ssesweb/local-mcp/issues)
-- **LINUX DO**: [linux.do](https://linux.do)
+- **X (Twitter)**: [@sses_alain](https://x.com/sses_alain) · **GitHub Issues**: [Issues](https://github.com/ssesweb/local-mcp/issues) · **LINUX DO**: [linux.do](https://linux.do)
 
 <details>
 <summary>QR-Codes für WeChat-Community & QQ-Gruppe (<code>801123215</code>)</summary>
-<br>
 <table>
   <tr>
-    <td align="center">
-      <img src="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/community/wechat-group-qr.webp" width="156" alt="WeChat-Gruppe (LocalMCP)" /><br />
-      <sub>WeChat-Gruppe (LocalMCP)</sub>
-    </td>
-    <td align="center">
-      <img src="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/community/qq-group-qr.webp" width="156" alt="QQ-Gruppe (801123215)" /><br />
-      <sub>QQ-Gruppe (801123215)</sub>
-    </td>
-    <td align="center">
-      <img src="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/community/wechat-qr.webp" width="156" alt="Autor WeChat (Quiet_Phoenix)" /><br />
-      <sub>Autor WeChat (Quiet_Phoenix)</sub>
-    </td>
+    <td align="center"><img src="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/community/wechat-group-qr.webp" width="156" alt="WeChat-Gruppe (LocalMCP)" /><br /><sub>WeChat-Gruppe (LocalMCP)</sub></td>
+    <td align="center"><img src="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/community/qq-group-qr.webp" width="156" alt="QQ-Gruppe (801123215)" /><br /><sub>QQ-Gruppe (801123215)</sub></td>
+    <td align="center"><img src="https://raw.githubusercontent.com/ssesweb/local-mcp/assets/community/wechat-qr.webp" width="156" alt="Autor WeChat (Quiet_Phoenix)" /><br /><sub>Autor WeChat (Quiet_Phoenix)</sub></td>
   </tr>
 </table>
 </details>
 
-<br>
+<a href="https://www.star-history.com/#ssesweb/local-mcp&Date"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=ssesweb/local-mcp&type=Date&theme=dark" />
+  <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=ssesweb/local-mcp&type=Date" />
+  <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=ssesweb/local-mcp&type=Date" />
+</picture></a>
 
-## Star History
-
-<a href="https://www.star-history.com/#ssesweb/local-mcp&Date">
- <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=ssesweb/local-mcp&type=Date&theme=dark" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=ssesweb/local-mcp&type=Date" />
-   <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=ssesweb/local-mcp&type=Date" />
- </picture>
-</a>
-
-<br>
-
-## Lizenz & Autor
-
-Halte URLs mit `secret-key` strikt privat und verwende sie nur in eigenen vertrauenswürdigen Clients.
-
-Veröffentlicht unter der [Apache License 2.0](../LICENSE) (Copyright © 2026 Tong Li / [@ssesweb](https://github.com/ssesweb)). Gemäß Abschnitt 4(d) müssen Weiterverbreitungen und abgeleitete Werke die Datei [NOTICE](../NOTICE) beibehalten. Drittanbieter-Hinweise stehen in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), die offizielle [Datenschutzerklärung](https://localmcp.net/privacy) unter `localmcp.net/privacy`.
-
-Entwickelt und gepflegt von **Tong Li (QuietPhoenix)**. Offen für **KI- / Agent-Engineering-Positionen**, Unternehmenseinsatz und technische Zusammenarbeit — Kontakt über X [@sses_alain](https://x.com/sses_alain), `tongfeng5861#foxmail.com` (`#` durch `@` ersetzen) oder [www.quietphoenix.top](https://www.quietphoenix.top).
+Halte URLs mit `secret-key` strikt privat. Veröffentlicht unter der [Apache License 2.0](../LICENSE) (Copyright © 2026 Tong Li / [@ssesweb](https://github.com/ssesweb)); Weiterverbreitungen müssen [NOTICE](../NOTICE) und [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) beibehalten ([Datenschutzerklärung](https://localmcp.net/privacy)).
+Gepflegt von **Tong Li (QuietPhoenix)** — offen für **KI- / Agent-Engineering-Positionen**, Unternehmenseinsatz und Kooperationen via X [@sses_alain](https://x.com/sses_alain), `tongfeng5861#foxmail.com` (`#` → `@`) oder [www.quietphoenix.top](https://www.quietphoenix.top).

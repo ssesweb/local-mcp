@@ -593,22 +593,25 @@ export function checkPackageLockConsistency(rootDir = REPO_ROOT) {
   return { ok: issues.length === 0, issues };
 }
 
-export function getPrePushStampPath(gitCommonDir, treeSha) {
+export function getPrePushStampPath(gitCommonDir, treeSha, scope = "full") {
   if (!gitCommonDir || !/^[0-9a-f]{40}$/i.test(String(treeSha || ""))) return "";
-  return path.join(gitCommonDir, `${PRE_PUSH_STAMP_PREFIX}${String(treeSha).toLowerCase()}`);
+  if (!["fast", "full"].includes(scope)) return "";
+  return path.join(gitCommonDir, `${PRE_PUSH_STAMP_PREFIX}${String(treeSha).toLowerCase()}-${scope}`);
 }
 
 export function readValidPrePushStamp({
   gitCommonDir,
   treeSha,
+  scope = "full",
   ttlMs = PRE_PUSH_STAMP_TTL_MS,
   nowMs = Date.now(),
 } = {}) {
-  const stampPath = getPrePushStampPath(gitCommonDir, treeSha);
+  const stampPath = getPrePushStampPath(gitCommonDir, treeSha, scope);
   if (!stampPath || !existsSync(stampPath)) return null;
   try {
     const parsed = JSON.parse(readFileSync(stampPath, "utf8"));
-    if (parsed?.version !== 1 || parsed?.treeSha !== String(treeSha).toLowerCase()) return null;
+    if (parsed?.version !== 2 || parsed?.scope !== scope || parsed?.treeSha !== String(treeSha).toLowerCase() ||
+        parsed?.nodeVersion !== process.version || parsed?.platform !== process.platform) return null;
     if (ttlMs > 0) {
       const ts = Date.parse(parsed.verifiedAt || "");
       if (!Number.isFinite(ts) || nowMs - ts > ttlMs) return null;
@@ -622,14 +625,16 @@ export function readValidPrePushStamp({
 export function writePrePushStamp({
   gitCommonDir,
   treeSha,
+  scope = "full",
   commitSha = "",
   nowMs = Date.now(),
   maxRetained = 8,
 } = {}) {
-  const stampPath = getPrePushStampPath(gitCommonDir, treeSha);
+  const stampPath = getPrePushStampPath(gitCommonDir, treeSha, scope);
   if (!stampPath) return "";
   const payload = {
-    version: 1,
+    version: 2,
+    scope,
     treeSha: String(treeSha).toLowerCase(),
     commitSha: String(commitSha || "").toLowerCase(),
     verifiedAt: new Date(nowMs).toISOString(),
@@ -668,10 +673,11 @@ function getChangedFilesInPushRange(rootDir, refs) {
       ref.remoteSha &&
       !/^0{40}$/.test(ref.remoteSha) &&
       Boolean(gitOutput(rootDir, ["cat-file", "-e", `${ref.remoteSha}^{commit}`]) || gitOutput(rootDir, ["rev-parse", "--verify", `${ref.remoteSha}^{commit}`]));
+    if (ref.remoteSha && !/^0{40}$/.test(ref.remoteSha) && !hasRemote) return [".unresolved-prepush-diff"];
     if (hasRemote) {
-      diffOut = gitOutput(rootDir, ["-c", "core.quotepath=false", "diff", "--name-only", `${ref.remoteSha}..${ref.localSha}`]);
+      diffOut = gitOutput(rootDir, ["-c", "core.quotepath=false", "diff", "--no-renames", "--name-only", `${ref.remoteSha}..${ref.localSha}`]);
     } else if (gitOutput(rootDir, ["rev-parse", "--verify", "origin/main^{commit}"])) {
-      diffOut = gitOutput(rootDir, ["-c", "core.quotepath=false", "diff", "--name-only", `origin/main..${ref.localSha}`]);
+      diffOut = gitOutput(rootDir, ["-c", "core.quotepath=false", "diff", "--no-renames", "--name-only", `origin/main..${ref.localSha}`]);
     } else {
       diffOut = gitOutput(rootDir, ["-c", "core.quotepath=false", "diff-tree", "--no-commit-id", "--name-only", "-r", ref.localSha]);
     }
@@ -715,28 +721,39 @@ function defaultLog(line) {
  * Caches a tree-SHA verification stamp in git common-dir so identical verified trees push instantaneously.
  */
 const BROWSER_IMPACT_FILE_RE =
-  /^(?:src\/ui\/|desktop\/|android\/|src\/rooms\/|src\/server\.js$|package\.json$|package-lock\.json$|scripts\/run-tests\.mjs$)/;
-const BROWSER_TEST_CONTENT_RE = /\b(?:playwright|chromium|findBrowserExecutable|launchBrowser)\b/i;
+  /^(?:src\/ui\/(?:public\/|public-dist\/|markdown-src\/|copy\.js$)|src\/core\/(?:portal-page|auth-page)\.js$|desktop\/|android\/|package\.json$|package-lock\.json$|\.githooks\/|\.github\/)/;
+const BROWSER_TEST_CONTENT_RE = /\b(?:playwright|sync_playwright|async_playwright|chromium\.launch|findBrowserExecutable|launchBrowser|spawnElectron|electronExe|verifyPackagedHotRelaunchBootLifecycle)\b/i;
 
 export function shouldRunBrowserTestsInPrePush(changedFiles = [], { rootDir = REPO_ROOT, forceVerify = false, env = process.env } = {}) {
-  if (forceVerify || Boolean(env?.CI)) return true;
+  if (forceVerify || Boolean(env?.CI) || String(env?.LOCALMCP_PREPUSH_FULL || "").trim() === "1") return true;
   if (!Array.isArray(changedFiles) || changedFiles.length === 0) return true;
   for (const rel of changedFiles) {
     const clean = String(rel || "").replace(/\\/g, "/").trim();
     if (!clean) continue;
     if (BROWSER_IMPACT_FILE_RE.test(clean)) return true;
-    if (clean.endsWith(".test.js")) {
+    if (/\.(?:test|spec)\.[cm]?js$/i.test(clean)) {
       try {
         const abs = path.join(rootDir, clean);
-        if (existsSync(abs) && BROWSER_TEST_CONTENT_RE.test(readFileSync(abs, "utf8"))) {
+        if (!existsSync(abs) || BROWSER_TEST_CONTENT_RE.test(readFileSync(abs, "utf8"))) {
           return true;
         }
       } catch {
         return true;
       }
+    } else if (/^scripts\//.test(clean)) {
+      return true;
+    } else if (!/^(?:src\/|bin\/|docs\/|skills\/|README(?:\.[^/]+)?$|AGENTS\.md$|LICENSE$|NOTICE$)/.test(clean)) {
+      return true;
     }
   }
   return false;
+}
+
+export function prePushTestScope(changedFiles, refs, options = {}) {
+  const releaseRef = refs.some((ref) =>
+    [ref.localRef, ref.remoteRef].some((name) => /^refs\/tags\//.test(name) || name === "refs/heads/preview")
+  );
+  return releaseRef || shouldRunBrowserTestsInPrePush(changedFiles, options) ? "full" : "fast";
 }
 
 export function checkPrePushGate({
@@ -762,10 +779,7 @@ export function checkPrePushGate({
       message: masterGuard.message,
     };
   }
-  if (refs.length > 0 && refs.every((r) => r.isDelete)) {
-    log("[pre-push] 仅删除远端引用，跳过本地全量测试门禁。");
-    return { ok: true, skipped: true, reason: "delete_only" };
-  }
+  const deleteOnly = refs.length > 0 && refs.every((r) => r.isDelete);
 
   const pkgPath = path.join(rootDir, "package.json");
   if (!existsSync(pkgPath)) {
@@ -793,9 +807,12 @@ export function checkPrePushGate({
 
   const nonDeleteRefs = refs.filter((r) => !r.isDelete && r.localSha);
   const targetRefs = nonDeleteRefs.length > 0 ? nonDeleteRefs : [{ localRef: "HEAD", localSha: headSha, remoteRef: "", remoteSha: ZERO_SHA }];
+  const changedFiles = getChangedFilesInPushRange(rootDir, targetRefs);
+  const scope = prePushTestScope(changedFiles, targetRefs, { rootDir, forceVerify, env });
+  const forceFull = String(env?.LOCALMCP_PREPUSH_FULL || "").trim() === "1";
 
   let touchesHeadTree = false;
-  let allTargetsStamped = Boolean(gitCommonDir && headTreeSha && !forceVerify);
+  let allTargetsStamped = Boolean(gitCommonDir && headTreeSha && !forceVerify && !forceFull);
   for (const ref of targetRefs) {
     const targetTree = resolveGitTreeSha(rootDir, ref.localSha);
     if (!targetTree) {
@@ -805,13 +822,14 @@ export function checkPrePushGate({
         message: `[pre-push] 拦截推送：无法解析待推送提交 ${ref.localRef} (${ref.localSha}) 的 tree SHA。`,
       };
     }
-    const stamp = gitCommonDir ? readValidPrePushStamp({ gitCommonDir, treeSha: targetTree, ttlMs: stampTtlMs }) : null;
+    const stamp = gitCommonDir && (readValidPrePushStamp({ gitCommonDir, treeSha: targetTree, scope, ttlMs: stampTtlMs }) ||
+      (scope === "fast" && readValidPrePushStamp({ gitCommonDir, treeSha: targetTree, scope: "full", ttlMs: stampTtlMs })));
     if (targetTree === headTreeSha) {
       touchesHeadTree = true;
       if (!stamp || !cleanWorkingTree) {
         allTargetsStamped = false;
       }
-    } else if (!stamp) {
+    } else {
       return {
         ok: false,
         step: "ref-mismatch",
@@ -821,17 +839,6 @@ export function checkPrePushGate({
         ].join("\n"),
       };
     }
-  }
-
-  if (allTargetsStamped && (!touchesHeadTree || cleanWorkingTree)) {
-    const shortTree = headTreeSha.slice(0, 12);
-    log(`[pre-push] 命中代码树校验印章 (tree=${shortTree}，工作区干净)，直接放行推送。`);
-    return {
-      ok: true,
-      cached: true,
-      treeSha: headTreeSha,
-      stampPath: getPrePushStampPath(gitCommonDir, headTreeSha),
-    };
   }
 
   log(`[pre-push] 启动本地推送前硬门禁 (tree=${headTreeSha ? headTreeSha.slice(0, 12) : "unknown"})...`);
@@ -871,7 +878,6 @@ export function checkPrePushGate({
     };
   }
 
-  const changedFiles = getChangedFilesInPushRange(rootDir, targetRefs);
   const desktopDistMissing =
     existsSync(path.join(rootDir, "desktop", "renderer-src")) &&
     !existsSync(path.join(rootDir, "desktop", "renderer-dist", "index.html"));
@@ -935,15 +941,26 @@ export function checkPrePushGate({
     }
   }
 
+  if (deleteOnly) {
+    log("[pre-push] 仅删除远端引用，依赖、构建和静态检查已通过；跳过测试。");
+    return { ok: true, skipped: true, reason: "delete_only" };
+  }
+
+  const registeredTests = new Set(String(pkg.scripts?.test || "").split(/\s+/).map((f) => f.replace(/\\/g, "/").replace(/^\.\//, "")));
+  const extraTests = changedFiles.filter((f) => /\.(?:test|spec)\.[cm]?js$/i.test(f) && existsSync(path.join(rootDir, f)) && !registeredTests.has(f));
+  for (const file of extraTests) {
+    log(`[pre-push] 执行变更的额外测试: ${file}`);
+    const result = spawnSync(process.execPath, ["--test", file], { cwd: rootDir, env: buildSanitizedChildEnv(env), stdio, windowsHide: true });
+    if (result.status !== 0) return { ok: false, step: "test", exitCode: result.status ?? 1, message: `[pre-push] 额外测试失败: ${file}` };
+  }
+  if (allTargetsStamped && (!touchesHeadTree || cleanWorkingTree)) {
+    log(`[pre-push] ${scope} 测试印章有效；依赖、构建和静态检查已重新通过。`);
+    return { ok: true, cached: true, scope, treeSha: headTreeSha };
+  }
+
   // Step 3: npm test
   if (pkg.scripts?.test) {
-    const callerPool = String(env?.LOCALMCP_TEST_POOL || "").trim().toLowerCase();
-    const needsBrowserPool = shouldRunBrowserTestsInPrePush(changedFiles, {
-      rootDir,
-      forceVerify,
-      env,
-    });
-    const effectivePool = callerPool || (needsBrowserPool ? "all" : "fast");
+    const effectivePool = scope === "full" ? "all" : "fast";
     const testEnv = { ...env, LOCALMCP_TEST_POOL: effectivePool };
     if (effectivePool === "fast") {
       log("[pre-push] [3/3] 变更未涉及前端/桌面UI/浏览器用例，启用快速 Node 全量池（远端 CI 仍跑完整 Playwright）: npm test");
@@ -967,6 +984,7 @@ export function checkPrePushGate({
       gitCommonDir,
       treeSha: headTreeSha,
       commitSha: headSha,
+      scope,
     });
     log(`[pre-push] 全量门禁 100% 通过，已写入本地树校验印章 (tree=${headTreeSha.slice(0, 12)})，放行推送。`);
   } else {
@@ -977,6 +995,7 @@ export function checkPrePushGate({
     ok: true,
     cached: false,
     treeSha: headTreeSha,
+    scope,
     stampPath,
   };
 }

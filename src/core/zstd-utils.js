@@ -1,0 +1,196 @@
+import zlib from "node:zlib";
+
+// RFC 8878 标准帧魔数与可跳过帧魔数区间
+const ZSTD_FRAME_MAGIC = 0xfd2fb528;
+const ZSTD_SKIPPABLE_MAGIC_MASK = 0xfffffff0;
+const ZSTD_SKIPPABLE_MAGIC_BASE = 0x184d2a50;
+
+let cachedNativeMultiFrameSupport = null;
+
+/**
+ * 严格按 RFC 8878 解析 Zstandard 多帧拼接缓冲区的帧边界 [start, end]。
+ * - 跳过 Skippable Frames（0x184D2A50..0x184D2A5F）；
+ * - 遇到末尾半帧截断（例如并发追加写入尚未落盘完成）时，保留前面已完整解析的帧；
+ * - 若首帧本身非法且非 Zstd 魔数，则直接抛出错误。
+ */
+export function splitZstdFrames(buf) {
+  if (!Buffer.isBuffer(buf)) {
+    buf = Buffer.from(buf || []);
+  }
+  const frames = [];
+  let off = 0;
+  const len = buf.length;
+
+  while (off + 4 <= len) {
+    const magic = buf.readUInt32LE(off);
+    // 可跳过帧：魔数后紧跟 4 字节小端负载长度
+    if ((magic & ZSTD_SKIPPABLE_MAGIC_MASK) === ZSTD_SKIPPABLE_MAGIC_BASE) {
+      if (off + 8 > len) break;
+      const frameSize = buf.readUInt32LE(off + 4);
+      if (off + 8 + frameSize > len) break;
+      off += 8 + frameSize;
+      continue;
+    }
+
+    if (magic !== ZSTD_FRAME_MAGIC) {
+      // 前面已有完整帧时，将尾部异常字节视为未刷盘残帧并优雅截断
+      if (frames.length > 0) break;
+      throw new Error(`Invalid zstd frame magic 0x${magic.toString(16)} at offset ${off}`);
+    }
+
+    const start = off;
+    off += 4;
+    if (off >= len) {
+      if (frames.length > 0) break;
+      throw new Error("Truncated zstd frame header");
+    }
+
+    // 解析 Frame_Header_Descriptor：定位 Window_Descriptor、Dictionary_ID 与 Frame_Content_Size
+    const fhd = buf[off++];
+    const fcsFlag = (fhd >> 6) & 0x3;
+    const singleSegment = Boolean((fhd >> 5) & 0x1);
+    const contentChecksum = Boolean((fhd >> 2) & 0x1);
+    const dictIdFlag = fhd & 0x3;
+
+    if (!singleSegment) off += 1;
+    off += dictIdFlag === 3 ? 4 : dictIdFlag;
+    off += fcsFlag === 0 ? (singleSegment ? 1 : 0) : (1 << fcsFlag);
+
+    if (off > len) {
+      if (frames.length > 0) break;
+      throw new Error("Truncated zstd frame header fields");
+    }
+
+    // 顺序扫描块头直至 Last_Block 为 1（RLE 块载荷固定 1 字节）
+    let lastBlock = false;
+    let truncated = false;
+    while (!lastBlock) {
+      if (off + 3 > len) {
+        truncated = true;
+        break;
+      }
+      const bh = buf[off] | (buf[off + 1] << 8) | (buf[off + 2] << 16);
+      off += 3;
+      lastBlock = Boolean(bh & 1);
+      const blockType = (bh >> 1) & 0x3;
+      const blockSize = bh >> 3;
+
+      if (blockType === 0 || blockType === 2) {
+        off += blockSize;
+      } else if (blockType === 1) {
+        off += 1;
+      } else {
+        if (frames.length > 0) {
+          truncated = true;
+          break;
+        }
+        throw new Error(`Reserved zstd block type 3 at offset ${off - 3}`);
+      }
+
+      if (off > len) {
+        truncated = true;
+        break;
+      }
+    }
+
+    if (truncated) {
+      if (frames.length > 0) break;
+      throw new Error("Truncated zstd block payload");
+    }
+
+    if (contentChecksum) {
+      off += 4;
+      if (off > len) {
+        if (frames.length > 0) break;
+        throw new Error("Truncated zstd content checksum");
+      }
+    }
+
+    frames.push([start, off]);
+  }
+
+  return frames;
+}
+
+/**
+ * 探测当前 Node 运行时的 zlib.zstdDecompressSync 是否原生支持多帧拼接解压。
+ * 某些版本（如 Node v24.11.0）仅返回第 1 帧并丢弃后续帧，需通过逐帧拆分兜底。
+ */
+export function supportsNativeMultiFrameZstd() {
+  if (cachedNativeMultiFrameSupport !== null) return cachedNativeMultiFrameSupport;
+  if (typeof zlib.zstdCompressSync !== "function" || typeof zlib.zstdDecompressSync !== "function") {
+    cachedNativeMultiFrameSupport = false;
+    return false;
+  }
+  try {
+    const f1 = zlib.zstdCompressSync(Buffer.from("a"));
+    const f2 = zlib.zstdCompressSync(Buffer.from("b"));
+    const out = zlib.zstdDecompressSync(Buffer.concat([f1, f2]));
+    cachedNativeMultiFrameSupport = out.toString("utf8") === "ab";
+  } catch {
+    cachedNativeMultiFrameSupport = false;
+  }
+  return cachedNativeMultiFrameSupport;
+}
+
+function decompressFramesSequentially(buf, frames, maxOutputLength) {
+  const chunks = [];
+  let total = 0;
+  for (const [start, end] of frames) {
+    const remaining = maxOutputLength - total;
+    if (remaining <= 0) {
+      throw new Error("Zstd decompressed output exceeded maxOutputLength");
+    }
+    const out = zlib.zstdDecompressSync(buf.subarray(start, end), { maxOutputLength: remaining });
+    total += out.length;
+    if (total > maxOutputLength) {
+      throw new Error("Zstd decompressed output exceeded maxOutputLength");
+    }
+    if (out.length > 0) chunks.push(out);
+  }
+  return total === 0 ? Buffer.alloc(0) : Buffer.concat(chunks, total);
+}
+
+/**
+ * 完整同步解压单帧或多帧拼接的 Zstandard 缓冲区。
+ * - 优先在支持多帧的 Node 版本上走单次原生解压，失败时回退逐帧拆分抢救完整前缀帧；
+ * - 在存在多帧截断缺陷的 Node 版本上直接按 RFC 8878 边界逐帧解压并严格校验总输出上限。
+ */
+export function decompressZstdSync(buf, { maxOutputLength = 128 * 1024 * 1024 } = {}) {
+  if (typeof zlib.zstdDecompressSync !== "function") {
+    throw new Error("zlib.zstdDecompressSync is not available in this Node.js runtime");
+  }
+  const input = Buffer.isBuffer(buf) ? buf : Buffer.from(buf || []);
+  if (input.length === 0) return Buffer.alloc(0);
+
+  if (supportsNativeMultiFrameZstd()) {
+    try {
+      return zlib.zstdDecompressSync(input, { maxOutputLength });
+    } catch (err) {
+      // 并发追加写入导致末尾半帧截断时，尝试抢救前面已完整落盘的帧
+      let frames = [];
+      try {
+        frames = splitZstdFrames(input);
+      } catch {
+        throw err;
+      }
+      if (frames.length === 0) {
+        if (input.length >= 8 && (input.readUInt32LE(0) & ZSTD_SKIPPABLE_MAGIC_MASK) === ZSTD_SKIPPABLE_MAGIC_BASE) {
+          return Buffer.alloc(0);
+        }
+        throw err;
+      }
+      return decompressFramesSequentially(input, frames, maxOutputLength);
+    }
+  }
+
+  const frames = splitZstdFrames(input);
+  if (frames.length === 0) {
+    // 全部为 Skippable Frame 时合法返回空缓冲；其余情况交给原生接口抛出精确错误
+    if (input.length >= 8 && (input.readUInt32LE(0) & ZSTD_SKIPPABLE_MAGIC_MASK) === ZSTD_SKIPPABLE_MAGIC_BASE) {
+      return Buffer.alloc(0);
+    }
+    return zlib.zstdDecompressSync(input, { maxOutputLength });
+  }
+  return decompressFramesSequentially(input, frames, maxOutputLength);
+}

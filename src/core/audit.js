@@ -27,8 +27,77 @@ function readTailLines(filePath, maxBytes = 128 * 1024) {
   return text.trim().split(/\r?\n/).filter(Boolean);
 }
 
-function auditFields({ time, tool, ok, authKind, durationMs, caller }) {
-  return { time, tool, ok, authKind, durationMs, ...(caller ? { caller } : {}) };
+const AUDIT_SAFE_PERMISSIONS = new Set(["readonly", "readwrite", "full"]);
+const AUDIT_SAFE_ERROR_CODES = new Set([
+  "REMOTE_TOOL_ERROR", "PEER_CALL_FAILED", "PEER_PERMISSION_DENIED", "PEER_REVOKED",
+  "PEER_REJECTED", "PEER_RECONNECTING", "PEER_OFFLINE", "PEER_TIMEOUT", "PEER_NO_ENDPOINT",
+]);
+
+function sanitizeAuditString(value, maxLen = 160) {
+  if (typeof value !== "string") return "";
+  const cleaned = value.replace(/[\x00-\x1f\x7f]+/g, " ").trim();
+  if (!cleaned) return "";
+  return cleaned.length > maxLen ? cleaned.slice(0, maxLen) : cleaned;
+}
+
+function sanitizeAuditIdentifier(value, maxLen = 128) {
+  if (typeof value !== "string") return "";
+  const cleaned = value.trim().replace(/[^A-Za-z0-9_.:-]/g, "");
+  if (!cleaned) return "";
+  return cleaned.length > maxLen ? cleaned.slice(0, maxLen) : cleaned;
+}
+
+function sanitizeAuditCode(value, maxLen = 64) {
+  if (typeof value !== "string") return "";
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > maxLen) return "";
+  return AUDIT_SAFE_ERROR_CODES.has(trimmed) ? trimmed : "";
+}
+
+function auditFields({
+  time,
+  tool,
+  ok,
+  authKind,
+  durationMs,
+  caller,
+  remoteTool,
+  targetDevice,
+  targetDeviceId,
+  peerDeviceId,
+  correlationId,
+  forwarded,
+  denied,
+  permission,
+  errorCode,
+} = {}) {
+  const safeCaller = sanitizeAuditString(caller, 160);
+  const safeRemoteTool = sanitizeAuditIdentifier(remoteTool, 128);
+  const safeTargetDevice = sanitizeAuditIdentifier(targetDevice ?? targetDeviceId, 128);
+  const safePeerDeviceId = sanitizeAuditIdentifier(peerDeviceId, 128);
+  const safeCorrelationId = /^corr_[0-9a-f]{16}$/.test(correlationId || "") ? correlationId : "";
+  const safePermission =
+    typeof permission === "string" && AUDIT_SAFE_PERMISSIONS.has(permission.trim())
+      ? permission.trim()
+      : "";
+  const safeErrorCode = sanitizeAuditCode(errorCode, 64);
+
+  return {
+    time,
+    tool,
+    ok,
+    authKind,
+    durationMs,
+    ...(safeCaller ? { caller: safeCaller } : {}),
+    ...(safeRemoteTool ? { remoteTool: safeRemoteTool } : {}),
+    ...(safeTargetDevice ? { targetDevice: safeTargetDevice } : {}),
+    ...(safePeerDeviceId ? { peerDeviceId: safePeerDeviceId } : {}),
+    ...(safeCorrelationId ? { correlationId: safeCorrelationId } : {}),
+    ...(typeof forwarded === "boolean" ? { forwarded } : {}),
+    ...(denied === true ? { denied: true } : {}),
+    ...(safePermission ? { permission: safePermission } : {}),
+    ...(safeErrorCode ? { errorCode: safeErrorCode } : {}),
+  };
 }
 
 export function createAuditLogger({ auditDir, maxMemoryEvents = 200 }) {

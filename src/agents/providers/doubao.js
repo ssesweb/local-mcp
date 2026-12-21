@@ -171,7 +171,8 @@ export function parseDoubaoLine(line, state, stream = "stdout") {
   }
 }
 
-const SESSION_LIST_CACHE_TTL_MS = 60_000;
+export const DOUBAO_SESSION_LIST_TTL_MS = 30 * 60 * 1000;
+const SESSION_LIST_CACHE_TTL_MS = DOUBAO_SESSION_LIST_TTL_MS;
 
 export function createDoubaoAdapter({
   findBin: findBinOverride,
@@ -183,6 +184,7 @@ export function createDoubaoAdapter({
   homeDir: homeDirOverride,
   platform: platformOverride,
   acpManager = null,
+  now: nowFn = () => Date.now(),
 } = {}) {
   const effectiveEnv = envOverride || process.env;
   const effectiveHome = homeDirOverride || os.homedir();
@@ -203,8 +205,10 @@ export function createDoubaoAdapter({
   const runSpawnCli = typeof spawnCliOverride === "function" ? spawnCliOverride : spawnAsyncCli;
   const runExecCli = typeof execCliOverride === "function" ? execCliOverride : execCliCommand;
   const hasCustomSpawn = typeof spawnCliOverride === "function";
+  const hasCustomExec = typeof execCliOverride === "function";
 
   let cachedCliSessions = { at: 0, sessions: [] };
+  let inflightListRefresh = null;
 
   const checkAuth = (bin, { skipLive = true } = {}) =>
     inspectDoubaoAuth({
@@ -275,28 +279,36 @@ export function createDoubaoAdapter({
     supportsPush: true,
     usesCustomSpawnCli: hasCustomSpawn,
     async refreshProbe(opts = {}) {
-      if (opts?.fast || hasCustomSpawn || typeof findBinOverride === "function") {
+      if (opts?.fast || (!hasCustomExec && (hasCustomSpawn || typeof findBinOverride === "function"))) {
         return;
       }
       const bin = findBin();
       if (!bin) return;
       const auth = checkAuth(bin, { skipLive: true });
       if (!auth?.loggedIn) return;
-      if (!opts?.force && Date.now() - cachedCliSessions.at < SESSION_LIST_CACHE_TTL_MS) {
+      if (inflightListRefresh) {
+        return inflightListRefresh;
+      }
+      if (!opts?.force && cachedCliSessions.at > 0 && nowFn() - cachedCliSessions.at < SESSION_LIST_CACHE_TTL_MS) {
         return;
       }
-      try {
-        const res = await fetchDoubaoSessionsViaCli({
-          bin,
-          limit: 50,
-          env: effectiveEnv,
-          timeoutMs: 6000,
-          execCli: runExecCli,
-        });
-        cachedCliSessions = { at: Date.now(), sessions: res.sessions || [] };
-      } catch {
-        cachedCliSessions = { at: Date.now(), sessions: cachedCliSessions.sessions || [] };
-      }
+      inflightListRefresh = (async () => {
+        try {
+          const res = await fetchDoubaoSessionsViaCli({
+            bin,
+            limit: 50,
+            env: effectiveEnv,
+            timeoutMs: 6000,
+            execCli: runExecCli,
+          });
+          cachedCliSessions = { at: nowFn(), sessions: res.sessions || [] };
+        } catch {
+          cachedCliSessions = { at: nowFn(), sessions: cachedCliSessions.sessions || [] };
+        } finally {
+          inflightListRefresh = null;
+        }
+      })();
+      return inflightListRefresh;
     },
     listSessions({ limit = 80 } = {}) {
       return mergeSessionSources(limit);

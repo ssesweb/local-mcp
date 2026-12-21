@@ -106,6 +106,7 @@ token = "<STRONG_RANDOM_TOKEN>"
 
 2. Open required VPS firewall ports: `7000/tcp` (FRP control channel), `80/tcp` + `443/tcp` (HTTPS reverse proxy), plus `<remotePort>/tcp` if using `type = "tcp"`.
 3. Configure HTTPS reverse proxy (Cloud AI clients such as Gemini and ChatGPT require standard `https://` endpoints). **Disable proxy buffering and set long timeouts so MCP SSE / Streamable HTTP streams work cleanly.**
+4. Set `PUBLIC_MCP_URL` to the instance's approved public HTTPS MCP URL (for example, `https://your-domain.example/mcp`). Public OAuth metadata and generated links use this configured origin; untrusted forwarding headers do not select a public origin. Desktop-managed tunnels update the setting when the tunnel address changes. Without a valid public URL, forwarded requests fall back to the local loopback address.
 
 Caddy (`/etc/caddy/Caddyfile`):
 
