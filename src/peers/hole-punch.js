@@ -445,7 +445,7 @@ export class UdpPeerChannel {
 
     this.maxChunkBytes = clamp(256, 1200, Number(maxChunkBytes) || MAX_UDP_CHUNK_BYTES);
     this.maxInflight = clamp(4, 256, Number(maxInflight) || 32);
-    this.keepaliveMs = Math.max(0, Number(keepaliveMs) ?? 15_000);
+    this.keepaliveMs = Math.max(0, Number(keepaliveMs ?? 15_000));
     this.deadTimeoutMs = Math.max(3_000, Number(deadTimeoutMs) || 45_000);
     this.retransmitIntervalMs = Math.max(15, Number(retransmitIntervalMs) || 40);
 
