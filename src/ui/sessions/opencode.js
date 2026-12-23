@@ -270,47 +270,93 @@ function loadLegacyJsonSessionDetail(
   };
 }
 
-function queryDbSessionRow(db, sessionId) {
+function extractOpenCodeToolOutput(state) {
+  if (!state || typeof state !== "object") return "";
+  if (typeof state.output === "string" && state.output) return state.output;
+  if (typeof state.content === "string" && state.content) return state.content;
+  if (Array.isArray(state.content)) {
+    const joined = state.content
+      .map((block) => {
+        if (typeof block === "string") return block;
+        if (block && typeof block === "object") {
+          if (typeof block.text === "string") return block.text;
+          if (typeof block.output === "string") return block.output;
+        }
+        return "";
+      })
+      .filter(Boolean)
+      .join("\n");
+    if (joined) return joined;
+  }
+  if (typeof state.error === "string" && state.error) return state.error;
+  if (state.error && typeof state.error === "object" && typeof state.error.message === "string") {
+    return state.error.message;
+  }
+  return "";
+}
+
+function listDbTables(db) {
   try {
-    return db
-      .prepare(
-        `SELECT s.id, s.project_id, s.parent_id, s.directory, s.path, s.title, s.model,
-                s.time_created, s.time_updated, s.tokens_input, s.tokens_cache_read,
-                p.worktree AS project_worktree
-         FROM session s
-         LEFT JOIN project p ON p.id = s.project_id
-         WHERE s.id = ?
-         LIMIT 1`
-      )
-      .get(sessionId);
+    return new Set(
+      db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .all()
+        .map((r) => String(r?.name || ""))
+    );
   } catch {
-    try {
-      return db
-        .prepare(
-          `SELECT id, project_id, parent_id, directory, path, title, model,
-                  time_created, time_updated, tokens_input, tokens_cache_read
-           FROM session
-           WHERE id = ?
-           LIMIT 1`
-        )
-        .get(sessionId);
-    } catch {
-      try {
-        return db
-          .prepare(
-            `SELECT id, project_id, directory, path, title, model,
-                    time_created, time_updated, tokens_input, tokens_cache_read
-             FROM session
-             WHERE id = ?
-             LIMIT 1`
-          )
-          .get(sessionId);
-      } catch {
-        return null;
-      }
-    }
+    return new Set();
   }
 }
+
+function listTableCols(db, tableName) {
+  try {
+    return new Set(
+      db
+        .prepare(`PRAGMA table_info(${tableName})`)
+        .all()
+        .map((c) => String(c?.name || ""))
+    );
+  } catch {
+    return new Set();
+  }
+}
+
+function querySessionRowFromTable(db, tableName, sessionId, tables) {
+  if (!tables.has(tableName)) return null;
+  const cols = listTableCols(db, tableName);
+  if (!cols.has("id")) return null;
+  const hasProject = tables.has("project") && cols.has("project_id");
+  const selectParts = [
+    "s.id",
+    cols.has("project_id") ? "s.project_id" : "NULL AS project_id",
+    cols.has("parent_id") ? "s.parent_id" : "NULL AS parent_id",
+    cols.has("directory") ? "s.directory" : "NULL AS directory",
+    cols.has("path") ? "s.path" : "NULL AS path",
+    cols.has("title") ? "s.title" : "NULL AS title",
+    cols.has("model") ? "s.model" : "NULL AS model",
+    cols.has("time_created") ? "s.time_created" : "NULL AS time_created",
+    cols.has("time_updated") ? "s.time_updated" : "NULL AS time_updated",
+    cols.has("tokens_input") ? "s.tokens_input" : "0 AS tokens_input",
+    cols.has("tokens_cache_read") ? "s.tokens_cache_read" : "0 AS tokens_cache_read",
+    hasProject ? "p.worktree AS project_worktree" : "NULL AS project_worktree",
+  ];
+  const joinSql = hasProject ? "LEFT JOIN project p ON p.id = s.project_id" : "";
+  try {
+    const row = db
+      .prepare(`SELECT ${selectParts.join(", ")} FROM ${tableName} s ${joinSql} WHERE s.id = ? LIMIT 1`)
+      .get(sessionId);
+    if (row) return { ...row, _schema: tableName === "session_v2" ? "v2" : "v1" };
+  } catch {}
+  return null;
+}
+
+function queryDbSessionRow(db, sessionId, tables = listDbTables(db)) {
+  const v2 = querySessionRowFromTable(db, "session_v2", sessionId, tables);
+  if (v2) return v2;
+  return querySessionRowFromTable(db, "session", sessionId, tables);
+}
+
+const OPENCODE_INTERNAL_MSG_TYPES = new Set(["idle", "synthetic", "system", "compaction"]);
 
 function loadSqliteSessionDetail(
   dbPath,
@@ -327,35 +373,91 @@ function loadSqliteSessionDetail(
   let parseWarnings = 0;
   try {
     db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
-    const sessionRow = queryDbSessionRow(db, sessionId);
+    const tables = listDbTables(db);
+    const sessionRow = queryDbSessionRow(db, sessionId, tables);
+    let schema = sessionRow?._schema || "";
     let msgRows = [];
-    try {
-      msgRows = db
-        .prepare(
-          `SELECT id, session_id, time_created, time_updated, data
-           FROM message
-           WHERE session_id = ?
-           ORDER BY COALESCE(time_created, 0) ASC, id ASC`
-        )
-        .all(sessionId);
-    } catch {
-      msgRows = [];
+
+    if ((schema === "v2" || (!schema && tables.has("session_message"))) && tables.has("session_message")) {
+      try {
+        const msgCols = listTableCols(db, "session_message");
+        const orderSql = msgCols.has("seq")
+          ? "COALESCE(seq, 0) ASC, COALESCE(time_created, 0) ASC, id ASC"
+          : "COALESCE(time_created, 0) ASC, id ASC";
+        const typeExpr = msgCols.has("type") ? "type" : "NULL AS type";
+        msgRows = db
+          .prepare(
+            `SELECT id, session_id, ${typeExpr}, time_created, time_updated, data
+             FROM session_message
+             WHERE session_id = ?
+             ORDER BY ${orderSql}`
+          )
+          .all(sessionId);
+        if (msgRows.length > 0 && !schema) schema = "v2";
+      } catch {
+        msgRows = [];
+      }
+    }
+
+    if (msgRows.length === 0 && schema !== "v2" && tables.has("message")) {
+      try {
+        msgRows = db
+          .prepare(
+            `SELECT id, session_id, time_created, time_updated, data
+             FROM message
+             WHERE session_id = ?
+             ORDER BY COALESCE(time_created, 0) ASC, id ASC`
+          )
+          .all(sessionId);
+        if (msgRows.length > 0 && !schema) schema = "v1";
+      } catch {
+        msgRows = [];
+      }
     }
 
     if (!sessionRow && msgRows.length === 0) return null;
 
     let partRows = [];
-    try {
-      partRows = db
-        .prepare(
-          `SELECT id, message_id, session_id, time_created, time_updated, data
-           FROM part
-           WHERE session_id = ?
-           ORDER BY COALESCE(time_created, 0) ASC, id ASC`
-        )
-        .all(sessionId);
-    } catch {
-      partRows = [];
+    if (schema === "v2" && tables.has("session_part")) {
+      try {
+        const partCols = listTableCols(db, "session_part");
+        const orderSql = partCols.has("ordinal")
+          ? "COALESCE(ordinal, 0) ASC, COALESCE(time_created, 0) ASC"
+          : "COALESCE(time_created, 0) ASC";
+        const selectParts = [
+          partCols.has("id") ? "id" : "NULL AS id",
+          "message_id",
+          "session_id",
+          partCols.has("type") ? "type" : "NULL AS type",
+          partCols.has("call_id") ? "call_id" : "NULL AS call_id",
+          partCols.has("time_created") ? "time_created" : "NULL AS time_created",
+          partCols.has("time_updated") ? "time_updated" : "NULL AS time_updated",
+          "data",
+        ];
+        partRows = db
+          .prepare(
+            `SELECT ${selectParts.join(", ")}
+             FROM session_part
+             WHERE session_id = ?
+             ORDER BY ${orderSql}`
+          )
+          .all(sessionId);
+      } catch {
+        partRows = [];
+      }
+    } else if (tables.has("part")) {
+      try {
+        partRows = db
+          .prepare(
+            `SELECT id, message_id, session_id, time_created, time_updated, data
+             FROM part
+             WHERE session_id = ?
+             ORDER BY COALESCE(time_created, 0) ASC, id ASC`
+          )
+          .all(sessionId);
+      } catch {
+        partRows = [];
+      }
     }
 
     const partsByMsgId = new Map();
@@ -391,6 +493,36 @@ function loadSqliteSessionDetail(
     let preview = "";
     const rawItems = [];
 
+    const appendPartItem = (part, pRow, role, t) => {
+      if (!part || typeof part !== "object") return;
+      if (part.synthetic === true) return;
+      const partType = String(part.type || pRow?.type || "").trim().toLowerCase();
+      if (partType === "text" && part.text) {
+        const clean = stripInjectedXml(part.text);
+        if (clean) {
+          preview = clean.replace(/\s+/g, " ").slice(0, 140);
+          rawItems.push({ kind: role, text: clean, time: t });
+        }
+      } else if (partType === "reasoning" && part.text) {
+        rawItems.push({ kind: "thinking", text: part.text, time: t });
+      } else if (partType === "tool" && (part.tool || part.name)) {
+        rawItems.push({
+          kind: "tool",
+          ...normalizeToolStep(
+            {
+              id: part.callID || part.id || pRow?.call_id || pRow?.id || "",
+              name: part.tool || part.name,
+              arguments: part.state?.input || {},
+              output: extractOpenCodeToolOutput(part.state),
+              isError: part.state?.status === "error" || part.state?.isError === true,
+              time: t,
+            },
+            cwd
+          ),
+        });
+      }
+    };
+
     for (const mRow of msgRows) {
       const msgUpdated = Number(mRow.time_updated) || Number(mRow.time_created) || 0;
       if (msgUpdated > mtimeMs) mtimeMs = msgUpdated;
@@ -407,40 +539,32 @@ function loadSqliteSessionDetail(
       const tokIn = Number(msgData.tokens?.input || 0) + Number(msgData.tokens?.cache?.read || 0);
       if (tokIn > 0) contextTokens = tokIn;
 
-      const role = msgData.role === "user" ? "user" : "assistant";
+      const rawType = String(mRow.type || msgData.role || "").trim().toLowerCase();
+      if (OPENCODE_INTERNAL_MSG_TYPES.has(rawType)) continue;
+      const role = rawType === "user" ? "user" : "assistant";
       const t = normalizeIsoTime(msgData.time?.created || mRow.time_created || msgRowTimestampFallback(mRow));
       const parts = partsByMsgId.get(String(mRow.id || "")) || [];
 
-      for (const pRow of parts) {
-        const part = parseJsonSafe(pRow.data);
-        if (!part) {
-          parseWarnings += 1;
-          continue;
+      if (role === "user" && typeof msgData.text === "string" && msgData.text) {
+        const clean = stripInjectedXml(msgData.text);
+        if (clean) {
+          preview = clean.replace(/\s+/g, " ").slice(0, 140);
+          rawItems.push({ kind: "user", text: clean, time: t });
         }
-        if (part.synthetic === true) continue;
-        if (part.type === "text" && part.text) {
-          const clean = stripInjectedXml(part.text);
-          if (clean) {
-            preview = clean.replace(/\s+/g, " ").slice(0, 140);
-            rawItems.push({ kind: role, text: clean, time: t });
+      }
+
+      if (parts.length > 0) {
+        for (const pRow of parts) {
+          const part = parseJsonSafe(pRow.data);
+          if (!part) {
+            parseWarnings += 1;
+            continue;
           }
-        } else if (part.type === "reasoning" && part.text) {
-          rawItems.push({ kind: "thinking", text: part.text, time: t });
-        } else if (part.type === "tool" && part.tool) {
-          rawItems.push({
-            kind: "tool",
-            ...normalizeToolStep(
-              {
-                id: part.callID || part.id || pRow.id || "",
-                name: part.tool,
-                arguments: part.state?.input || {},
-                output: part.state?.output || part.state?.error || "",
-                isError: part.state?.status === "error",
-                time: t,
-              },
-              cwd
-            ),
-          });
+          appendPartItem(part, pRow, role, t);
+        }
+      } else if (Array.isArray(msgData.content) && msgData.content.length > 0) {
+        for (const part of msgData.content) {
+          appendPartItem(part, null, role, t);
         }
       }
     }
@@ -526,6 +650,63 @@ function opencodeDbFileSig(dbPath, limit) {
   return `${mainSig}|${walSig}|${limit}`;
 }
 
+function queryDbSessionRowsFromTable(db, tableName, msgTableName, limit, tables) {
+  if (!tables.has(tableName)) return [];
+  const cols = listTableCols(db, tableName);
+  if (!cols.has("id")) return [];
+  const hasProject = tables.has("project") && cols.has("project_id");
+  const hasMsgTable = Boolean(msgTableName && tables.has(msgTableName));
+  const isV2 = tableName === "session_v2";
+  let lastAssistantExpr = "NULL AS last_assistant_data";
+  if (isV2 && hasMsgTable) {
+    const msgCols = listTableCols(db, msgTableName);
+    if (msgCols.has("data")) {
+      const typeWhere = msgCols.has("type") ? " AND m.type = 'assistant'" : "";
+      const orderExpr = msgCols.has("seq")
+        ? "COALESCE(m.seq, 0) DESC, COALESCE(m.time_created, 0) DESC"
+        : "COALESCE(m.time_created, 0) DESC";
+      lastAssistantExpr = `(SELECT m.data FROM ${msgTableName} m WHERE m.session_id = s.id${typeWhere} ORDER BY ${orderExpr} LIMIT 1) AS last_assistant_data`;
+    }
+  }
+  const selectParts = [
+    "s.id",
+    cols.has("project_id") ? "s.project_id" : "NULL AS project_id",
+    cols.has("parent_id") ? "s.parent_id" : "NULL AS parent_id",
+    cols.has("directory") ? "s.directory" : "NULL AS directory",
+    cols.has("path") ? "s.path" : "NULL AS path",
+    cols.has("title") ? "s.title" : "NULL AS title",
+    cols.has("model") ? "s.model" : "NULL AS model",
+    cols.has("time_created") ? "s.time_created" : "NULL AS time_created",
+    cols.has("time_updated") ? "s.time_updated" : "NULL AS time_updated",
+    cols.has("tokens_input") ? "s.tokens_input" : "0 AS tokens_input",
+    cols.has("tokens_cache_read") ? "s.tokens_cache_read" : "0 AS tokens_cache_read",
+    hasProject ? "p.worktree AS project_worktree" : "NULL AS project_worktree",
+    hasMsgTable ? `(SELECT COUNT(*) FROM ${msgTableName} m WHERE m.session_id = s.id) AS msg_count` : "0 AS msg_count",
+    lastAssistantExpr,
+  ];
+  const joinSql = hasProject ? "LEFT JOIN project p ON p.id = s.project_id" : "";
+  const whereSql = cols.has("time_archived") ? "WHERE s.time_archived IS NULL OR s.time_archived = 0" : "";
+  const orderCols = [];
+  if (cols.has("time_updated")) orderCols.push("s.time_updated");
+  if (cols.has("time_created")) orderCols.push("s.time_created");
+  orderCols.push("0");
+  try {
+    return db
+      .prepare(
+        `SELECT ${selectParts.join(", ")}
+         FROM ${tableName} s
+         ${joinSql}
+         ${whereSql}
+         ORDER BY COALESCE(${orderCols.join(", ")}) DESC
+         LIMIT ?`
+      )
+      .all(limit)
+      .map((r) => ({ ...r, _schema: isV2 ? "v2" : "v1" }));
+  } catch {
+    return [];
+  }
+}
+
 function scanDbSessionsForLocation(loc, limit = MAX_SESSIONS_PER_ENGINE, { label = "OpenCode" } = {}) {
   if (!loc?.hasDb || !loc.dbPath || !existsSync(loc.dbPath)) return [];
   const sqlite = getSqliteSync();
@@ -544,71 +725,57 @@ function scanDbSessionsForLocation(loc, limit = MAX_SESSIONS_PER_ENGINE, { label
       dbMtimeMs = statSync(loc.dbPath).mtimeMs;
     } catch {}
     db = new sqlite.DatabaseSync(loc.dbPath, { readOnly: true });
-    let rows = [];
-    try {
-      rows = db
-        .prepare(
-          `SELECT s.id, s.project_id, s.parent_id, s.directory, s.path, s.title, s.model,
-                  s.time_created, s.time_updated, s.tokens_input, s.tokens_cache_read,
-                  p.worktree AS project_worktree,
-                  (SELECT COUNT(*) FROM message m WHERE m.session_id = s.id) AS msg_count
-           FROM session s
-           LEFT JOIN project p ON p.id = s.project_id
-           WHERE s.time_archived IS NULL OR s.time_archived = 0
-           ORDER BY COALESCE(s.time_updated, s.time_created, 0) DESC
-           LIMIT ?`
-        )
-        .all(limit);
-    } catch {
-      try {
-        rows = db
-          .prepare(
-            `SELECT id, project_id, parent_id, directory, path, title, model,
-                    time_created, time_updated, tokens_input, tokens_cache_read
-             FROM session
-             WHERE time_archived IS NULL OR time_archived = 0
-             ORDER BY COALESCE(time_updated, time_created, 0) DESC
-             LIMIT ?`
-          )
-          .all(limit);
-      } catch {
-        rows = db
-          .prepare(
-            `SELECT id, project_id, directory, path, title, model,
-                    time_created, time_updated, tokens_input, tokens_cache_read
-             FROM session
-             WHERE time_archived IS NULL OR time_archived = 0
-             ORDER BY COALESCE(time_updated, time_created, 0) DESC
-             LIMIT ?`
-          )
-          .all(limit);
+    const tables = listDbTables(db);
+    const v2Rows = queryDbSessionRowsFromTable(db, "session_v2", "session_message", limit, tables);
+    const v1Rows = queryDbSessionRowsFromTable(db, "session", "message", limit, tables);
+    const mergedBySid = new Map();
+    for (const row of [...v1Rows, ...v2Rows]) {
+      const sid = String(row.id || "").trim();
+      if (!sid) continue;
+      const mtimeMs = Number(row.time_updated) || Number(row.time_created) || dbMtimeMs || Date.now();
+      let model = parseOpenCodeModelName(row.model);
+      // In session_v2, tokens_input + tokens_cache_read are cumulative across the whole session;
+      // prefer the latest assistant message's turn tokens when available.
+      const lastAssistant = row.last_assistant_data ? parseJsonSafe(row.last_assistant_data) : null;
+      if (!model && lastAssistant) {
+        model = parseOpenCodeModelName(lastAssistant.modelID || lastAssistant.model);
+      }
+      const lastTurnTokens = lastAssistant
+        ? Number(lastAssistant.tokens?.input || 0) + Number(lastAssistant.tokens?.cache?.read || 0)
+        : 0;
+      const contextTokens =
+        lastTurnTokens > 0
+          ? lastTurnTokens
+          : Number(row.tokens_input || 0) + Number(row.tokens_cache_read || 0);
+      const parentId = String(row.parent_id || "").trim();
+      const item = {
+        sid,
+        parentId,
+        kind: "sqlite",
+        dbPath: loc.dbPath,
+        storageRoot: loc.storageDir,
+        full: loc.dbPath,
+        size: Number(row.msg_count || 0),
+        title: summarizeTitle(row.title || "", `${label} ${sid.slice(0, 8)}`),
+        cwd: normalizeOpenCodeDirectory(row.directory, row.project_worktree, row.path),
+        mtimeMs,
+        model,
+        contextTokens,
+        schema: row._schema,
+        location: loc,
+      };
+      const prev = mergedBySid.get(sid);
+      if (
+        !prev ||
+        item.mtimeMs > prev.mtimeMs ||
+        (item.mtimeMs === prev.mtimeMs && item.schema === "v2" && prev.schema !== "v2")
+      ) {
+        mergedBySid.set(sid, item);
       }
     }
-    const items = rows
-      .map((row) => {
-        const sid = String(row.id || "").trim();
-        if (!sid) return null;
-        const mtimeMs = Number(row.time_updated) || Number(row.time_created) || dbMtimeMs || Date.now();
-        const model = parseOpenCodeModelName(row.model);
-        const contextTokens = Number(row.tokens_input || 0) + Number(row.tokens_cache_read || 0);
-        const parentId = String(row.parent_id || "").trim();
-        return {
-          sid,
-          parentId,
-          kind: "sqlite",
-          dbPath: loc.dbPath,
-          storageRoot: loc.storageDir,
-          full: loc.dbPath,
-          size: Number(row.msg_count || 0),
-          title: summarizeTitle(row.title || "", `${label} ${sid.slice(0, 8)}`),
-          cwd: normalizeOpenCodeDirectory(row.directory, row.project_worktree, row.path),
-          mtimeMs,
-          model,
-          contextTokens,
-          location: loc,
-        };
-      })
-      .filter(Boolean);
+    const items = Array.from(mergedBySid.values())
+      .sort((a, b) => b.mtimeMs - a.mtimeMs)
+      .slice(0, limit);
     if (OPENCODE_DB_SCAN_CACHE.size > 12) OPENCODE_DB_SCAN_CACHE.clear();
     OPENCODE_DB_SCAN_CACHE.set(loc.dbPath, { sig, items });
     return items;

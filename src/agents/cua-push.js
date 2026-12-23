@@ -73,7 +73,7 @@ export const DESKTOP_WINDOW_SPECS = Object.freeze({
     newChatHotkeys: [PLATFORM === "darwin" ? ["cmd", "n"] : ["ctrl", "n"]],
   },
   opencode: {
-    appPatterns: [/^opencode$/i],
+    appPatterns: [/^opencode(?:-desktop)?$/i],
     titlePatterns: [/\bopencode\b/i],
     projectWindowed: false,
     chatHotkeys: [],

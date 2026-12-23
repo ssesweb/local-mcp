@@ -1381,54 +1381,58 @@ function addOpenCodeDbRecentModels(dbPath, models, seen, setDefaultModel) {
   let db = null;
   try {
     db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
-    try {
-      const sRows = db
-        .prepare(
-          `SELECT model
-           FROM session
-           WHERE model IS NOT NULL AND model != '' AND (time_archived IS NULL OR time_archived = 0)
-           ORDER BY COALESCE(time_updated, time_created, 0) DESC
-           LIMIT 30`
-        )
-        .all();
-      for (const r of sRows) {
-        const raw = String(r.model || "").trim();
-        if (!raw) continue;
-        let fullId = raw;
-        if (raw.startsWith("{")) {
-          try {
-            const obj = JSON.parse(raw);
-            const id = String(obj?.id || obj?.modelID || "").trim();
-            const pid = String(obj?.providerID || "").trim();
-            fullId = id ? (pid && !id.includes("/") ? `${pid}/${id}` : id) : "";
-          } catch {
-            fullId = "";
+    for (const sessionTable of ["session_v2", "session"]) {
+      try {
+        const sRows = db
+          .prepare(
+            `SELECT model
+             FROM ${sessionTable}
+             WHERE model IS NOT NULL AND model != '' AND (time_archived IS NULL OR time_archived = 0)
+             ORDER BY COALESCE(time_updated, time_created, 0) DESC
+             LIMIT 30`
+          )
+          .all();
+        for (const r of sRows) {
+          const raw = String(r.model || "").trim();
+          if (!raw) continue;
+          let fullId = raw;
+          if (raw.startsWith("{")) {
+            try {
+              const obj = JSON.parse(raw);
+              const id = String(obj?.id || obj?.modelID || "").trim();
+              const pid = String(obj?.providerID || "").trim();
+              fullId = id ? (pid && !id.includes("/") ? `${pid}/${id}` : id) : "";
+            } catch {
+              fullId = "";
+            }
+          }
+          if (fullId) {
+            setDefaultModel(fullId);
+            addUniqueModel(models, seen, { id: fullId, label: fullId });
           }
         }
-        if (fullId) {
+      } catch {}
+    }
+    for (const msgTable of ["session_message", "message"]) {
+      try {
+        const mRows = db
+          .prepare(`SELECT data FROM ${msgTable} ORDER BY COALESCE(time_created, 0) DESC LIMIT 40`)
+          .all();
+        for (const r of mRows) {
+          let d = null;
+          try {
+            d = JSON.parse(r.data || "{}");
+          } catch {}
+          if (!d || typeof d !== "object") continue;
+          const pid = String(d.providerID || d.model?.providerID || "").trim();
+          const mid = String(d.modelID || d.model?.modelID || d.model?.id || "").trim();
+          if (!mid) continue;
+          const fullId = pid && !mid.includes("/") ? `${pid}/${mid}` : mid;
           setDefaultModel(fullId);
           addUniqueModel(models, seen, { id: fullId, label: fullId });
         }
-      }
-    } catch {}
-    try {
-      const mRows = db
-        .prepare("SELECT data FROM message ORDER BY COALESCE(time_created, 0) DESC LIMIT 40")
-        .all();
-      for (const r of mRows) {
-        let d = null;
-        try {
-          d = JSON.parse(r.data || "{}");
-        } catch {}
-        if (!d || typeof d !== "object") continue;
-        const pid = String(d.providerID || d.model?.providerID || "").trim();
-        const mid = String(d.modelID || d.model?.modelID || d.model?.id || "").trim();
-        if (!mid) continue;
-        const fullId = pid && !mid.includes("/") ? `${pid}/${mid}` : mid;
-        setDefaultModel(fullId);
-        addUniqueModel(models, seen, { id: fullId, label: fullId });
-      }
-    } catch {}
+      } catch {}
+    }
   } catch {
   } finally {
     if (db) {

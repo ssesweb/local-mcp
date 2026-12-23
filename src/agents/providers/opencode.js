@@ -22,6 +22,7 @@ import {
   PLATFORM,
   createBinResolver,
   findBundledAppExecutable,
+  findBundledOpenCodeCandidates,
   guardMacAppQuarantine,
   resolveCwdPath,
 } from "./bin-resolve.js";
@@ -113,8 +114,8 @@ export async function discoverLoopbackUrlsForProcess({
 async function discoverOpenCodeLoopbackUrls() {
   return await discoverLoopbackUrlsForProcess({
     cacheKey: "opencode",
-    winImageNames: ["opencode.exe"],
-    lsofPattern: /\bopencode\b/i,
+    winImageNames: ["opencode.exe", "opencode-cli.exe"],
+    lsofPattern: /\bopencode(?:-cli)?\b/i,
   });
 }
 
@@ -156,12 +157,10 @@ export function createOpenCodeAdapter({
   const effectiveHome = homeDirOverride || os.homedir();
   const resolveOpenCodeBin = createBinResolver({
     findBinOverride,
-    names: ["opencode"],
+    names: ["opencode", "opencode-cli"],
     engine: "opencode",
-    extraCandidates: () => [
-      path.join(effectiveHome, ".opencode", "bin", PLATFORM === "win32" ? "opencode.exe" : "opencode"),
-      ...(PLATFORM === "darwin" ? ["/Applications/OpenCode.app/Contents/Resources/bin/opencode"] : []),
-    ],
+    extraCandidates: () =>
+      findBundledOpenCodeCandidates({ platform: PLATFORM, home: effectiveHome, env: effectiveEnv }),
     env: effectiveEnv,
     home: effectiveHome,
   });
@@ -209,6 +208,44 @@ export function createOpenCodeAdapter({
   let cachedServerUrl = "";
   let cachedServerAt = 0;
 
+  const buildOcAuthHeaders = (targetEnv = effectiveEnv) =>
+    buildOpenCodeAuthHeaders(targetEnv, {
+      homeDir: effectiveHome,
+      allowServiceConfigFallback: true,
+    });
+
+  const probeSessionApiBase = async (base, authHeaders) => {
+    const cleanBase = String(base || "").replace(/\/+$/, "");
+    if (!cleanBase) return "";
+    const candidates = cleanBase.endsWith("/api")
+      ? [cleanBase]
+      : [cleanBase, `${cleanBase}/api`];
+    for (const apiBase of candidates) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 700);
+      try {
+        const res = await runFetch(`${apiBase}/session`, {
+          method: "GET",
+          signal: controller.signal,
+          headers: { accept: "application/json", ...authHeaders },
+        });
+        if (!res.ok) continue;
+        const ct = String(res.headers?.get?.("content-type") || "").toLowerCase();
+        // OpenCode 2.x serves its Web SPA HTML on /session while the real JSON API lives under /api/session.
+        if (ct.includes("html")) continue;
+        const parsed = await res.json().catch(() => null);
+        if (parsed && typeof parsed === "object") {
+          return apiBase;
+        }
+      } catch {
+        // Not listening or unreachable.
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    return "";
+  };
+
   const probeServerUrl = async ({ force = false } = {}) => {
     if (typeof probeServerOverride === "function") {
       const url = await probeServerOverride();
@@ -218,25 +255,13 @@ export function createOpenCodeAdapter({
     }
     const now = Date.now();
     if (!force && now - cachedServerAt < 5000) return cachedServerUrl;
-    const authHeaders = buildOpenCodeAuthHeaders(effectiveEnv);
+    const authHeaders = buildOcAuthHeaders(effectiveEnv);
     for (const base of await candidateUrls()) {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 700);
-      try {
-        const res = await runFetch(`${base}/session`, {
-          method: "GET",
-          signal: controller.signal,
-          headers: { accept: "application/json", ...authHeaders },
-        });
-        if (res.ok) {
-          cachedServerUrl = base;
-          cachedServerAt = Date.now();
-          return cachedServerUrl;
-        }
-      } catch {
-        // Not listening or unreachable.
-      } finally {
-        clearTimeout(timer);
+      const matchedApiBase = await probeSessionApiBase(base, authHeaders);
+      if (matchedApiBase) {
+        cachedServerUrl = matchedApiBase;
+        cachedServerAt = Date.now();
+        return cachedServerUrl;
       }
     }
     cachedServerUrl = "";
@@ -449,7 +474,7 @@ export function createOpenCodeAdapter({
           const ocHeaders = {
             "content-type": "application/json",
             accept: "application/json",
-            ...buildOpenCodeAuthHeaders(effectiveRunEnv),
+            ...buildOcAuthHeaders(effectiveRunEnv),
             ...(targetCwd ? { "x-opencode-directory": targetCwd } : {}),
           };
           const createBody = {
@@ -463,7 +488,7 @@ export function createOpenCodeAdapter({
           });
           if (createRes.ok) {
             const created = await createRes.json().catch(() => ({}));
-            const sessionId = String(created?.id || created?.sessionID || "").trim();
+            const sessionId = String(created?.id || created?.sessionID || created?.data?.id || created?.data?.sessionID || "").trim();
             if (sessionId) {
               const msgRes = await runFetch(`${activeUrl}/session/${encodeURIComponent(sessionId)}/message${dirQuery}`, {
                 method: "POST",
@@ -609,7 +634,7 @@ export function createOpenCodeAdapter({
         const ocHeaders = {
           "content-type": "application/json",
           accept: "application/json",
-          ...buildOpenCodeAuthHeaders(effectiveRunEnv),
+          ...buildOcAuthHeaders(effectiveRunEnv),
           ...(effectiveCwd ? { "x-opencode-directory": effectiveCwd } : {}),
         };
         const ocModelObj =
@@ -715,7 +740,7 @@ export function createOpenCodeAdapter({
           const ocHeaders = {
             "content-type": "application/json",
             accept: "application/json",
-            ...buildOpenCodeAuthHeaders(effectiveRunEnv),
+            ...buildOcAuthHeaders(effectiveRunEnv),
             ...(effectiveCwd ? { "x-opencode-directory": effectiveCwd } : {}),
           };
           const res = await runFetch(`${activeUrl}/session/${encodeURIComponent(targetId)}/message${dirQuery}`, {

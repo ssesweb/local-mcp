@@ -820,35 +820,18 @@ function readOpenCodeProjectEntries(homeDir, env = process.env) {
       let db = null;
       try {
         db = new sqlite.DatabaseSync(loc.dbPath, { readOnly: true });
-        try {
-          const sRows = db
-            .prepare(
-              `SELECT s.directory, s.path, s.time_updated, s.time_created, p.worktree AS project_worktree
-               FROM session s
-               LEFT JOIN project p ON p.id = s.project_id
-               WHERE s.time_archived IS NULL OR s.time_archived = 0`
-            )
-            .all();
-          for (const row of sRows) {
-            const p = String(row.directory || row.project_worktree || row.path || "").trim();
-            if (!p || p === "/" || p === "global") continue;
-            entries.push({
-              path: p,
-              updatedAtMs: Number(row.time_updated || row.time_created || 0),
-              isSession: true,
-            });
-          }
-        } catch {
+        for (const sessionTable of ["session_v2", "session"]) {
           try {
             const sRows = db
               .prepare(
-                `SELECT directory, path, time_updated, time_created
-                 FROM session
-                 WHERE time_archived IS NULL OR time_archived = 0`
+                `SELECT s.directory, s.path, s.time_updated, s.time_created, p.worktree AS project_worktree
+                 FROM ${sessionTable} s
+                 LEFT JOIN project p ON p.id = s.project_id
+                 WHERE s.time_archived IS NULL OR s.time_archived = 0`
               )
               .all();
             for (const row of sRows) {
-              const p = String(row.directory || row.path || "").trim();
+              const p = String(row.directory || row.project_worktree || row.path || "").trim();
               if (!p || p === "/" || p === "global") continue;
               entries.push({
                 path: p,
@@ -856,7 +839,26 @@ function readOpenCodeProjectEntries(homeDir, env = process.env) {
                 isSession: true,
               });
             }
-          } catch {}
+          } catch {
+            try {
+              const sRows = db
+                .prepare(
+                  `SELECT directory, path, time_updated, time_created
+                   FROM ${sessionTable}
+                   WHERE time_archived IS NULL OR time_archived = 0`
+                )
+                .all();
+              for (const row of sRows) {
+                const p = String(row.directory || row.path || "").trim();
+                if (!p || p === "/" || p === "global") continue;
+                entries.push({
+                  path: p,
+                  updatedAtMs: Number(row.time_updated || row.time_created || 0),
+                  isSession: true,
+                });
+              }
+            } catch {}
+          }
         }
         try {
           const pRows = db

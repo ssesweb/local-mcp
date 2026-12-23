@@ -108,7 +108,7 @@ export function findNewestGlobFile(rootDir, prefix, relParts = []) {
   try {
     const entries = readdirSync(rootDir, { withFileTypes: true })
       .filter((d) => d.isDirectory() && (!prefix || d.name.toLowerCase().startsWith(prefix.toLowerCase())))
-      .sort((a, b) => b.name.localeCompare(a.name));
+      .sort((a, b) => b.name.localeCompare(a.name, undefined, { numeric: true }));
     for (const entry of entries) {
       const candidate = path.join(rootDir, entry.name, ...relParts);
       if (existsSync(candidate)) return candidate;
@@ -520,6 +520,69 @@ export function resolveDoubaoDataDir({
   return path.join(xdgData, "doubao_cli");
 }
 
+export function findBundledOpenCodeCandidates({
+  platform = PLATFORM,
+  home = os.homedir(),
+  env = process.env,
+} = {}) {
+  const pathApi = platform === "win32" ? path.win32 : path.posix;
+  const list = [];
+  const pushUnique = (p) => {
+    const clean = String(p || "").trim();
+    if (!clean) return;
+    if (!list.some((x) => (platform === "win32" ? x.toLowerCase() === clean.toLowerCase() : x === clean))) {
+      list.push(clean);
+    }
+  };
+  const binNames = platform === "win32" ? ["opencode.exe", "opencode-cli.exe"] : ["opencode", "opencode-cli"];
+  for (const name of binNames) {
+    pushUnique(pathApi.join(home, ".opencode", "bin", name));
+  }
+  const cacheHome = env?.XDG_CACHE_HOME || pathApi.join(home, ".cache");
+  for (const name of binNames) {
+    pushUnique(pathApi.join(cacheHome, "opencode", "bin", name));
+  }
+  if (platform === "win32") {
+    const localAppData = env?.LOCALAPPDATA || pathApi.join(home, "AppData", "Local");
+    const appData = env?.APPDATA || pathApi.join(home, "AppData", "Roaming");
+    const progFiles = env?.ProgramFiles || "C:\\Program Files";
+    // OpenCode Desktop 2.x (Rune installer) bundled CLI
+    pushUnique(pathApi.join(localAppData, "Programs", "@opencode-aidesktop", "opencode-cli.exe"));
+    pushUnique(pathApi.join(localAppData, "Programs", "@opencode-aidesktop", "opencode.exe"));
+    const desktopGlobCli = findNewestGlobFile(pathApi.join(localAppData, "Programs"), "@opencode-ai", ["opencode-cli.exe"]);
+    if (desktopGlobCli) pushUnique(desktopGlobCli);
+    // OpenCode Desktop 2.x staged Rune service CLI (stable / beta / canary channels)
+    for (const channel of ["rune-opencode.stable", "rune-opencode.beta", "rune-opencode.canary"]) {
+      const staged = findNewestGlobFile(pathApi.join(appData, channel, "cli"), "", ["opencode-cli.exe"]);
+      if (staged) pushUnique(staged);
+    }
+    // Legacy OpenCode Desktop locations
+    pushUnique(pathApi.join(localAppData, "Programs", "OpenCode", "resources", "bin", "opencode-cli.exe"));
+    pushUnique(pathApi.join(localAppData, "Programs", "OpenCode", "resources", "bin", "opencode.exe"));
+    pushUnique(pathApi.join(progFiles, "OpenCode", "resources", "bin", "opencode-cli.exe"));
+    pushUnique(pathApi.join(progFiles, "OpenCode", "resources", "bin", "opencode.exe"));
+  } else if (platform === "darwin") {
+    const macAppsDir = env?.LOCALMCP_MACOS_APPS_DIR || "/Applications";
+    for (const appRoot of [macAppsDir, pathApi.join(home, "Applications")]) {
+      pushUnique(pathApi.join(appRoot, "OpenCode.app", "Contents", "MacOS", "opencode-cli"));
+      pushUnique(pathApi.join(appRoot, "OpenCode.app", "Contents", "Resources", "bin", "opencode-cli"));
+      pushUnique(pathApi.join(appRoot, "OpenCode.app", "Contents", "Resources", "bin", "opencode"));
+    }
+    const appSupport = pathApi.join(home, "Library", "Application Support");
+    for (const channel of ["rune-opencode.stable", "rune-opencode.beta", "rune-opencode.canary"]) {
+      const staged = findNewestGlobFile(pathApi.join(appSupport, channel, "cli"), "", ["opencode-cli"]);
+      if (staged) pushUnique(staged);
+    }
+  } else {
+    const dataHome = env?.XDG_DATA_HOME || pathApi.join(home, ".local", "share");
+    for (const channel of ["rune-opencode.stable", "rune-opencode.beta", "rune-opencode.canary"]) {
+      const staged = findNewestGlobFile(pathApi.join(dataHome, channel, "cli"), "", ["opencode-cli"]);
+      if (staged) pushUnique(staged);
+    }
+  }
+  return list;
+}
+
 export function findBundledDoubaoCandidates({
   platform = PLATFORM,
   home = os.homedir(),
@@ -636,9 +699,20 @@ export function findBundledAppExecutable(
       ? ["/Applications/Windsurf.app/Contents/Resources/app/bin/windsurf", "/Applications/Windsurf.app"]
       : [],
     opencode: platform === "win32"
-      ? [path.join(localAppData, "Programs", "OpenCode", "OpenCode.exe")]
+      ? [
+          path.join(localAppData, "Programs", "@opencode-aidesktop", "opencode-desktop.exe"),
+          findNewestGlobFile(path.join(localAppData, "Programs"), "@opencode-ai", ["opencode-desktop.exe"]),
+          path.join(localAppData, "Programs", "OpenCode", "OpenCode.exe"),
+          path.join(progFiles, "OpenCode", "OpenCode.exe"),
+        ]
       : platform === "darwin"
-      ? ["/Applications/OpenCode.app", "/Applications/OpenCode.app/Contents/Resources/bin/opencode"]
+      ? [
+          "/Applications/OpenCode.app",
+          path.join(home, "Applications", "OpenCode.app"),
+          "/Applications/OpenCode.app/Contents/MacOS/opencode-cli",
+          "/Applications/OpenCode.app/Contents/Resources/bin/opencode-cli",
+          "/Applications/OpenCode.app/Contents/Resources/bin/opencode",
+        ]
       : [],
     gemini: platform === "win32"
       ? [

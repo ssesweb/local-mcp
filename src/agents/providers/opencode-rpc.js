@@ -1,5 +1,7 @@
 import { spawn } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
 import os from "node:os";
+import path from "node:path";
 
 import { childEnvironment } from "../../core/config.js";
 import { killProcessTree, resolveCliInvocation } from "../process-utils.js";
@@ -40,8 +42,14 @@ function extractTextFromParts(parts) {
 function summarizeSessionMessage(raw) {
   if (!raw || typeof raw !== "object") return null;
   const info = raw.info && typeof raw.info === "object" ? raw.info : raw;
-  const parts = Array.isArray(raw.parts) ? raw.parts : Array.isArray(info.parts) ? info.parts : [];
-  const role = String(info.role || "").trim().toLowerCase();
+  const parts = Array.isArray(raw.parts)
+    ? raw.parts
+    : Array.isArray(info.parts)
+      ? info.parts
+      : Array.isArray(info.content)
+        ? info.content
+        : [];
+  const role = String(info.role || info.type || "").trim().toLowerCase();
   const finish = String(info.finish || "").trim();
   const createdMs = Number(info.time?.created || info.createdAt || 0) || 0;
   const completedMs = Number(info.time?.completed || info.completedAt || 0) || 0;
@@ -103,12 +111,35 @@ function extractOpenCodeModel(model) {
   return providerID && modelID ? { providerID, modelID } : undefined;
 }
 
+export function readOpenCodeServicePassword({ homeDir = "", env = process.env } = {}) {
+  const candidates = [];
+  const xdgConfig = String(env?.XDG_CONFIG_HOME || "").trim();
+  if (xdgConfig) {
+    candidates.push(path.join(xdgConfig, "opencode", "service.json"));
+  }
+  const cleanHome = String(homeDir || "").trim();
+  if (cleanHome) {
+    candidates.push(path.join(cleanHome, ".config", "opencode", "service.json"));
+  }
+  for (const filePath of candidates) {
+    try {
+      if (!existsSync(filePath)) continue;
+      const parsed = JSON.parse(readFileSync(filePath, "utf8"));
+      const pw = String(parsed?.password || "").trim();
+      if (pw) return pw;
+    } catch {}
+  }
+  return "";
+}
+
 export function buildOpenCodeAuthHeaders(
   env = process.env,
   {
     passwordEnvKeys = ["OPENCODE_SERVER_PASSWORD"],
     usernameEnvKeys = ["OPENCODE_SERVER_USERNAME"],
     defaultUsername = "opencode",
+    homeDir = "",
+    allowServiceConfigFallback = false,
   } = {}
 ) {
   let password = "";
@@ -118,6 +149,9 @@ export function buildOpenCodeAuthHeaders(
       password = val;
       break;
     }
+  }
+  if (!password && allowServiceConfigFallback) {
+    password = readOpenCodeServicePassword({ homeDir, env });
   }
   if (!password) return {};
   let username = defaultUsername;
@@ -152,7 +186,13 @@ export function createOpenCodeRpcRuntime({
   serverServeArgs = ["serve", "--hostname", "127.0.0.1", "--port", "0"],
 } = {}) {
   const buildAuthHeaders = (targetEnv = env) =>
-    buildOpenCodeAuthHeaders(targetEnv, { passwordEnvKeys, usernameEnvKeys, defaultUsername });
+    buildOpenCodeAuthHeaders(targetEnv, {
+      passwordEnvKeys,
+      usernameEnvKeys,
+      defaultUsername,
+      homeDir,
+      allowServiceConfigFallback: engine === "opencode",
+    });
   const steerStrategyName = transport === "mimo_http" ? "mimo_prompt_async" : "opencode_prompt_async";
   const runFetch = typeof fetchImpl === "function" ? fetchImpl : fetch;
   const managedServers = new Map();
@@ -263,7 +303,32 @@ export function createOpenCodeRpcRuntime({
         },
         signal: controller.signal,
       });
-      if (!res?.ok) return { ok: false, busy: null, statusType: "" };
+      if (!res?.ok) {
+        if (res && (res.status === 400 || res.status === 404)) {
+          // OpenCode v2 exposes session details at /api/session/:sessionID instead of /session/status.
+          const sessRes = await runFetch(`${cleanUrl}/session/${encodeURIComponent(cleanSid)}${dirQuery}`, {
+            method: "GET",
+            headers: {
+              accept: "application/json",
+              ...buildAuthHeaders(env),
+              ...(cwd ? { [directoryHeader]: cwd } : {}),
+            },
+            signal: controller.signal,
+          });
+          if (sessRes?.ok) {
+            const payload = await sessRes.json().catch(() => null);
+            const sess = payload?.data && typeof payload.data === "object" ? payload.data : payload;
+            if (sess && typeof sess === "object" && sess.time && typeof sess.time === "object") {
+              const busyTs = Number(sess.time.busy || 0);
+              const idleTs = Number(sess.time.idle || 0);
+              const outcome = String(sess.outcome || "").trim();
+              const isBusy = Boolean(busyTs > 0 && busyTs > idleTs && !outcome);
+              return { ok: true, busy: isBusy, statusType: isBusy ? "busy" : "idle" };
+            }
+          }
+        }
+        return { ok: false, busy: null, statusType: "" };
+      }
       const data = await res.json().catch(() => null);
       if (!data || typeof data !== "object") return { ok: false, busy: null, statusType: "" };
       const entry = data[cleanSid];
@@ -304,6 +369,8 @@ export function createOpenCodeRpcRuntime({
       const data = await res.json().catch(() => null);
       const messages = Array.isArray(data)
         ? data
+        : Array.isArray(data?.data)
+        ? data.data
         : Array.isArray(data?.messages)
         ? data.messages
         : Array.isArray(data?.items)
@@ -501,12 +568,13 @@ export function createOpenCodeRpcRuntime({
             appendRunText(run, delta);
           }
         }
-      } else if (part.type === "tool" && part.tool) {
+      } else if (part.type === "tool" && (part.tool || part.name)) {
+        const toolName = part.tool || part.name;
         const toolStatus = String(part.state?.status || "running").toLowerCase();
         if (toolStatus === "pending" || toolStatus === "running") {
           clearRunGraceTimer(run);
         }
-        run.diskLogger?.writeChunk?.("stdout", `[tool:${part.tool}] ${part.state?.status || "running"}\n`);
+        run.diskLogger?.writeChunk?.("stdout", `[tool:${toolName}] ${part.state?.status || "running"}\n`);
       } else if (part.type === "step-finish") {
         if (isTerminalFinishReason(part.reason)) {
           scheduleCompletionGrace(run, `${label} step finished`);
@@ -911,7 +979,7 @@ export function createOpenCodeRpcRuntime({
         throw new Error(`${label} session create failed (HTTP ${createRes.status}).`);
       }
       const created = await createRes.json().catch(() => ({}));
-      sid = String(created?.id || created?.sessionID || "").trim();
+      sid = String(created?.id || created?.sessionID || created?.data?.id || created?.data?.sessionID || "").trim();
       if (!sid) {
         throw new Error(`${label} session create did not return session id.`);
       }

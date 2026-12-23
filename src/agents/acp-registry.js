@@ -10,6 +10,7 @@ import {
 } from "./availability.js";
 import { resolveEcosystemPlatformRoots, scanAgentEcosystem } from "./ecosystem-discovery.js";
 import { buildOpenCodeLocationEnv, discoverOpenCodeLocations } from "./embedded-runtimes.js";
+import { findBundledOpenCodeCandidates } from "./providers/bin-resolve.js";
 
 const PLATFORM = os.platform();
 
@@ -66,18 +67,15 @@ export const ACP_AGENT_CATALOG = Object.freeze([
     engine: "opencode",
     registryId: "opencode",
     label: "OpenCode",
-    binNames: ["opencode"],
+    binNames: ["opencode", "opencode-cli"],
     npmPackages: ["opencode-ai"],
     acpArgs: ["acp"],
     protocolVersion: ACP_PROTOCOL_VERSION,
     aliases: ["opencode-v2"],
     coreEngine: true,
     installLink: "https://opencode.ai/",
-    extraPaths({ home, platform }) {
-      return [
-        path.join(home, ".opencode", "bin", platform === "win32" ? "opencode.exe" : "opencode"),
-        ...(platform === "darwin" ? ["/Applications/OpenCode.app/Contents/Resources/bin/opencode"] : []),
-      ];
+    extraPaths({ home, env, platform }) {
+      return findBundledOpenCodeCandidates({ platform, home, env });
     },
   },
   {

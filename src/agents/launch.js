@@ -64,7 +64,7 @@ const CORE_SHORTCUT_PATTERNS = Object.freeze({
   zcode: [/^zcode$/i],
   cursor: [/^cursor$/i, /^grok\s*build$/i],
   windsurf: [/^windsurf$/i],
-  opencode: [/^opencode$/i],
+  opencode: [/^opencode(?:\s*desktop|-desktop)?$/i],
   gemini: [/^gemini$/i, /^google\s+gemini$/i],
   accio: [/^accio$/i],
   "factory-droid": [/^factory(?:\s+desktop)?$/i],
@@ -95,6 +95,11 @@ const WINDOWS_GUI_CANDIDATES = Object.freeze({
     path.win32.join(localAppData, "Programs", "Google", "Gemini", "Gemini.exe"),
     path.win32.join(progFiles, "Google", "Gemini", "Gemini.exe"),
   ],
+  opencode: (localAppData, progFiles) => [
+    path.win32.join(localAppData, "Programs", "@opencode-aidesktop", "opencode-desktop.exe"),
+    path.win32.join(localAppData, "Programs", "OpenCode", "OpenCode.exe"),
+    path.win32.join(progFiles, "OpenCode", "OpenCode.exe"),
+  ],
 });
 
 const MAC_GUI_CANDIDATES = Object.freeze({
@@ -119,7 +124,11 @@ const HEADLESS_ONLY_BASENAMES = new Set([
   "gemini",
   "gemini.cmd",
   "opencode",
+  "opencode.exe",
   "opencode.cmd",
+  "opencode-cli",
+  "opencode-cli.exe",
+  "opencode-cli.cmd",
   "pi",
   "pi.cmd",
   "dsh",

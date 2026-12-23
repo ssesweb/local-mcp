@@ -6,6 +6,7 @@ const PLATFORM = os.platform();
 
 const BIN_NAME_TO_ENGINE = Object.freeze({
   opencode: "opencode",
+  "opencode-cli": "opencode",
   claude: "claude",
   "claude-code": "claude",
   codex: "codex",
@@ -40,7 +41,7 @@ const BIN_NAME_TO_ENGINE = Object.freeze({
 });
 
 const ENGINE_SELF_APP_PATTERN = Object.freeze({
-  opencode: /^opencode(?:[\s_-].*)?$/i,
+  opencode: /^(?:@opencode-ai.*|opencode(?:[\s_-].*)?)$/i,
   claude: /^claude(?:\s+code|\s+desktop)?$/i,
   codex: /^codex(?:\s+app|\s+desktop)?$/i,
   gemini: /^gemini(?:\s+cli)?$/i,
