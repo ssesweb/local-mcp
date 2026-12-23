@@ -7344,7 +7344,7 @@ html:not(.dark) .wb-image-checker[data-img-state="loading"] {
   gap: 14px;
 }
 
-.modal-body:not(.lightbox-modal-body) > * {
+.modal-body:not(.lightbox-modal-body):not(.bot-templates-body) > * {
   flex-shrink: 0;
 }
 
@@ -20010,6 +20010,7 @@ html[data-embed-shell="desktop"] .filter-bar {
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
   margin-bottom: 12px;
+  flex: 0 0 auto;
 }
 
 .bot-create-tabs > .btn {
@@ -20083,6 +20084,7 @@ html[data-embed-shell="desktop"] .filter-bar {
   flex: 1 1 auto;
   min-height: 0;
   overflow: hidden;
+  scrollbar-gutter: auto;
   gap: 10px;
 }
 
@@ -20127,8 +20129,9 @@ html[data-embed-shell="desktop"] .filter-bar {
 .bot-tpl-split {
   display: grid;
   grid-template-columns: minmax(280px, 380px) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   gap: 12px;
-  flex: 1 1 auto;
+  flex: 1 1 0;
   min-height: 0;
   overflow: hidden;
 }
@@ -20140,6 +20143,9 @@ html[data-embed-shell="desktop"] .filter-bar {
   min-height: 0;
   height: 100%;
   overflow-y: auto;
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
   padding-right: 4px;
 }
 
@@ -20147,6 +20153,7 @@ html[data-embed-shell="desktop"] .filter-bar {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
+  flex: 0 0 auto;
   gap: 5px;
   width: 100%;
   padding: 12px 14px;
@@ -20202,8 +20209,15 @@ html[data-embed-shell="desktop"] .filter-bar {
   font-size: 13px;
   line-height: 1.55;
   overflow-y: auto;
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
   min-height: 0;
   height: 100%;
+}
+
+.bot-tpl-detail > * {
+  flex-shrink: 0;
 }
 
 .bot-tpl-detail-head {

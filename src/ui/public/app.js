@@ -33543,8 +33543,11 @@ document.addEventListener("click", async (e) => {
   }
 
   if (action === "bot-template-select") {
+    const prevScrollTop = document.querySelector("#bot-manager-modal .bot-tpl-list")?.scrollTop || 0;
     state.botTemplateSelectedId = String(actionEl.dataset.templateId || "");
     render({ skipHistorySync: true });
+    const nextList = document.querySelector("#bot-manager-modal .bot-tpl-list");
+    if (nextList && prevScrollTop > 0) nextList.scrollTop = prevScrollTop;
     return;
   }
 

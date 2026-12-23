@@ -130,6 +130,31 @@ test("THIRD_PARTY_NOTICES.md preserves Lovecast Inc. MIT attribution", () => {
   assert.ok(tplSrc.includes("Copyright (c) 2026 Lovecast Inc."));
 });
 
+test("Bot templates modal CSS allows .bot-tpl-split to shrink and .bot-tpl-list to scroll all 24 cards", () => {
+  const css = readFileSync("src/ui/public/styles.css", "utf8");
+  assert.match(
+    css,
+    /\.modal-body:not\(\.lightbox-modal-body\):not\(\.bot-templates-body\)\s*>\s*\*\s*\{[^}]*flex-shrink:\s*0/,
+    "blanket .modal-body > * flex-shrink:0 must exclude .bot-templates-body so .bot-tpl-split can shrink"
+  );
+  const splitBlock = css.match(/\.bot-tpl-split\s*\{([^}]+)\}/)?.[1] || "";
+  assert.match(splitBlock, /grid-template-rows:\s*minmax\(0,\s*1fr\)/, ".bot-tpl-split must bound grid row height");
+  assert.match(splitBlock, /flex:\s*1\s+1\s+0/, ".bot-tpl-split must use flex: 1 1 0");
+  assert.match(splitBlock, /min-height:\s*0/, ".bot-tpl-split must set min-height: 0");
+
+  const listBlock = css.match(/\.bot-tpl-list\s*\{([^}]+)\}/)?.[1] || "";
+  assert.match(listBlock, /overflow-y:\s*auto/, ".bot-tpl-list must allow vertical scroll");
+  assert.match(listBlock, /scrollbar-gutter:\s*stable/, ".bot-tpl-list must reserve scrollbar gutter");
+  assert.match(listBlock, /overscroll-behavior:\s*contain/, ".bot-tpl-list must contain scroll chaining");
+
+  const cardBlock = css.match(/\.bot-tpl-card\s*\{([^}]+)\}/)?.[1] || "";
+  assert.match(cardBlock, /flex:\s*0\s+0\s+auto|flex-shrink:\s*0/, ".bot-tpl-card must not shrink vertically inside flex column");
+
+  const appJs = readFileSync("src/ui/public/app.js", "utf8");
+  const selectBlock = appJs.match(/if \(action === "bot-template-select"\) \{([\s\S]*?)\n  \}/)?.[1] || "";
+  assert.match(selectBlock, /\.bot-tpl-list.*scrollTop/, "selecting a template must preserve .bot-tpl-list scrollTop");
+});
+
 test("All 24 Bot templates have 9-locale localization, ?lang= routing, and English fallback", async () => {
   const nonEnLocales = SUPPORTED_UI_LOCALES.filter((loc) => loc !== "en");
   for (const loc of nonEnLocales) {
