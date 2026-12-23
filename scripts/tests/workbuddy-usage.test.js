@@ -52,6 +52,13 @@ test("WorkBuddy scans parent, subagent, and CodeBuddy logs, caches files, and fl
   assert.equal(result.partialUsage.bySession.parent.requestCount, 2);
   assert.equal(result.partialUsage.requests.get("workbuddy:parent:b").totalTokens, 4);
 
+  // Unchanged torn file should be negative-cached without re-reading
+  const cachedPass = scanWorkBuddyUsage(home, {}, { cache });
+  assert.equal(cachedPass.complete, false);
+  assert.equal(cachedPass.incompleteFiles, 1);
+  assert.equal(cachedPass.scannedFiles, 0);
+  assert.equal(cachedPass.reusedFiles, 3);
+
   writeFileSync(path.join(subDir, "agent.jsonl"), line("b", "child", 4));
   result = scanWorkBuddyUsage(home, {}, { cache });
   assert.equal(result.complete, true);

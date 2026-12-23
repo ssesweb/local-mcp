@@ -1,5 +1,6 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
+import { streamStrictJsonLines } from "./io-cache.js";
 
 function count(value) {
   return Number.isSafeInteger(value) && value > 0 ? Math.min(value, 0xffffffff) : 0;
@@ -80,15 +81,16 @@ export function scanClaudeUsage(homeDir, env = {}, options = {}) {
     incompleteSet.add(filePath);
     status.incompleteFiles = incompleteSet.size;
   };
+  let walkOk = true;
   function* entries(dir) {
     let children;
     try {
       observed.set(dir, statSignature(statSync(dir)));
       children = readdirSync(dir, { withFileTypes: true });
-    } catch { status.complete = false; return; }
+    } catch { status.complete = false; walkOk = false; return; }
     for (const child of children) {
       const target = path.join(dir, child.name);
-      if (child.isSymbolicLink()) { status.complete = false; continue; }
+      if (child.isSymbolicLink()) { status.complete = false; walkOk = false; continue; }
       if (child.isDirectory()) { yield* entries(target); continue; }
       if (!child.isFile() || !child.name.endsWith(".jsonl")) continue;
       status.files++;
@@ -103,22 +105,19 @@ export function scanClaudeUsage(homeDir, env = {}, options = {}) {
           if (statSignature(after) !== signature) {
             markIncomplete(target);
             cache.delete(target);
+          } else if (cached.incomplete) {
+            markIncomplete(target);
           }
           status.reusedFiles++;
           for (const item of cached.entries) yield item;
           continue;
         }
         status.scannedFiles++;
-        const text = readFileSync(target, "utf8");
-        const after = statSync(target);
-        let fileIncomplete = statSignature(before) !== statSignature(after);
-        const lines = text.split("\n");
-        if (lines.at(-1)) { fileIncomplete = true; lines.pop(); }
-        if (fileIncomplete) markIncomplete(target);
         let sessionId = "";
         const parsed = [];
-        for (const line of lines) {
-          if (!line.trim()) continue;
+        const scan = streamStrictJsonLines(target, (lineBuf) => {
+          const line = lineBuf.toString("utf8");
+          if (!line.trim()) return;
           try {
             const event = JSON.parse(line);
             if (!sessionId && typeof event.sessionId === "string") sessionId = event.sessionId;
@@ -137,10 +136,14 @@ export function scanClaudeUsage(homeDir, env = {}, options = {}) {
               });
             }
           } catch {}
-        }
+        });
+        const after = statSync(target);
+        const changedDuringRead = statSignature(before) !== statSignature(after);
+        const fileIncomplete = !scan.ok || changedDuringRead || scan.hasTrailingFragment || scan.skippedLongLines > 0;
+        if (fileIncomplete) markIncomplete(target);
         if (cache) {
-          if (fileIncomplete) cache.delete(target);
-          else cache.set(target, { signature, entries: parsed });
+          if (changedDuringRead) cache.delete(target);
+          else cache.set(target, { signature, entries: parsed, incomplete: fileIncomplete });
         }
         for (const item of parsed) yield item;
       } catch {
@@ -163,7 +166,7 @@ export function scanClaudeUsage(homeDir, env = {}, options = {}) {
       cache?.delete(target);
     }
   }
-  if (cache && status.complete) {
+  if (cache && walkOk) {
     for (const key of cache.keys()) {
       if (!activeFiles.has(key)) cache.delete(key);
     }

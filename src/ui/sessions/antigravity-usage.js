@@ -73,6 +73,7 @@ export function scanAntigravityUsage(homeDir, fileCache = new Map(), env = proce
         const fingerprint = `${before.mtimeMs}:${before.size}`;
         let cached = fileCache.get(file);
         if (!cached || cached.fingerprint !== fingerprint) {
+          scannedFiles++;
           const steps = new Map();
           let invalidLines = 0;
           const read = streamJsonLines(file, (line) => {
@@ -86,16 +87,25 @@ export function scanAntigravityUsage(homeDir, fileCache = new Map(), env = proce
             }
           });
           const after = statSync(file);
-          if ((before.size && !read.mtimeMs) || read.skippedLongLines || invalidLines ||
-              after.mtimeMs !== before.mtimeMs || after.size !== before.size) {
+          const changedDuringRead = after.mtimeMs !== before.mtimeMs || after.size !== before.size;
+          const deterministicError = Boolean((before.size && !read.mtimeMs) || read.skippedLongLines || invalidLines);
+          if (changedDuringRead || deterministicError) {
+            if (!changedDuringRead) {
+              fileCache.set(file, { fingerprint, steps: null, error: true });
+            } else {
+              fileCache.delete(file);
+            }
             errors.push(file);
             continue;
           }
-          cached = { fingerprint, steps };
+          cached = { fingerprint, steps, error: false };
           fileCache.set(file, cached);
-          scannedFiles++;
         } else {
           reusedFiles++;
+          if (cached.error) {
+            errors.push(file);
+            continue;
+          }
         }
         for (const [step, usage] of cached.steps) {
           const key = `${id}:${step}`;

@@ -137,6 +137,103 @@ export function streamBufferLines(buf, onLine, { maxLineBytes = 4 * 1024 * 1024 
   }
 }
 
+/**
+ * 严格逐行扫描纯文本 JSONL 文件（O(1) 常量内存，不分配整文件字符串/行数组）。
+ * 仅派发以 `\n` 完整结尾的行；末尾存在未换行残片时通过 hasTrailingFragment=true 告知调用方。
+ */
+export function streamStrictJsonLines(filePath, onLine, { chunkSize = 262144, maxLineBytes = 16 * 1024 * 1024 } = {}) {
+  let fd = -1;
+  try {
+    fd = openSync(filePath, "r");
+    const st = fstatSync(fd);
+    if (st.size <= 0) {
+      return { ok: true, mtimeMs: st.mtimeMs, size: 0, hasTrailingFragment: false, skippedLongLines: 0 };
+    }
+    const buf = Buffer.allocUnsafe(chunkSize);
+    let carry = Buffer.alloc(0);
+    let skippingLongLine = false;
+    let skippedLongLines = 0;
+    while (true) {
+      const bytesRead = readSync(fd, buf, 0, chunkSize, null);
+      if (bytesRead <= 0) break;
+      const chunk = carry.length > 0 ? Buffer.concat([carry, buf.subarray(0, bytesRead)]) : buf.subarray(0, bytesRead);
+      let start = 0;
+      if (skippingLongLine) {
+        const nl = chunk.indexOf(10, 0);
+        if (nl === -1) {
+          carry = Buffer.alloc(0);
+          continue;
+        }
+        start = nl + 1;
+        skippingLongLine = false;
+      }
+      while (true) {
+        const nl = chunk.indexOf(10, start);
+        if (nl === -1) break;
+        const end = nl > start && chunk[nl - 1] === 13 ? nl - 1 : nl;
+        const len = end - start;
+        if (len > 0 && len <= maxLineBytes) {
+          onLine(chunk.subarray(start, end));
+        } else if (len > maxLineBytes) {
+          skippedLongLines += 1;
+        }
+        start = nl + 1;
+      }
+      if (start < chunk.length) {
+        if (chunk.length - start <= maxLineBytes) {
+          carry = Buffer.from(chunk.subarray(start));
+        } else {
+          carry = Buffer.alloc(0);
+          skippingLongLine = true;
+          skippedLongLines += 1;
+        }
+      } else {
+        carry = Buffer.alloc(0);
+      }
+    }
+    return {
+      ok: true,
+      mtimeMs: st.mtimeMs,
+      size: st.size,
+      hasTrailingFragment: skippingLongLine || carry.length > 0,
+      skippedLongLines,
+    };
+  } catch (err) {
+    return { ok: false, error: err, mtimeMs: 0, size: 0, hasTrailingFragment: false, skippedLongLines: 0 };
+  } finally {
+    if (fd >= 0) {
+      try { closeSync(fd); } catch {}
+    }
+  }
+}
+
+/**
+ * 严格逐行遍历已解压 Buffer（避免 .toString("utf8").split("\n") 峰值内存翻倍）。
+ * 仅派发以 `\n` 完整结尾的行；末尾存在未换行残片时返回 hasTrailingFragment=true。
+ */
+export function forEachBufferLineStrict(buf, onLine, { maxLineBytes = 16 * 1024 * 1024 } = {}) {
+  if (!Buffer.isBuffer(buf) || buf.length === 0) {
+    return { hasTrailingFragment: false, skippedLongLines: 0 };
+  }
+  let start = 0;
+  let skippedLongLines = 0;
+  while (start < buf.length) {
+    const nl = buf.indexOf(10, start);
+    if (nl === -1) {
+      return { hasTrailingFragment: true, skippedLongLines };
+    }
+    const end = nl > start && buf[nl - 1] === 13 ? nl - 1 : nl;
+    const len = end - start;
+    if (len > 0 && len <= maxLineBytes) {
+      onLine(buf.subarray(start, end));
+    } else if (len > maxLineBytes) {
+      skippedLongLines += 1;
+    }
+    start = nl + 1;
+  }
+  return { hasTrailingFragment: false, skippedLongLines };
+}
+
 export function readJsonLinesWindow(filePath, { headBytes = 32768, tailBytes = 98304 } = {}) {
   let st;
   try {

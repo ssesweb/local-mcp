@@ -67,6 +67,13 @@ test("Gemini full scan exceeds 500 sessions, flags corrupt JSON, and caches unch
   assert.equal(result.complete, false);
   assert.equal(result.incompleteFiles, 1);
   assert.equal(result.totalTokens, null);
+
+  // Unchanged corrupt JSON should be negative-cached on subsequent scans
+  const cachedBroken = scanGeminiUsage(home, {}, { cache });
+  assert.equal(cachedBroken.complete, false);
+  assert.equal(cachedBroken.incompleteFiles, 1);
+  assert.equal(cachedBroken.scannedFiles, 0);
+  assert.equal(cachedBroken.reusedFiles, 502);
 });
 
 test("Gemini observer publishes complete scan and uiDb rejects legacy unversioned totals", async (t) => {

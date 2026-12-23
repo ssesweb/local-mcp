@@ -145,6 +145,7 @@ export function createCodexUsageAccumulator({ continuation = false, baseline = n
 
   return {
     process,
+    skipLine: () => { lineOffset++; },
     getEvents: () => events.map((event) => ({ ...event })),
     getTokenEvents: () => tokenEvents.map((event) => ({ ...event })),
     getMetadata: () => metadata && { ...metadata },

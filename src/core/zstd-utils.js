@@ -1,3 +1,4 @@
+import { createReadStream } from "node:fs";
 import zlib from "node:zlib";
 
 // RFC 8878 标准帧魔数与可跳过帧魔数区间
@@ -151,9 +152,17 @@ function decompressFramesSequentially(buf, frames, maxOutputLength) {
   return total === 0 ? Buffer.alloc(0) : Buffer.concat(chunks, total);
 }
 
+export function isZstdMaxOutputError(err) {
+  if (!err) return false;
+  if (err.code === "ERR_BUFFER_TOO_LARGE" || err.code === "ERR_ZSTD_MAX_OUTPUT") return true;
+  const msg = String(err.message || "");
+  return /maxOutputLength|maxOutputBytes|output.*exceeded/i.test(msg);
+}
+
 /**
  * 完整同步解压单帧或多帧拼接的 Zstandard 缓冲区。
  * - 优先在支持多帧的 Node 版本上走单次原生解压，失败时回退逐帧拆分抢救完整前缀帧；
+ * - 若因超出 maxOutputLength 失败则直接抛出，避免重复拆分并二次解压同一缓冲区；
  * - 在存在多帧截断缺陷的 Node 版本上直接按 RFC 8878 边界逐帧解压并严格校验总输出上限。
  */
 export function decompressZstdSync(buf, { maxOutputLength = 128 * 1024 * 1024 } = {}) {
@@ -167,6 +176,7 @@ export function decompressZstdSync(buf, { maxOutputLength = 128 * 1024 * 1024 } 
     try {
       return zlib.zstdDecompressSync(input, { maxOutputLength });
     } catch (err) {
+      if (isZstdMaxOutputError(err)) throw err;
       // 并发追加写入导致末尾半帧截断时，尝试抢救前面已完整落盘的帧
       let frames = [];
       try {
@@ -193,4 +203,101 @@ export function decompressZstdSync(buf, { maxOutputLength = 128 * 1024 * 1024 } 
     return zlib.zstdDecompressSync(input, { maxOutputLength });
   }
   return decompressFramesSequentially(input, frames, maxOutputLength);
+}
+
+/**
+ * 以 O(1) 常量内存流式解压 Zstandard JSONL 文件并逐行回调（不触发整文件 readFileSync 或 512 MiB V8 字符串上限）。
+ * 仅向 onLine 派发以 `\n` 完整终止的行；若 EOF 存在未换行残留，通过 hasTrailingFragment=true 返回给调用方。
+ */
+export function streamZstdLines(
+  filePath,
+  onLine,
+  { chunkSize = 256 * 1024, maxLineBytes = 16 * 1024 * 1024, maxOutputBytes = 512 * 1024 * 1024 } = {}
+) {
+  if (typeof zlib.createZstdDecompress !== "function") {
+    return Promise.reject(new Error("zlib.createZstdDecompress is not available in this Node.js runtime"));
+  }
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let totalBytes = 0;
+    let lines = 0;
+    let skippedLongLines = 0;
+    let skippingLongLine = false;
+    let carry = Buffer.alloc(0);
+
+    const rs = createReadStream(filePath, { highWaterMark: chunkSize });
+    const zs = zlib.createZstdDecompress({ chunkSize });
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      rs.destroy();
+      zs.destroy();
+      reject(err);
+    };
+
+    rs.on("error", fail);
+    zs.on("error", fail);
+    zs.on("data", (buf) => {
+      if (settled) return;
+      totalBytes += buf.length;
+      if (maxOutputBytes > 0 && totalBytes > maxOutputBytes) {
+        const err = new Error(`Zstd decompressed output exceeded maxOutputBytes (${maxOutputBytes})`);
+        err.code = "ERR_ZSTD_MAX_OUTPUT";
+        fail(err);
+        return;
+      }
+      const chunk = carry.length > 0 ? Buffer.concat([carry, buf]) : buf;
+      let start = 0;
+      if (skippingLongLine) {
+        const nl = chunk.indexOf(10, 0);
+        if (nl === -1) {
+          carry = Buffer.alloc(0);
+          return;
+        }
+        start = nl + 1;
+        skippingLongLine = false;
+      }
+      while (true) {
+        const nl = chunk.indexOf(10, start);
+        if (nl === -1) break;
+        const end = nl > start && chunk[nl - 1] === 13 ? nl - 1 : nl;
+        const len = end - start;
+        if (len > 0 && len <= maxLineBytes) {
+          try {
+            onLine(chunk.subarray(start, end));
+            lines += 1;
+          } catch (err) {
+            fail(err);
+            return;
+          }
+        } else if (len > maxLineBytes) {
+          skippedLongLines += 1;
+        }
+        start = nl + 1;
+      }
+      if (start < chunk.length) {
+        if (chunk.length - start <= maxLineBytes) {
+          carry = Buffer.from(chunk.subarray(start));
+        } else {
+          carry = Buffer.alloc(0);
+          skippingLongLine = true;
+          skippedLongLines += 1;
+        }
+      } else {
+        carry = Buffer.alloc(0);
+      }
+    });
+    zs.on("end", () => {
+      if (settled) return;
+      settled = true;
+      resolve({
+        totalBytes,
+        lines,
+        hasTrailingFragment: skippingLongLine || carry.length > 0,
+        skippedLongLines,
+      });
+    });
+    rs.pipe(zs);
+  });
 }

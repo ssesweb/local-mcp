@@ -6,6 +6,7 @@ export function createUsageObserver({
   onUpdate = () => {},
   refreshIntervalMs = 60_000,
   retryIntervalMs = 5_000,
+  maxAutoRetries = 4,
   isResultValid = (result) => Boolean(result?.available && result.complete),
   shouldRetry = (result) => Boolean(result?.available && (result.incompleteFiles > 0 || (result.files > 0 && result.hasUsage !== false))),
 } = {}) {
@@ -16,23 +17,26 @@ export function createUsageObserver({
   let lastRequested = 0;
   let retryTimer = null;
   let failures = 0;
+  let autoRetryScan = false;
+  const maxRetries = Math.max(0, Number.isFinite(Number(maxAutoRetries)) ? Math.floor(Number(maxAutoRetries)) : 4);
 
   function retry() {
-    if (closed || retryTimer) return;
+    if (closed || retryTimer || failures >= maxRetries) return;
     const delay = Math.min(60_000, Math.max(1, Number(retryIntervalMs) || 5000) * (2 ** Math.min(failures, 4)));
     failures += 1;
     retryTimer = setTimeout(() => {
       retryTimer = null;
       lastRequested = 0;
-      getSnapshot();
+      requestScan(true);
     }, delay);
     retryTimer.unref();
   }
 
-  function getSnapshot() {
+  function requestScan(fromRetry = false) {
     if (closed) return null;
     if (!pending && Date.now() - lastRequested >= refreshIntervalMs) {
       lastRequested = Date.now();
+      autoRetryScan = fromRetry;
       try {
         if (!worker) {
           worker = new Worker(workerUrl, { workerData });
@@ -40,13 +44,21 @@ export function createUsageObserver({
           worker.on("message", (result) => {
             if (closed) return;
             pending = false;
+            const wasAutoRetry = autoRetryScan;
+            autoRetryScan = false;
             snapshot = isResultValid(result) ? result : null;
-            if (snapshot) failures = 0;
-            else if (shouldRetry(result)) retry();
+            if (snapshot) {
+              failures = 0;
+            } else if (shouldRetry(result)) {
+              const noFilesChanged = wasAutoRetry && Number(result?.scannedFiles) === 0;
+              if (!wasAutoRetry && Number(result?.scannedFiles) > 0) failures = 0;
+              if (!noFilesChanged) retry();
+            }
             onUpdate(snapshot);
           });
           worker.on("error", () => {
             pending = false;
+            autoRetryScan = false;
             snapshot = null;
             worker = null;
             if (!closed) {
@@ -56,6 +68,7 @@ export function createUsageObserver({
           });
           worker.on("exit", () => {
             pending = false;
+            autoRetryScan = false;
             worker = null;
             if (!closed && !retryTimer) {
               snapshot = null;
@@ -68,11 +81,16 @@ export function createUsageObserver({
         worker.postMessage("scan");
       } catch {
         pending = false;
+        autoRetryScan = false;
         snapshot = null;
         retry();
       }
     }
     return snapshot;
+  }
+
+  function getSnapshot() {
+    return requestScan(false);
   }
 
   function close() {

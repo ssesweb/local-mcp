@@ -4,7 +4,8 @@ import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { zstdCompressSync } from "node:zlib";
-import { collectDshUsage, mergeDshUsageSummary, scanDshUsage } from "../../src/ui/sessions/dsh-usage.js";
+import { collectDshUsage, mergeDshUsageSummary, scanDshUsage, scanDshUsageAsync } from "../../src/ui/sessions/dsh-usage.js";
+import { decompressZstdSync, isZstdMaxOutputError } from "../../src/core/zstd-utils.js";
 import { createDshUsageObserver } from "../../src/ui/sessions/dsh-usage-observer.js";
 import { removeUsageFixture } from "./helpers/usage-fixture.mjs";
 import { openUiDb } from "../../src/ui/ui-db.js";
@@ -150,4 +151,42 @@ test("DSH logs without usage remain unknown rather than zero", (t) => {
   assert.equal(result.complete, false);
   assert.equal(result.hasUsage, false);
   assert.equal(result.totalTokens, null);
+});
+
+test("DSH negative-caches unchanged broken files, streams async zstd, and avoids double decompression on maxOutputLength", async (t) => {
+  const home = mkdtempSync(path.join(os.tmpdir(), "dsh-negcache-"));
+  t.after(() => removeUsageFixture(home, ["dsh-negcache-"]));
+  const dir = path.join(home, ".dsh", "sessions", "project", "s1");
+  mkdirSync(dir, { recursive: true });
+  const line = (id, value) => `${JSON.stringify({ type: "assistant/message", time: 3, data: { message: { id }, usage: { inputTokens: value } } })}\n`;
+  const zstdFile = path.join(dir, "session.v4.jsonl.zstd");
+  const zstdBuf = Buffer.concat([zstdCompressSync(Buffer.from(line("a", 5))), zstdCompressSync(Buffer.from(line("b", 7)))]);
+  writeFileSync(zstdFile, zstdBuf);
+
+  assert.throws(
+    () => decompressZstdSync(zstdBuf, { maxOutputLength: 16 }),
+    (err) => isZstdMaxOutputError(err)
+  );
+
+  // Sync scan caches deterministic oversized failure on unchanged file
+  const syncCache = new Map();
+  const s1 = scanDshUsage(home, {}, { cache: syncCache, maxSyncZstdBytes: 8 });
+  assert.equal(s1.complete, false);
+  assert.equal(s1.scannedFiles, 1);
+  assert.equal(s1.reusedFiles, 0);
+  const s2 = scanDshUsage(home, {}, { cache: syncCache, maxSyncZstdBytes: 8 });
+  assert.equal(s2.complete, false);
+  assert.equal(s2.scannedFiles, 0);
+  assert.equal(s2.reusedFiles, 1);
+
+  // Async streaming scan succeeds cleanly
+  const asyncCache = new Map();
+  const a1 = await scanDshUsageAsync(home, {}, { cache: asyncCache });
+  assert.equal(a1.complete, true);
+  assert.equal(a1.totalTokens, 12);
+  assert.equal(a1.scannedFiles, 1);
+  const a2 = await scanDshUsageAsync(home, {}, { cache: asyncCache });
+  assert.equal(a2.complete, true);
+  assert.equal(a2.scannedFiles, 0);
+  assert.equal(a2.reusedFiles, 1);
 });

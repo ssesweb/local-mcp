@@ -1,7 +1,8 @@
+import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
 import { matchCodexReplayPrefix, mergeCodexParentSegments } from "./codex-usage-accumulator.js";
 import { discoverCodexUsageFiles } from "./codex-usage-discovery.js";
-import { readCodexUsageFile } from "./codex-usage-reader.js";
+import { readCodexUsageFile, readCodexUsageFileAsync } from "./codex-usage-reader.js";
 
 const CONT_RE = /[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.jsonl(?:\.zst)?$/i;
 const FILE_UUID_RE = /([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.jsonl(?:\.zst)?$/i;
@@ -38,14 +39,60 @@ function summarizeSessionEvents(events) {
   return summary;
 }
 
-export function scanCodexUsage(homeDir, env = {}, options = {}) {
-  const discovered = discoverCodexUsageFiles(homeDir, env);
-  const cache = options.cache instanceof Map ? options.cache : null;
+function computeContentDigest(events, tokenEvents) {
+  return createHash("sha256").update(JSON.stringify([events, tokenEvents])).digest("hex");
+}
+
+function compactParsedForCache(parsed) {
+  if (!parsed || typeof parsed !== "object") return parsed;
+  if (parsed.complete) {
+    const summary = parsed.events.length > 0 ? summarizeSessionEvents(parsed.events) : null;
+    const contentDigest = computeContentDigest(parsed.events, parsed.tokenEvents);
+    return {
+      complete: true,
+      reason: "",
+      fileSignature: parsed.fileSignature,
+      metadata: parsed.metadata,
+      summary,
+      contentDigest,
+      tokenEvents: parsed.tokenEvents,
+    };
+  }
+  if (parsed.reason === "provenance_required") {
+    return {
+      complete: false,
+      reason: parsed.reason,
+      fileSignature: parsed.fileSignature,
+      metadata: parsed.metadata,
+      contentDigest: computeContentDigest(parsed.events, parsed.tokenEvents),
+      events: parsed.events,
+      tokenEvents: parsed.tokenEvents,
+    };
+  }
+  // Deterministic failure for an unchanged file: cache compact negative entry to prevent rescan loops.
+  return {
+    complete: false,
+    reason: parsed.reason || "unresolved",
+    fileSignature: parsed.fileSignature,
+    metadata: null,
+    events: [],
+    tokenEvents: [],
+  };
+}
+
+function aggregateCodexScan(discovered, entries, cache) {
   const activeFiles = new Set(discovered.files);
   const groups = new Map();
   const pendingProvenance = new Map();
   const unresolved = Object.create(null);
-  const counts = { files: discovered.files.length, acceptedFiles: 0, deferredFiles: 0, incompleteFiles: 0 };
+  const counts = {
+    files: discovered.files.length,
+    acceptedFiles: 0,
+    deferredFiles: 0,
+    incompleteFiles: 0,
+    scannedFiles: entries.scannedFiles,
+    reusedFiles: entries.reusedFiles,
+  };
   const totals = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0, totalTokens: 0, requestCount: 0, inputTokenSemantics: 2 };
   const bySession = Object.create(null);
   let complete = discovered.available && discovered.complete;
@@ -57,24 +104,7 @@ export function scanCodexUsage(homeDir, env = {}, options = {}) {
     unresolved[reason] = (unresolved[reason] || 0) + count;
   }
 
-  for (const file of discovered.files) {
-    const name = file.split(/[\\/]/).at(-1);
-    const continuation = CONT_RE.test(name);
-    const currentSig = statSignature(file);
-    let parsed = null;
-    if (cache && currentSig) {
-      const hit = cache.get(file);
-      if (hit && hit.signature === currentSig && hit.continuation === continuation) {
-        parsed = hit.parsed;
-      }
-    }
-    if (!parsed) {
-      parsed = readCodexUsageFile(file, { continuation, baselineRequired: continuation });
-      if (cache && parsed.fileSignature && parsed.reason !== "file_changed_during_scan" && (parsed.complete || parsed.reason === "provenance_required")) {
-        cache.set(file, { signature: parsed.fileSignature, continuation, parsed });
-      }
-    }
-
+  for (const { file, name, continuation, parsed } of entries.items) {
     const filenameId = name.match(FILE_UUID_RE)?.[1]?.toLowerCase() || "";
     const metaId = parsed.metadata?.id?.toLowerCase() || "";
 
@@ -101,13 +131,12 @@ export function scanCodexUsage(homeDir, env = {}, options = {}) {
   const resolvedThreads = new Map();
   for (const [id, group] of groups.entries()) {
     const first = group[0].parsed;
-    const signature = JSON.stringify([first.events, first.tokenEvents]);
-    if (group.some((item) => JSON.stringify([item.parsed.events, item.parsed.tokenEvents]) !== signature)) {
+    const signature = first.contentDigest || computeContentDigest(first.events, first.tokenEvents);
+    if (group.some((item) => (item.parsed.contentDigest || computeContentDigest(item.parsed.events, item.parsed.tokenEvents)) !== signature)) {
       defer("conflicting_session_copies", group.length);
       continue;
     }
     resolvedThreads.set(id, {
-      events: first.events,
       candidates: group.map((item) => ({
         filename: item.name,
         rolloutId: id,
@@ -116,12 +145,15 @@ export function scanCodexUsage(homeDir, env = {}, options = {}) {
       })),
     });
     counts.acceptedFiles += group.length;
-    if (first.events.length > 0) {
-      bySession[id] = summarizeSessionEvents(first.events);
+    const summary = first.summary !== undefined
+      ? first.summary
+      : (first.events.length > 0 ? summarizeSessionEvents(first.events) : null);
+    if (summary) {
+      bySession[id] = { ...summary };
       for (const field of ["inputTokens", "outputTokens", "cacheReadTokens", "cacheCreationTokens", "totalTokens"]) {
-        totals[field] += bySession[id][field];
+        totals[field] += summary[field];
       }
-      totals.requestCount += bySession[id].requestCount;
+      totals.requestCount += summary.requestCount;
     }
   }
 
@@ -132,8 +164,8 @@ export function scanCodexUsage(homeDir, env = {}, options = {}) {
     for (const [id, items] of [...pendingProvenance.entries()]) {
       if (items.some((item) => item.continuation)) continue;
       const first = items[0].parsed;
-      const signature = JSON.stringify([first.events, first.tokenEvents]);
-      if (items.some((item) => JSON.stringify([item.parsed.events, item.parsed.tokenEvents]) !== signature)) {
+      const signature = first.contentDigest || computeContentDigest(first.events, first.tokenEvents);
+      if (items.some((item) => (item.parsed.contentDigest || computeContentDigest(item.parsed.events, item.parsed.tokenEvents)) !== signature)) {
         pendingProvenance.delete(id);
         defer("conflicting_session_copies", items.length);
         continue;
@@ -145,7 +177,6 @@ export function scanCodexUsage(homeDir, env = {}, options = {}) {
         const parentResolved = resolvedThreads.get(meta.parentId.toLowerCase());
         if (!parentResolved) continue;
         if (!meta.forkParentId && meta.isSubagent) {
-          // Pure spawned subagent without fork replay: verify fork timestamp if present or keep provenance check
           const hasTimestamp = Number.isFinite(Date.parse(meta.timestamp || ""));
           if (!hasTimestamp) continue;
           const mergedParent = mergeCodexParentSegments(parentResolved.candidates, meta.timestamp);
@@ -172,7 +203,6 @@ export function scanCodexUsage(homeDir, env = {}, options = {}) {
       pendingProvenance.delete(id);
       progress = true;
       resolvedThreads.set(id, {
-        events: acceptedEvents,
         candidates: items.map((item) => ({
           filename: item.name,
           rolloutId: id,
@@ -195,7 +225,7 @@ export function scanCodexUsage(homeDir, env = {}, options = {}) {
     defer("provenance_required", items.length);
   }
 
-  if (cache && complete) {
+  if (cache && discovered.complete) {
     for (const key of cache.keys()) {
       if (!activeFiles.has(key)) cache.delete(key);
     }
@@ -211,4 +241,70 @@ export function scanCodexUsage(homeDir, env = {}, options = {}) {
   return complete
     ? { ...usage, ...counts, unresolved, available: discovered.available, complete, hasUsage }
     : { totalTokens: null, partialUsage: usage, ...counts, unresolved, available: discovered.available, complete, hasUsage };
+}
+
+export function scanCodexUsage(homeDir, env = {}, options = {}) {
+  const discovered = discoverCodexUsageFiles(homeDir, env);
+  const cache = options.cache instanceof Map ? options.cache : null;
+  const items = [];
+  let scannedFiles = 0;
+  let reusedFiles = 0;
+
+  for (const file of discovered.files) {
+    const name = file.split(/[\\/]/).at(-1);
+    const continuation = CONT_RE.test(name);
+    const currentSig = statSignature(file);
+    let parsed = null;
+    if (cache && currentSig) {
+      const hit = cache.get(file);
+      if (hit && hit.signature === currentSig && hit.continuation === continuation) {
+        parsed = hit.parsed;
+        reusedFiles += 1;
+      }
+    }
+    if (!parsed) {
+      scannedFiles += 1;
+      const rawParsed = readCodexUsageFile(file, { ...options, continuation, baselineRequired: continuation });
+      parsed = compactParsedForCache(rawParsed);
+      if (cache && parsed.fileSignature && parsed.reason !== "file_changed_during_scan") {
+        cache.set(file, { signature: parsed.fileSignature, continuation, parsed });
+      }
+    }
+    items.push({ file, name, continuation, parsed });
+  }
+
+  return aggregateCodexScan(discovered, { items, scannedFiles, reusedFiles }, cache);
+}
+
+export async function scanCodexUsageAsync(homeDir, env = {}, options = {}) {
+  const discovered = discoverCodexUsageFiles(homeDir, env);
+  const cache = options.cache instanceof Map ? options.cache : null;
+  const items = [];
+  let scannedFiles = 0;
+  let reusedFiles = 0;
+
+  for (const file of discovered.files) {
+    const name = file.split(/[\\/]/).at(-1);
+    const continuation = CONT_RE.test(name);
+    const currentSig = statSignature(file);
+    let parsed = null;
+    if (cache && currentSig) {
+      const hit = cache.get(file);
+      if (hit && hit.signature === currentSig && hit.continuation === continuation) {
+        parsed = hit.parsed;
+        reusedFiles += 1;
+      }
+    }
+    if (!parsed) {
+      scannedFiles += 1;
+      const rawParsed = await readCodexUsageFileAsync(file, { ...options, continuation, baselineRequired: continuation });
+      parsed = compactParsedForCache(rawParsed);
+      if (cache && parsed.fileSignature && parsed.reason !== "file_changed_during_scan") {
+        cache.set(file, { signature: parsed.fileSignature, continuation, parsed });
+      }
+    }
+    items.push({ file, name, continuation, parsed });
+  }
+
+  return aggregateCodexScan(discovered, { items, scannedFiles, reusedFiles }, cache);
 }

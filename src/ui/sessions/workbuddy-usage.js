@@ -1,5 +1,6 @@
-import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
+import { streamStrictJsonLines } from "./io-cache.js";
 
 function count(value) {
   return Number.isSafeInteger(value) && value > 0 ? value : 0;
@@ -91,6 +92,7 @@ export function scanWorkBuddyUsage(homeDir, env = {}, options = {}) {
     incompleteSet.add(filePath);
     status.incompleteFiles = incompleteSet.size;
   };
+  let walkOk = true;
   function* entries() {
     if (!status.available) return;
     for (const root of roots) {
@@ -98,21 +100,21 @@ export function scanWorkBuddyUsage(homeDir, env = {}, options = {}) {
       try {
         observed.set(root, statSignature(statSync(root)));
         for (const project of readdirSync(root, { withFileTypes: true })) {
-          if (project.isSymbolicLink()) { status.complete = false; continue; }
+          if (project.isSymbolicLink()) { status.complete = false; walkOk = false; continue; }
           if (!project.isDirectory()) continue;
           const projectDir = path.join(root, project.name);
           observed.set(projectDir, statSignature(statSync(projectDir)));
           const files = [];
           for (const entry of readdirSync(projectDir, { withFileTypes: true })) {
-            if (entry.isSymbolicLink()) { status.complete = false; continue; }
+            if (entry.isSymbolicLink()) { status.complete = false; walkOk = false; continue; }
             if (entry.isFile() && entry.name.endsWith(".jsonl")) files.push({ filePath: path.join(projectDir, entry.name) });
             if (entry.isDirectory()) {
               const subDir = path.join(projectDir, entry.name, "subagents");
               if (existsSync(subDir)) {
-                if (lstatSync(subDir).isSymbolicLink()) { status.complete = false; continue; }
+                if (lstatSync(subDir).isSymbolicLink()) { status.complete = false; walkOk = false; continue; }
                 observed.set(subDir, statSignature(statSync(subDir)));
                 for (const sub of readdirSync(subDir, { withFileTypes: true })) {
-                  if (sub.isSymbolicLink()) { status.complete = false; continue; }
+                  if (sub.isSymbolicLink()) { status.complete = false; walkOk = false; continue; }
                   if (sub.isFile() && sub.name.endsWith(".jsonl")) files.push({ filePath: path.join(subDir, sub.name), parentSessionId: entry.name });
                 }
               }
@@ -131,21 +133,18 @@ export function scanWorkBuddyUsage(homeDir, env = {}, options = {}) {
                 if (statSignature(after) !== signature) {
                   markIncomplete(file.filePath);
                   cache.delete(file.filePath);
+                } else if (cached.incomplete) {
+                  markIncomplete(file.filePath);
                 }
                 status.reusedFiles++;
                 for (const event of cached.events) yield { parentSessionId: file.parentSessionId, event };
                 continue;
               }
               status.scannedFiles++;
-              const text = readFileSync(file.filePath, "utf8");
-              const after = statSync(file.filePath);
-              let fileIncomplete = statSignature(before) !== statSignature(after);
-              const lines = text.split("\n");
-              if (lines.at(-1)) { fileIncomplete = true; lines.pop(); }
-              if (fileIncomplete) markIncomplete(file.filePath);
               const parsed = [];
-              for (const line of lines) {
-                if (!line.trim()) continue;
+              const scan = streamStrictJsonLines(file.filePath, (lineBuf) => {
+                const line = lineBuf.toString("utf8");
+                if (!line.trim()) return;
                 try {
                   const event = JSON.parse(line);
                   if (event && event.role !== "user" && typeof event.id === "string" && Number.isSafeInteger(event.timestamp) && event.providerData) {
@@ -159,10 +158,14 @@ export function scanWorkBuddyUsage(homeDir, env = {}, options = {}) {
                     });
                   }
                 } catch {}
-              }
+              });
+              const after = statSync(file.filePath);
+              const changedDuringRead = statSignature(before) !== statSignature(after);
+              const fileIncomplete = !scan.ok || changedDuringRead || scan.hasTrailingFragment || scan.skippedLongLines > 0;
+              if (fileIncomplete) markIncomplete(file.filePath);
               if (cache) {
-                if (fileIncomplete) cache.delete(file.filePath);
-                else cache.set(file.filePath, { signature, events: parsed });
+                if (changedDuringRead) cache.delete(file.filePath);
+                else cache.set(file.filePath, { signature, events: parsed, incomplete: fileIncomplete });
               }
               for (const event of parsed) yield { parentSessionId: file.parentSessionId, event };
             } catch {
@@ -171,7 +174,7 @@ export function scanWorkBuddyUsage(homeDir, env = {}, options = {}) {
             }
           }
         }
-      } catch { status.complete = false; }
+      } catch { status.complete = false; walkOk = false; }
     }
   }
   const usage = collectWorkBuddyUsage(entries(), options);
@@ -188,7 +191,7 @@ export function scanWorkBuddyUsage(homeDir, env = {}, options = {}) {
       cache?.delete(target);
     }
   }
-  if (cache && status.complete) {
+  if (cache && walkOk) {
     for (const key of cache.keys()) {
       if (!activeFiles.has(key)) cache.delete(key);
     }

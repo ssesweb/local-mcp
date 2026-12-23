@@ -206,3 +206,34 @@ test("quota invalidation does not cache an older in-flight snapshot", async (t) 
   await first;
   assert.equal(service.getCachedOverview().engines.find((item) => item.engine === "antigravity").usageSummary.totalTokensObserved, 200);
 });
+
+test("Antigravity negative-caches unchanged broken transcripts and bounds retries", async (t) => {
+  const home = mkdtempSync(path.join(os.tmpdir(), "localmcp-agy-negcache-"));
+  const file = path.join(home, ".gemini", "antigravity", "brain", "session-1", ".system_generated", "logs", "transcript_full.jsonl");
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(file, "{\n");
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+
+  const cache = new Map();
+  const pass1 = scanAntigravityUsage(home, cache);
+  assert.equal(pass1.complete, false);
+  assert.equal(pass1.scannedFiles, 1);
+  assert.equal(pass1.reusedFiles, 0);
+
+  const pass2 = scanAntigravityUsage(home, cache);
+  assert.equal(pass2.complete, false);
+  assert.equal(pass2.scannedFiles, 0);
+  assert.equal(pass2.reusedFiles, 1);
+
+  let updates = 0;
+  const observer = createAntigravityUsageObserver({
+    homeDir: home,
+    env: {},
+    retryIntervalMs: 15,
+    onUpdate: () => { updates += 1; },
+  });
+  t.after(async () => { await observer.close(); });
+  observer.getSnapshot();
+  await new Promise((r) => setTimeout(r, 350));
+  assert.ok(updates >= 1 && updates <= 3, `expected bounded retries on static broken transcript, got ${updates}`);
+});

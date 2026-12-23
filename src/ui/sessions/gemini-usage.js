@@ -76,17 +76,19 @@ export function scanGeminiUsage(homeDir, env = {}, options = {}) {
     status.incompleteFiles = incompleteSet.size;
   };
 
+  const maxJsonBytes = Number(options.maxJsonBytes) > 0 ? Number(options.maxJsonBytes) : 128 * 1024 * 1024;
+  let walkOk = true;
   if (status.available) {
     try {
       observed.set(tmpRoot, statSignature(statSync(tmpRoot)));
       for (const sub of readdirSync(tmpRoot, { withFileTypes: true })) {
-        if (sub.isSymbolicLink()) { status.complete = false; continue; }
+        if (sub.isSymbolicLink()) { status.complete = false; walkOk = false; continue; }
         if (!sub.isDirectory()) continue;
         const chatsDir = path.join(tmpRoot, sub.name, "chats");
         if (!existsSync(chatsDir)) continue;
         observed.set(chatsDir, statSignature(statSync(chatsDir)));
         for (const file of readdirSync(chatsDir, { withFileTypes: true })) {
-          if (file.isSymbolicLink()) { status.complete = false; continue; }
+          if (file.isSymbolicLink()) { status.complete = false; walkOk = false; continue; }
           if (!file.isFile() || !file.name.endsWith(".json")) continue;
           const filePath = path.join(chatsDir, file.name);
           status.files += 1;
@@ -101,12 +103,19 @@ export function scanGeminiUsage(homeDir, env = {}, options = {}) {
               if (statSignature(after) !== signature) {
                 markIncomplete(filePath);
                 cache.delete(filePath);
+              } else if (cached.incomplete) {
+                markIncomplete(filePath);
               }
               status.reusedFiles += 1;
               if (cached.parsed) sessions.push(cached.parsed);
               continue;
             }
             status.scannedFiles += 1;
+            if (before.size > maxJsonBytes) {
+              markIncomplete(filePath);
+              cache?.set(filePath, { signature, parsed: null, incomplete: true });
+              continue;
+            }
             const raw = readFileSync(filePath, "utf8");
             const after = statSync(filePath);
             if (statSignature(before) !== statSignature(after)) {
@@ -117,16 +126,29 @@ export function scanGeminiUsage(homeDir, env = {}, options = {}) {
             const data = JSON.parse(raw);
             const parsed = collectGeminiSessionUsage(data, file.name.replace(/\.json$/i, ""));
             const entry = parsed ? { ...parsed, mtimeMs: before.mtimeMs } : null;
-            if (cache) cache.set(filePath, { signature, parsed: entry });
+            if (cache) cache.set(filePath, { signature, parsed: entry, incomplete: false });
             if (entry) sessions.push(entry);
           } catch {
             markIncomplete(filePath);
-            cache?.delete(filePath);
+            if (cache) {
+              try {
+                const afterSig = statSignature(statSync(filePath));
+                const beforeSig = observed.get(filePath);
+                if (beforeSig && afterSig === beforeSig) {
+                  cache.set(filePath, { signature: beforeSig, parsed: null, incomplete: true });
+                } else {
+                  cache.delete(filePath);
+                }
+              } catch {
+                cache.delete(filePath);
+              }
+            }
           }
         }
       }
     } catch {
       status.complete = false;
+      walkOk = false;
     }
   }
 
@@ -143,7 +165,7 @@ export function scanGeminiUsage(homeDir, env = {}, options = {}) {
       cache?.delete(target);
     }
   }
-  if (cache && status.complete) {
+  if (cache && walkOk) {
     for (const key of cache.keys()) {
       if (!activeFiles.has(key)) cache.delete(key);
     }

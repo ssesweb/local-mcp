@@ -52,6 +52,13 @@ test("Claude scans nested subagent histories, caches unchanged files, and marks 
   assert.equal(result.partialUsage.totalTokens, 7);
   assert.equal(result.partialUsage.requestCount, 2);
 
+  // Unchanged incomplete file should be negative-cached without re-reading
+  const cachedPass = scanClaudeUsage(home, {}, { cache });
+  assert.equal(cachedPass.complete, false);
+  assert.equal(cachedPass.incompleteFiles, 1);
+  assert.equal(cachedPass.scannedFiles, 0);
+  assert.equal(cachedPass.reusedFiles, 2);
+
   writeFileSync(path.join(subDir, "child.jsonl"), line("b", "child", 4));
   result = scanClaudeUsage(home, {}, { cache });
   assert.equal(result.complete, true);

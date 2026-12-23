@@ -9,8 +9,8 @@ import { parseCodexRolloutFile } from "../../src/ui/sessions/codex.js";
 import { buildCodexRolloutIndex, createCodexUsageAccumulator, matchCodexReplayPrefix, mergeCodexParentSegments } from "../../src/ui/sessions/codex-usage-accumulator.js";
 import { discoverCodexUsageFiles } from "../../src/ui/sessions/codex-usage-discovery.js";
 import { createCodexUsageObserver } from "../../src/ui/sessions/codex-usage-observer.js";
-import { readCodexUsageFile } from "../../src/ui/sessions/codex-usage-reader.js";
-import { scanCodexUsage } from "../../src/ui/sessions/codex-usage-scan.js";
+import { readCodexUsageFile, readCodexUsageFileAsync } from "../../src/ui/sessions/codex-usage-reader.js";
+import { scanCodexUsage, scanCodexUsageAsync } from "../../src/ui/sessions/codex-usage-scan.js";
 import { openUiDb } from "../../src/ui/ui-db.js";
 import { removeUsageFixture } from "./helpers/usage-fixture.mjs";
 
@@ -217,4 +217,77 @@ test("Codex worker observer and uiDb persist versioned usage while preserving ra
     assert.equal(stored.usage.rateLimits.primary.usedPercent, 10);
     assert.equal(db.getEngineUsageSummary().get("codex").totalTokensObserved, 55);
   } finally { db.close(); }
+});
+
+test("Codex usage negative-caches unchanged failed files, enforces zst size guard, and streams async zst", async (t) => {
+  const home = mkdtempSync(path.join(os.tmpdir(), "codex-negcache-"));
+  const live = path.join(home, ".codex", "sessions", "2026", "12", "10");
+  mkdirSync(live, { recursive: true });
+  t.after(() => removeUsageFixture(home, ["codex-negcache-"]));
+
+  const idOk = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const idBig = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const okFile = path.join(live, `rollout-2026-${idOk}.jsonl`);
+  const bigFile = path.join(live, `rollout-2026-${idBig}.jsonl.zst`);
+  const okText = `${JSON.stringify({ type: "session_meta", payload: { id: idOk } })}\n${JSON.stringify({ type: "event_msg", payload: { type: "token_count", info: { last_token_usage: { input_tokens: 40, cached_input_tokens: 10, output_tokens: 5 } } } })}\n`;
+  const bigText = `${JSON.stringify({ type: "session_meta", payload: { id: idBig } })}\n${JSON.stringify({ type: "event_msg", payload: { type: "token_count", info: { last_token_usage: { input_tokens: 80, cached_input_tokens: 20, output_tokens: 10 } } } })}\n`;
+  writeFileSync(okFile, okText);
+  const zstBuf = Buffer.concat([zstdCompressSync(Buffer.from(bigText.slice(0, 40))), zstdCompressSync(Buffer.from(bigText.slice(40)))]);
+  writeFileSync(bigFile, zstBuf);
+
+  // Sync reader respects maxSyncZstBytes pre-read guard
+  const guarded = readCodexUsageFile(bigFile, { maxSyncZstBytes: 8 });
+  assert.equal(guarded.complete, false);
+  assert.equal(guarded.reason, "file_too_large");
+
+  // Async reader streams multi-frame zst cleanly
+  const streamed = await readCodexUsageFileAsync(bigFile);
+  assert.equal(streamed.complete, true);
+  assert.equal(streamed.events[0].totalTokens, 90);
+
+  // Negative cache prevents re-reading unchanged failed files on pass 2
+  const cache = new Map();
+  const pass1 = scanCodexUsage(home, {}, { cache, maxSyncZstBytes: 8 });
+  assert.equal(pass1.complete, false);
+  assert.equal(pass1.unresolved.file_too_large, 1);
+  assert.equal(pass1.scannedFiles, 2);
+  assert.equal(pass1.reusedFiles, 0);
+
+  const pass2 = scanCodexUsage(home, {}, { cache, maxSyncZstBytes: 8 });
+  assert.equal(pass2.complete, false);
+  assert.equal(pass2.unresolved.file_too_large, 1);
+  assert.equal(pass2.scannedFiles, 0);
+  assert.equal(pass2.reusedFiles, 2);
+
+  // Async scan with larger budget succeeds and caches cleanly
+  const asyncCache = new Map();
+  const asyncPass1 = await scanCodexUsageAsync(home, {}, { cache: asyncCache });
+  assert.equal(asyncPass1.complete, true);
+  assert.equal(asyncPass1.totalTokens, 135);
+  assert.equal(asyncPass1.scannedFiles, 2);
+  const asyncPass2 = await scanCodexUsageAsync(home, {}, { cache: asyncCache });
+  assert.equal(asyncPass2.complete, true);
+  assert.equal(asyncPass2.scannedFiles, 0);
+  assert.equal(asyncPass2.reusedFiles, 2);
+});
+
+test("Codex observer stops autonomous retries when failing files remain unchanged", async (t) => {
+  const home = mkdtempSync(path.join(os.tmpdir(), "codex-retry-cap-"));
+  const live = path.join(home, ".codex", "sessions", "2026", "12", "10");
+  mkdirSync(live, { recursive: true });
+  const id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  writeFileSync(path.join(live, `rollout-2026-${id}.jsonl`), "{");
+
+  let updates = 0;
+  const observer = createCodexUsageObserver({
+    homeDir: home,
+    env: {},
+    retryIntervalMs: 15,
+    onUpdate: () => { updates += 1; },
+  });
+  t.after(async () => { await observer.close(); removeUsageFixture(home, ["codex-retry-cap-"]); });
+  observer.getSnapshot();
+  await new Promise((r) => setTimeout(r, 350));
+  // Pass 1 (scannedFiles=1) + 1 retry pass (scannedFiles=0 -> stops autonomous retry)
+  assert.ok(updates >= 1 && updates <= 3, `expected bounded retries on static broken file, got ${updates}`);
 });
