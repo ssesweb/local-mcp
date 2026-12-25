@@ -490,24 +490,6 @@ export function createToolRegistry({
       if (toolName === "bot_create" && !["secret-key", "local"].includes(authContext?.kind)) return errorResult(new Error("Owner authorization required."));
       if (botToolNames.has(toolName)) return errorResult(new Error("Tool is not authorized."));
     }
-    if (!tool && peerGateway?.isRemotePhoneTool?.(toolName)) {
-      if (authContext?.kind === "external-bot") {
-        return errorResult(new Error("Tool is not authorized."));
-      }
-      const perm = classifyToolPermission(toolName, args);
-      if (perm.allowedInReadonly) {
-        auth.requireReadAuth(authContext);
-      } else {
-        auth.requireControlAuth(args?.control_pin, authContext);
-      }
-      return peerGateway.callTool(toolName, args, authContext, () =>
-        errorResult(new Error(`Tool '${toolName}' is only supported on Android mobile-node devices.`))
-      );
-    }
-    if (!tool) {
-      return errorResult(new Error(`Unknown tool: ${toolName}`));
-    }
-
     const started = Date.now();
     const callerId = authContext?.caller?.id ? String(authContext.caller.id) : undefined;
     const isPeerContext = authContext?.kind === "peer" || authContext?.forwarded === true;
@@ -517,6 +499,70 @@ export function createToolRegistry({
       ...(isPeerContext ? { forwarded: true } : {}),
       ...(isPeerContext && authContext?.permission ? { permission: String(authContext.permission) } : {}),
     };
+
+    const enforceRemoteCallerAuth = async (targetToolName, rawArgsObj, cleanArgsObj, reqBytesVal) => {
+      if (isPeerContext) {
+        const denied = {
+          ...errorResult(new Error("Cross-device tool calls cannot be relayed through an inbound peer hop.")),
+          structuredContent: {
+            ok: false,
+            code: "CROSS_DEVICE_HOP_DENIED",
+            error: "Cross-device tool calls cannot be relayed through an inbound peer hop.",
+          },
+        };
+        await audit?.record?.({
+          tool: targetToolName,
+          ok: false,
+          denied: true,
+          errorCode: "CROSS_DEVICE_HOP_DENIED",
+          authKind: authContext?.kind || "anonymous",
+          durationMs: Date.now() - started,
+          ...(reqBytesVal !== undefined ? { reqBytes: reqBytesVal } : {}),
+          resBytes: safeJsonByteLength(denied),
+          ...(callerId ? { caller: callerId } : {}),
+          ...peerAuditMeta,
+        });
+        return denied;
+      }
+      const perm = classifyToolPermission(targetToolName, cleanArgsObj || {});
+      try {
+        if (perm.allowedInReadonly) {
+          auth.requireReadAuth(authContext);
+        } else {
+          auth.requireControlAuth(rawArgsObj?.control_pin, authContext);
+        }
+      } catch (error) {
+        const errRes = errorResult(error);
+        await audit?.record?.({
+          tool: targetToolName,
+          ok: false,
+          denied: true,
+          errorCode: "UNAUTHORIZED",
+          authKind: authContext?.kind || "anonymous",
+          durationMs: Date.now() - started,
+          ...(reqBytesVal !== undefined ? { reqBytes: reqBytesVal } : {}),
+          resBytes: safeJsonByteLength(errRes),
+          ...(callerId ? { caller: callerId } : {}),
+          ...peerAuditMeta,
+        });
+        return errRes;
+      }
+      return null;
+    };
+
+    if (!tool && peerGateway?.isRemotePhoneTool?.(toolName)) {
+      if (authContext?.kind === "external-bot") {
+        return errorResult(new Error("Tool is not authorized."));
+      }
+      const authDenied = await enforceRemoteCallerAuth(toolName, args, args, safeJsonByteLength(args));
+      if (authDenied) return authDenied;
+      return peerGateway.callTool(toolName, args, authContext, () =>
+        errorResult(new Error(`Tool '${toolName}' is only supported on Android mobile-node devices.`))
+      );
+    }
+    if (!tool) {
+      return errorResult(new Error(`Unknown tool: ${toolName}`));
+    }
 
     const peersActive = authContext?.kind !== "external-bot" && Boolean(peerGateway?.hasPeers?.());
     const isListDevicesCall =
@@ -640,6 +686,8 @@ export function createToolRegistry({
     if (peerGateway && (peersActive || hasAtPrefixDispatch || hasDeepLinkTarget)) {
       const route = peerGateway.resolveCallRoute(toolName, args);
       if (route.mode === "remote") {
+        const authDenied = await enforceRemoteCallerAuth(toolName, args, route.cleanArgs, reqBytes);
+        if (authDenied) return authDenied;
         return peerGateway.callTool(toolName, args, authContext, null);
       }
     }

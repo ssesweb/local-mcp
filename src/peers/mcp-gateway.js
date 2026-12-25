@@ -2358,6 +2358,78 @@ export function createPeerMcpGateway({
     const peer = route.peer;
     const correlationId = normalizeCorrelationId(authContext?.correlationId) || generateCorrelationId();
     const reqBytes = auditJsonByteLength(rawArgs);
+
+    if (authContext?.kind === "peer" || authContext?.forwarded === true) {
+      const result = buildStructuredErrorResult(
+        "CROSS_DEVICE_HOP_DENIED",
+        "Cross-device tool calls cannot be relayed through an inbound peer hop.",
+        { tool: toolName, deviceId: peer.deviceId }
+      );
+      await audit?.record?.({
+        tool: "peer_tool_forward",
+        remoteTool: toolName,
+        targetDevice: peer.deviceId,
+        correlationId,
+        forwarded: false,
+        denied: true,
+        errorCode: "CROSS_DEVICE_HOP_DENIED",
+        ok: false,
+        authKind: authContext?.kind || "unknown",
+        durationMs: 0,
+        reqBytes,
+        resBytes: auditJsonByteLength(result),
+      });
+      return result;
+    }
+
+    if (authContext) {
+      const callerPerm = classifyToolPermission(toolName, route.cleanArgs || {});
+      let authErrMsg = "";
+      if (auth && typeof auth.requireReadAuth === "function" && typeof auth.requireControlAuth === "function") {
+        try {
+          if (callerPerm.allowedInReadonly) {
+            auth.requireReadAuth(authContext);
+          } else {
+            auth.requireControlAuth(rawArgs?.control_pin, authContext);
+          }
+        } catch (err) {
+          authErrMsg = err instanceof Error ? err.message : String(err || "Unauthorized");
+        }
+      } else if (authContext.kind === "anonymous") {
+        authErrMsg = callerPerm.allowedInReadonly ? "Read authorization required." : "Control authorization required.";
+      } else if (authContext.kind === "oauth") {
+        const scopes = String(authContext.scope || "").split(/\s+/).filter(Boolean);
+        if (callerPerm.allowedInReadonly) {
+          if (!scopes.includes("local.read") && !scopes.includes("local.control")) {
+            authErrMsg = "OAuth read scope required.";
+          }
+        } else if (!scopes.includes("local.control")) {
+          authErrMsg = "Control authorization required (OAuth local.control scope required).";
+        }
+      }
+      if (authErrMsg) {
+        const result = buildStructuredErrorResult("UNAUTHORIZED", authErrMsg, {
+          tool: toolName,
+          deviceId: peer.deviceId,
+        });
+        await audit?.record?.({
+          tool: "peer_tool_forward",
+          remoteTool: toolName,
+          targetDevice: peer.deviceId,
+          correlationId,
+          forwarded: false,
+          denied: true,
+          errorCode: "UNAUTHORIZED",
+          ok: false,
+          authKind: authContext?.kind || "unknown",
+          durationMs: 0,
+          reqBytes,
+          resBytes: auditJsonByteLength(result),
+        });
+        return result;
+      }
+    }
+
     if (!peer.online) {
       const offlineStatus = peer.status === "reconnecting" ? "reconnecting" : "offline";
       const offlineCode = offlineStatus === "reconnecting" ? "PEER_RECONNECTING" : "PEER_OFFLINE";
@@ -2425,6 +2497,7 @@ export function createPeerMcpGateway({
     );
     const selfDeviceId = String(config?.state?.deviceId || "").trim();
     const forwardArgs = { ...route.cleanArgs };
+    delete forwardArgs.control_pin;
     if (selfDeviceId && (toolName === "agent_notify" || toolName === "agent_dispatch")) {
       const callerObj = authContext?.caller || null;
       const rawReplyCandidate = String(
