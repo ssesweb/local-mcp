@@ -1087,7 +1087,17 @@ export function createUiRouter({
     }
   }
 
-  function createLiveClientMeta({ kind, transport, clientId, sessionId = "", terminalId = "", workspaceCwd = "", isOwner = true }) {
+  function createLiveClientMeta({
+    kind,
+    transport,
+    clientId,
+    sessionId = "",
+    terminalId = "",
+    workspaceCwd = "",
+    isOwner = true,
+    canWrite = isOwner,
+    permission = isOwner ? "owner" : "readonly",
+  }) {
     const meta = {
       id: clientId,
       kind,
@@ -1098,6 +1108,8 @@ export function createUiRouter({
       secretKey: String(config.state.secretKey || ""),
       connectionMode: config.state.connectionMode,
       isOwner: Boolean(isOwner),
+      canWrite: Boolean(isOwner || canWrite),
+      permission: String(permission || (isOwner ? "owner" : "readonly")),
       sessionId: String(sessionId || "").trim(),
       terminalId: String(terminalId || "").trim(),
       workspaceCwd: String(workspaceCwd || "").trim(),
@@ -1305,14 +1317,27 @@ export function createUiRouter({
     }
   }
 
-  function issueWsTicket(authState, nowMs = currentNowMs()) {
+  function issueWsTicket(authState, nowMs = currentNowMs(), { isOwner = false, peerAuth = null } = {}) {
     pruneWsTickets(nowMs);
     const ticket = `lmcp_wst_${randomBytes(24).toString("base64url")}`;
     const expiresAt = nowMs + WS_TICKET_TTL_MS;
+    const boundPeerId = String(peerAuth?.peerDeviceId || peerAuth?.deviceId || "").trim();
+    const boundPeerRecord = peerAuth?.localRecord || (boundPeerId ? peerStore?.getPeer?.(boundPeerId) : null);
+    const boundPeerAuth = peerAuth
+      ? {
+          deviceId: boundPeerId,
+          peerDeviceId: boundPeerId,
+          alias: String(peerAuth.alias || boundPeerRecord?.alias || ""),
+          permission: String(peerAuth.permission || boundPeerRecord?.permission || "readonly"),
+          contactType: String(boundPeerRecord?.contactType || peerAuth.contactType || ""),
+        }
+      : null;
     wsTickets.set(ticket, {
       secretKey: String(config.state.secretKey || ""),
       session: authState?.session || null,
       token: authState?.token || "",
+      isOwner: Boolean(isOwner && !boundPeerAuth),
+      peerAuth: boundPeerAuth,
       expiresAt,
     });
     return { ticket, expiresAt };
@@ -1330,9 +1355,19 @@ export function createUiRouter({
     if (entry.token) {
       const rechecked = verifyUiToken(entry.token, nowMs);
       if (!rechecked) return null;
-      return { session: rechecked, token: entry.token };
+      return {
+        session: rechecked,
+        token: entry.token,
+        isOwner: Boolean(entry.isOwner),
+        peerAuth: entry.peerAuth || null,
+      };
     }
-    return { session: entry.session || null, token: "" };
+    return {
+      session: entry.session || null,
+      token: "",
+      isOwner: Boolean(entry.isOwner),
+      peerAuth: entry.peerAuth || null,
+    };
   }
 
   function resolveMediaTicketTarget(rawUrl) {
@@ -1523,6 +1558,8 @@ export function createUiRouter({
             token: consumed.token,
             isBearerLike: true,
             selectedSubprotocol: wsSub.selectedSubprotocol,
+            wsTicketIsOwner: Boolean(consumed.isOwner),
+            wsTicketPeerAuth: consumed.peerAuth || null,
           };
         }
       }
@@ -1779,8 +1816,22 @@ export function createUiRouter({
     return checkSameOriginRequest(req);
   }
 
-  async function executeLiveRpc(method, rawParams = {}) {
+  async function executeLiveRpc(method, rawParams = {}, meta = null) {
     const params = rawParams && typeof rawParams === "object" ? rawParams : {};
+    const canWrite = Boolean(meta && (meta.isOwner || meta.canWrite));
+    const requireWritePermission = () => {
+      if (canWrite) return null;
+      return {
+        status: 403,
+        ok: false,
+        data: {
+          ok: false,
+          code: "PEER_PERMISSION_DENIED",
+          permission: meta?.permission || "readonly",
+          error: "Peer permission is readonly.",
+        },
+      };
+    };
     if (method === "ping") {
       return { status: 200, ok: true, data: { ok: true, t: Date.now() } };
     }
@@ -1798,6 +1849,8 @@ export function createUiRouter({
       }
     }
     if (method === "shell_input") {
+      const denied = requireWritePermission();
+      if (denied) return denied;
       try {
         const shell = shellMgr.sendInput(params.id, params.data, {
           echo: params.echo !== false,
@@ -1809,6 +1862,8 @@ export function createUiRouter({
       }
     }
     if (method === "shell_complete") {
+      const denied = requireWritePermission();
+      if (denied) return denied;
       try {
         const result = await shellMgr.completeInput(params.id, params.line, params.cursor);
         return { status: 200, ok: true, data: result };
@@ -1817,6 +1872,8 @@ export function createUiRouter({
       }
     }
     if (method === "shell_interrupt") {
+      const denied = requireWritePermission();
+      if (denied) return denied;
       try {
         const shell = shellMgr.interruptShell(params.id);
         return { status: 200, ok: true, data: { ok: true, shell } };
@@ -1825,6 +1882,8 @@ export function createUiRouter({
       }
     }
     if (method === "shell_clear") {
+      const denied = requireWritePermission();
+      if (denied) return denied;
       try {
         const shell = shellMgr.clearBuffer(params.id);
         return { status: 200, ok: true, data: { ok: true, shell } };
@@ -1948,7 +2007,7 @@ export function createUiRouter({
     if (msg.type === "rpc") {
       const reqId = msg.reqId ?? null;
       const method = String(msg.method || "").trim();
-      void executeLiveRpc(method, msg.params).then((rpcRes) => {
+      void executeLiveRpc(method, msg.params, meta).then((rpcRes) => {
         reply({
           type: "rpc_res",
           reqId,
@@ -3822,16 +3881,6 @@ export function createUiRouter({
       return true;
     }
 
-    if (req.method === "POST" && pathname === "/api/ui/ws-ticket") {
-      const issuedTicket = issueWsTicket(authState, currentNowMs());
-      sendJson(
-        res,
-        200,
-        { ok: true, ticket: issuedTicket.ticket, expiresAt: issuedTicket.expiresAt },
-        { ...SECURITY_HEADERS, "Cache-Control": "no-store" }
-      );
-      return true;
-    }
     const externalRoomMessageMatch = ROOMS_FEATURE_ENABLED && !isOwner && req.method === "POST" &&
       pathname.match(/^\/api\/ui\/rooms\/([^/]+)\/messages$/);
     const peerIdForRoom = String(peerAuth?.peerDeviceId || peerAuth?.deviceId || "").trim();
@@ -3872,6 +3921,7 @@ export function createUiRouter({
         req.method === "POST" &&
         (pathname === "/api/ui/stream/subscribe" ||
           pathname === "/api/ui/media-ticket" ||
+          pathname === "/api/ui/ws-ticket" ||
           pathname === "/api/ui/sessions/preload")
       )
     ) {
@@ -3880,6 +3930,16 @@ export function createUiRouter({
         403,
         { ok: false, code: "PEER_PERMISSION_DENIED", permission: "readonly", error: "Peer permission is readonly." },
         SECURITY_HEADERS
+      );
+      return true;
+    }
+    if (req.method === "POST" && pathname === "/api/ui/ws-ticket") {
+      const issuedTicket = issueWsTicket(authState, currentNowMs(), { isOwner, peerAuth });
+      sendJson(
+        res,
+        200,
+        { ok: true, ticket: issuedTicket.ticket, expiresAt: issuedTicket.expiresAt },
+        { ...SECURITY_HEADERS, "Cache-Control": "no-store" }
       );
       return true;
     }
@@ -8351,10 +8411,13 @@ export function createUiRouter({
     const wsAuth = peerContext
       ? { authenticated: true, via: "peer-proxy", session: null, token: "", isBearerLike: false, selectedSubprotocol: "" }
       : resolveUiAuth(req, url, { allowWsSubprotocol: true, allowWsTicket: true });
-    const wsPeerAuth = peerContext || (wsAuth.authenticated && wsAuth.session?.kind !== "peer" ? null : resolveUiPeerAuth(req, url));
+    const wsPeerAuth =
+      peerContext ||
+      wsAuth.wsTicketPeerAuth ||
+      (wsAuth.authenticated && wsAuth.session?.kind !== "peer" ? null : resolveUiPeerAuth(req, url));
     const wsPeerId = String(wsPeerAuth?.peerDeviceId || wsPeerAuth?.deviceId || "").trim();
     const wsPeerRecord = wsPeerAuth?.localRecord || (wsPeerId ? peerStore?.getPeer?.(wsPeerId) : null);
-    if (wsPeerRecord?.contactType === "contact") {
+    if (wsPeerRecord?.contactType === "contact" || wsPeerAuth?.contactType === "contact") {
       try { socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"); socket.destroy(); } catch {}
       return true;
     }
@@ -8391,6 +8454,15 @@ export function createUiRouter({
     const sinceVersion = String(url.searchParams.get("version") || url.searchParams.get("sinceVersion") || "").trim();
     const clientId = normalizeLiveClientId(url.searchParams.get("clientId"));
 
+    const wsIsOwner = Boolean(
+      !peerContext &&
+        wsAuth.authenticated &&
+        wsAuth.session?.kind !== "peer" &&
+        !wsPeerAuth &&
+        (wsAuth.via !== "ws-ticket" || wsAuth.wsTicketIsOwner)
+    );
+    const wsPermission = wsIsOwner ? "owner" : String(wsPeerAuth?.permission || wsPeerRecord?.permission || "readonly");
+    const wsCanWrite = wsIsOwner || wsPermission === "full" || wsPermission === "readwrite";
     const meta = createLiveClientMeta({
       kind: "ws",
       transport: null,
@@ -8398,7 +8470,9 @@ export function createUiRouter({
       sessionId: subscribedSessionId,
       terminalId: subscribedTerminalId,
       workspaceCwd: subscribedWorkspaceCwd,
-      isOwner: Boolean(!peerContext && wsAuth.authenticated && wsAuth.session?.kind !== "peer" && !wsPeerAuth),
+      isOwner: wsIsOwner,
+      canWrite: wsCanWrite,
+      permission: wsPermission,
     });
 
     const ws = acceptWebSocketUpgrade(req, socket, head, {
@@ -8443,8 +8517,19 @@ export function createUiRouter({
     return true;
   }
 
-  function attachPeerWsStream(peerStream, parsedUrl = null) {
+  function attachPeerWsStream(peerStream, parsedUrl = null, { peerContext = null } = {}) {
     if (!peerStream) return false;
+    const peerId = String(peerContext?.peerDeviceId || peerContext?.deviceId || "").trim();
+    const peerRecord = peerContext?.localRecord || (peerId ? peerStore?.getPeer?.(peerId) : null);
+    if (peerRecord?.contactType === "contact" || peerContext?.contactType === "contact") {
+      try {
+        peerStream.close?.("contact_scope_denied");
+      } catch {}
+      try {
+        peerStream.end?.();
+      } catch {}
+      return false;
+    }
     let url = parsedUrl;
     if (!url) {
       try {
@@ -8458,6 +8543,8 @@ export function createUiRouter({
     const subscribedWorkspaceCwd = String(url.searchParams.get("workspaceCwd") || "").trim();
     const sinceVersion = String(url.searchParams.get("version") || url.searchParams.get("sinceVersion") || "").trim();
     const clientId = normalizeLiveClientId(url.searchParams.get("clientId"));
+    const peerPermission = String(peerContext?.permission || peerRecord?.permission || "readonly");
+    const peerCanWrite = peerPermission === "full" || peerPermission === "readwrite";
 
     const virtualWs = {
       closed: false,
@@ -8486,6 +8573,8 @@ export function createUiRouter({
       terminalId: subscribedTerminalId,
       workspaceCwd: subscribedWorkspaceCwd,
       isOwner: false,
+      canWrite: peerCanWrite,
+      permission: peerPermission,
     });
     wsClients.set(virtualWs, meta);
 
