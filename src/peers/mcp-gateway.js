@@ -2669,6 +2669,40 @@ export function createPeerMcpGateway({
     );
   }
 
+  function resolveSafeInboundUiUrl(rawSubPath, rawQueryString = "") {
+    const raw = String(rawSubPath ?? "/");
+    if (!raw || !raw.startsWith("/") || raw.startsWith("//") || /[\\\r\n\0]/.test(raw)) {
+      return null;
+    }
+    const cleanQuery = String(rawQueryString || "").replace(/^\?/, "");
+    if (/[\r\n\0]/.test(cleanQuery)) return null;
+    const rawSegments = raw.split("/");
+    for (const seg of rawSegments) {
+      if (!seg) continue;
+      let decoded;
+      try {
+        decoded = decodeURIComponent(seg);
+      } catch {
+        return null;
+      }
+      if (seg === "." || seg === ".." || decoded === "." || decoded === ".." || /[\\/\0\r\n]/.test(decoded)) {
+        return null;
+      }
+    }
+    const candidatePath = raw === "/" ? "/api/ui" : `/api/ui${raw}`;
+    let mappedUrl;
+    try {
+      mappedUrl = new URL(`${candidatePath}${cleanQuery ? `?${cleanQuery}` : ""}`, "http://localhost");
+    } catch {
+      return null;
+    }
+    if (mappedUrl.origin !== "http://localhost") return null;
+    if (mappedUrl.pathname !== "/api/ui" && !mappedUrl.pathname.startsWith("/api/ui/")) {
+      return null;
+    }
+    return mappedUrl;
+  }
+
   async function handleInboundRpc(
     jsonRpcReq,
     { peerDeviceId = "", permission = "", caller = null, correlationId = "" } = {}
@@ -2707,16 +2741,30 @@ export function createPeerMcpGateway({
       const subPath = String(p.subPath || "/");
       const queryString = String(p.queryString || "");
       const reqMethod = String(p.method || "GET").toUpperCase();
+      const mappedUrl = resolveSafeInboundUiUrl(subPath, queryString);
+      if (!mappedUrl) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            statusCode: 400,
+            headers: { "content-type": "application/json; charset=utf-8" },
+            bodyBase64: Buffer.from(
+              JSON.stringify({ ok: false, code: "INVALID_INBOUND_PATH", error: "Invalid inbound UI subPath." }),
+              "utf8"
+            ).toString("base64"),
+          },
+        };
+      }
       const bodyBuf = p.bodyBase64 ? Buffer.from(String(p.bodyBase64), "base64") : Buffer.alloc(0);
       const fakeReq = new EventEmitter();
       fakeReq.method = reqMethod;
-      fakeReq.url = `/api/ui${subPath === "/" ? "" : subPath}${queryString ? `?${queryString}` : ""}`;
+      fakeReq.url = `${mappedUrl.pathname}${mappedUrl.search}`;
       fakeReq.headers = { ...(p.headers && typeof p.headers === "object" ? p.headers : {}) };
-      fakeReq.socket = { remoteAddress: "127.0.0.1", encrypted: false };
+      fakeReq.socket = { remoteAddress: "peer-tunnel", encrypted: false };
       fakeReq[Symbol.asyncIterator] = async function* () {
         if (bodyBuf.length > 0) yield bodyBuf;
       };
-      const mappedUrl = new URL(fakeReq.url, "http://localhost");
       let statusCode = 200;
       let respHeaders = {};
       const outChunks = [];
@@ -3280,6 +3328,15 @@ export function createPeerMcpGateway({
       sendJson(res, 503, { ok: false, error: "UI router is not attached." });
       return true;
     }
+    const targetPath = String(url?.pathname || "");
+    if (targetPath !== "/api/ui" && !targetPath.startsWith("/api/ui/")) {
+      sendJson(res, 403, {
+        ok: false,
+        code: "INVALID_INBOUND_PATH",
+        error: "Inbound peer UI requests must target /api/ui/*.",
+      });
+      return true;
+    }
     const resolved = resolveInboundPeerContext({ peerDeviceId, permission });
     if (!resolved.allowed) {
       sendJson(res, 403, { ok: false, code: "PEER_REVOKED", error: resolved.reason });
@@ -3340,12 +3397,16 @@ export function createPeerMcpGateway({
     if (kind === "ui_http_sse") {
       const subPath = String(meta?.subPath || "/stream");
       const queryString = String(meta?.queryString || "");
+      const mappedUrl = resolveSafeInboundUiUrl(subPath, queryString);
+      if (!mappedUrl) {
+        stream?.close?.("invalid_inbound_path");
+        return;
+      }
       const fakeReq = new EventEmitter();
       fakeReq.method = "GET";
-      fakeReq.url = `/api/ui${subPath === "/" ? "" : subPath}${queryString ? `?${queryString}` : ""}`;
+      fakeReq.url = `${mappedUrl.pathname}${mappedUrl.search}`;
       fakeReq.headers = { ...(meta?.headers && typeof meta.headers === "object" ? meta.headers : {}) };
-      fakeReq.socket = { remoteAddress: "127.0.0.1", encrypted: false };
-      const mappedUrl = new URL(fakeReq.url, "http://localhost");
+      fakeReq.socket = { remoteAddress: "peer-tunnel", encrypted: false };
       let headSent = false;
       const fakeRes = {
         headersSent: false,
@@ -3413,7 +3474,11 @@ export function createPeerMcpGateway({
 
   async function handleInboundHttpRequest(req, res, url) {
     const pathname = url.pathname;
-    if (pathname !== "/api/peers/inbound/mcp" && !pathname.startsWith("/api/peers/inbound/ui")) {
+    if (
+      pathname !== "/api/peers/inbound/mcp" &&
+      pathname !== "/api/peers/inbound/ui" &&
+      !pathname.startsWith("/api/peers/inbound/ui/")
+    ) {
       return false;
     }
     const peerAuth = authenticateInboundHttpPeer(req, url);
@@ -3461,8 +3526,11 @@ export function createPeerMcpGateway({
     }
 
     const subPath = pathname.slice("/api/peers/inbound/ui".length) || "/";
-    const mappedUrl = new URL(url.toString());
-    mappedUrl.pathname = subPath === "/" ? "/api/ui" : `/api/ui${subPath}`;
+    const mappedUrl = resolveSafeInboundUiUrl(subPath, url.search);
+    if (!mappedUrl) {
+      sendJson(res, 400, { ok: false, code: "INVALID_INBOUND_PATH", error: "Invalid inbound UI subPath." });
+      return true;
+    }
     return executeInboundUiRequest(req, res, mappedUrl, {
       peerDeviceId: peerAuth.peerDeviceId,
       permission: peerAuth.permission,

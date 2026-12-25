@@ -3479,6 +3479,15 @@ export function createUiRouter({
     }
 
     if (pathname === "/api/peers" || pathname.startsWith("/api/peers/")) {
+      if (peerContext || internalP2pAuth) {
+        sendJson(
+          res,
+          403,
+          { ok: false, code: "OWNER_REQUIRED", error: "Owner authorization required." },
+          SECURITY_HEADERS
+        );
+        return true;
+      }
       return peersRouter.handle(req, res, url);
     }
 
