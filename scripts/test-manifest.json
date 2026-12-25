@@ -177,6 +177,7 @@
   "scripts/tests/ui-files-git-preview.test.js",
   "scripts/tests/ui-flicker-and-image-placeholder.test.js",
   "scripts/tests/ui-local-image-raw.test.js",
+  "scripts/tests/ui-peer-proxy-owner-guard.test.js",
   "scripts/tests/ui-sliding-session-30d.test.js",
   "scripts/tests/ui-user-select.test.js",
   "scripts/tests/ui-windowed-file-preview.test.js",
