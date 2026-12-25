@@ -1352,21 +1352,38 @@ export function createUiRouter({
     wsTickets.delete(clean);
     if (entry.expiresAt <= nowMs) return null;
     if (entry.secretKey && entry.secretKey !== String(config.state.secretKey || "")) return null;
+    let livePeerAuth = entry.peerAuth || null;
+    if (livePeerAuth) {
+      const peerId = String(livePeerAuth.peerDeviceId || livePeerAuth.deviceId || "").trim();
+      if (peerStore && typeof peerStore.getPeer === "function") {
+        const currentPeer = peerId ? peerStore.getPeer(peerId) : null;
+        if (!currentPeer) return null;
+        if (currentPeer.contactType === "contact") return null;
+        livePeerAuth = {
+          ...livePeerAuth,
+          permission: String(currentPeer.permission || "readonly"),
+          contactType: String(currentPeer.contactType || ""),
+          localRecord: currentPeer,
+        };
+      } else if (livePeerAuth.contactType === "contact") {
+        return null;
+      }
+    }
     if (entry.token) {
       const rechecked = verifyUiToken(entry.token, nowMs);
       if (!rechecked) return null;
       return {
         session: rechecked,
         token: entry.token,
-        isOwner: Boolean(entry.isOwner),
-        peerAuth: entry.peerAuth || null,
+        isOwner: Boolean(entry.isOwner && !livePeerAuth),
+        peerAuth: livePeerAuth,
       };
     }
     return {
       session: entry.session || null,
       token: "",
-      isOwner: Boolean(entry.isOwner),
-      peerAuth: entry.peerAuth || null,
+      isOwner: Boolean(entry.isOwner && !livePeerAuth),
+      peerAuth: livePeerAuth,
     };
   }
 
@@ -2007,7 +2024,16 @@ export function createUiRouter({
     if (msg.type === "rpc") {
       const reqId = msg.reqId ?? null;
       const method = String(msg.method || "").trim();
-      void executeLiveRpc(method, msg.params, meta).then((rpcRes) => {
+      const effectiveMeta =
+        meta ||
+        (peer
+          ? {
+              isOwner: Boolean(peer._isOwner),
+              canWrite: Boolean(peer._isOwner || peer._canWrite),
+              permission: String(peer._permission || (peer._isOwner ? "owner" : "readonly")),
+            }
+          : null);
+      void executeLiveRpc(method, msg.params, effectiveMeta).then((rpcRes) => {
         reply({
           type: "rpc_res",
           reqId,
@@ -2247,7 +2273,14 @@ export function createUiRouter({
     }
   }
 
-  function createBoundWebRtcPeer({ meta = null, clientId = "", secretKey = String(config.state.secretKey || "") }) {
+  function createBoundWebRtcPeer({
+    meta = null,
+    clientId = "",
+    secretKey = String(config.state.secretKey || ""),
+    isOwner = Boolean(meta?.isOwner),
+    canWrite = Boolean(meta ? meta.isOwner || meta.canWrite : isOwner),
+    permission = String(meta?.permission || (isOwner ? "owner" : "readonly")),
+  }) {
     const resolvedClientId = meta?.id || normalizeLiveClientId(clientId);
     const peer = webrtcMgr.createPeer({
       clientId: resolvedClientId,
@@ -2281,6 +2314,9 @@ export function createUiRouter({
       },
     });
     peer._secretKey = secretKey;
+    peer._isOwner = Boolean(isOwner);
+    peer._canWrite = Boolean(isOwner || canWrite);
+    peer._permission = String(permission || (isOwner ? "owner" : "readonly"));
     return peer;
   }
 
@@ -8188,10 +8224,16 @@ export function createUiRouter({
         }
         let peer;
         try {
+          const p2pIsOwner = Boolean(isOwner && !peerContext && !peerAuth);
+          const p2pPermission = p2pIsOwner ? "owner" : String(peerAuth?.permission || "readonly");
+          const p2pCanWrite = p2pIsOwner || p2pPermission === "full" || p2pPermission === "readwrite";
           peer = createBoundWebRtcPeer({
             meta: linkedMeta,
             clientId: linkedMeta?.id || rawClientId,
             secretKey: String(config.state.secretKey || ""),
+            isOwner: linkedMeta ? linkedMeta.isOwner : p2pIsOwner,
+            canWrite: linkedMeta ? linkedMeta.isOwner || linkedMeta.canWrite : p2pCanWrite,
+            permission: linkedMeta ? linkedMeta.permission : p2pPermission,
           });
           const ans = await peer.acceptOffer(sdp);
           sendJson(
@@ -8461,7 +8503,9 @@ export function createUiRouter({
         !wsPeerAuth &&
         (wsAuth.via !== "ws-ticket" || wsAuth.wsTicketIsOwner)
     );
-    const wsPermission = wsIsOwner ? "owner" : String(wsPeerAuth?.permission || wsPeerRecord?.permission || "readonly");
+    const wsPermission = wsIsOwner
+      ? "owner"
+      : String(wsPeerRecord?.permission || wsPeerAuth?.permission || "readonly");
     const wsCanWrite = wsIsOwner || wsPermission === "full" || wsPermission === "readwrite";
     const meta = createLiveClientMeta({
       kind: "ws",

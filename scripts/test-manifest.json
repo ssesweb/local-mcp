@@ -185,6 +185,7 @@
   "scripts/tests/windows-prelogin-service.test.js",
   "scripts/tests/workbuddy-usage.test.js",
   "scripts/tests/ws-multiplex-calm-net.test.js",
+  "scripts/tests/ws-ticket-and-live-rpc-authz.test.js",
   "scripts/tests/zcode-usage.test.js",
   "scripts/ui-attachments.test.js",
   "scripts/ui-cache-bust.test.js",

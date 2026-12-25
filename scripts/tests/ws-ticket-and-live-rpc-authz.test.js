@@ -217,3 +217,102 @@ test("attachPeerWsStream rejects external contacts and executeLiveRpc enforces r
     await router.close?.();
   }
 });
+
+test("consumeWsTicket revalidates live peer permission on downgrade and rejects revoked peers", async (t) => {
+  const root = await makeTempDir(t);
+  const livePeers = {
+    "dev-dyn": { deviceId: "dev-dyn", alias: "DynPeer", permission: "full", contactType: "device" },
+  };
+  const router = createUiRouter({
+    homeDir: root,
+    dbPath: path.join(root, "ui.db"),
+    config: {
+      state: { allowedRoots: [root], connectionMode: "tunnel", secretKey: "sec-test-key" },
+      getCapabilities: () => ({ shell: true, writes: true, unsafeShell: true }),
+      getPublicState: () => ({}),
+    },
+    auth: {
+      isDirectLoopback: () => false,
+      hasValidSecretKey: () => false,
+      authenticatePeer: (req) => {
+        if (req?.headers?.["x-peer-token"] === "dyn-tok" && livePeers["dev-dyn"]) {
+          return {
+            deviceId: "dev-dyn",
+            peerDeviceId: "dev-dyn",
+            permission: livePeers["dev-dyn"].permission,
+            localRecord: livePeers["dev-dyn"],
+          };
+        }
+        return null;
+      },
+    },
+    peerStore: {
+      getPeer: (id) => livePeers[id] || null,
+    },
+  });
+
+  const makeWsUpgrade = (ticket) => {
+    const sock = new PassThrough();
+    sock.setNoDelay = () => {};
+    sock.setTimeout = () => {};
+    let out = "";
+    sock.on("data", (d) => {
+      out += d.toString("latin1");
+    });
+    const req = new EventEmitter();
+    req.method = "GET";
+    req.url = `/api/ui/ws?ticket=${encodeURIComponent(ticket)}`;
+    req.headers = {
+      host: "127.0.0.1:4190",
+      origin: "http://127.0.0.1:4190",
+      upgrade: "websocket",
+      connection: "Upgrade",
+      "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==",
+      "sec-websocket-version": "13",
+    };
+    req.socket = { remoteAddress: "10.0.0.9", encrypted: false };
+    router.handleUpgrade(req, sock, Buffer.alloc(0), new URL(`http://127.0.0.1:4190${req.url}`));
+    return { sock, getOut: () => out };
+  };
+
+  try {
+    // 1. Issue two tickets while peer has permission="full"
+    const res1 = createMockRes();
+    await router.handle(makePostReq("/api/ui/ws-ticket", { "x-peer-token": "dyn-tok" }), res1, new URL("http://127.0.0.1:4190/api/ui/ws-ticket"));
+    const ticketDowngrade = JSON.parse(res1.body).ticket;
+    const res2 = createMockRes();
+    await router.handle(makePostReq("/api/ui/ws-ticket", { "x-peer-token": "dyn-tok" }), res2, new URL("http://127.0.0.1:4190/api/ui/ws-ticket"));
+    const ticketRevoke = JSON.parse(res2.body).ticket;
+
+    // 2. Downgrade peer from "full" -> "readonly" before redeeming first ticket
+    livePeers["dev-dyn"] = { ...livePeers["dev-dyn"], permission: "readonly" };
+    const down = makeWsUpgrade(ticketDowngrade);
+    assert.ok(down.getOut().includes("101 Switching Protocols"));
+    const payload = Buffer.from(
+      JSON.stringify({ type: "rpc", reqId: "down_1", method: "shell_input", params: { id: "any", data: "id\n" } }),
+      "utf8"
+    );
+    const mask = Buffer.from([5, 6, 7, 8]);
+    const masked = Buffer.alloc(payload.length);
+    for (let i = 0; i < payload.length; i += 1) masked[i] = payload[i] ^ mask[i & 3];
+    const hdr = Buffer.from([0x81, 0x80 | payload.length, ...mask]);
+    down.sock.write(Buffer.concat([hdr, masked]));
+    await new Promise((r) => setTimeout(r, 80));
+    assert.ok(
+      down.getOut().includes("PEER_PERMISSION_DENIED"),
+      "downgraded peer redeeming older full-permission ticket must be denied shell_input"
+    );
+    down.sock.destroy();
+
+    // 3. Remove/revoke peer before redeeming second ticket -> must reject with 401 Unauthorized
+    delete livePeers["dev-dyn"];
+    const rev = makeWsUpgrade(ticketRevoke);
+    assert.ok(
+      rev.getOut().includes("401 Unauthorized"),
+      `revoked peer redeeming pre-issued ticket must get 401, got: ${rev.getOut()}`
+    );
+    rev.sock.destroy();
+  } finally {
+    await router.close?.();
+  }
+});
