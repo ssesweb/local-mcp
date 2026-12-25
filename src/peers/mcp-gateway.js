@@ -2382,7 +2382,7 @@ export function createPeerMcpGateway({
       return result;
     }
 
-    if (authContext) {
+    if (authContext && authContext.kind !== "owner") {
       const callerPerm = classifyToolPermission(toolName, route.cleanArgs || {});
       let authErrMsg = "";
       if (auth && typeof auth.requireReadAuth === "function" && typeof auth.requireControlAuth === "function") {
