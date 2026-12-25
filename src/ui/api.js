@@ -1833,9 +1833,32 @@ export function createUiRouter({
     return checkSameOriginRequest(req);
   }
 
+  function resolveStrictLivePermission({ isOwner = false, peerAuth = null, peerRecord = null } = {}) {
+    if (config?.state?.readOnly) {
+      return { permission: "readonly", canWrite: false };
+    }
+    if (isOwner) {
+      return { permission: "owner", canWrite: true };
+    }
+    const candidates = [peerAuth?.permission, peerRecord?.permission]
+      .map((p) => String(p || "").trim().toLowerCase())
+      .filter(Boolean);
+    if (candidates.length === 0 || candidates.includes("readonly")) {
+      return { permission: "readonly", canWrite: false };
+    }
+    if (candidates.every((p) => p === "full" || p === "readwrite")) {
+      return {
+        permission: candidates.includes("readwrite") ? "readwrite" : "full",
+        canWrite: true,
+      };
+    }
+    return { permission: "readonly", canWrite: false };
+  }
+
   async function executeLiveRpc(method, rawParams = {}, meta = null) {
     const params = rawParams && typeof rawParams === "object" ? rawParams : {};
-    const canWrite = Boolean(meta && (meta.isOwner || meta.canWrite));
+    const isHostReadOnly = Boolean(config?.state?.readOnly);
+    const canWrite = !isHostReadOnly && Boolean(meta && (meta.isOwner || meta.canWrite));
     const requireWritePermission = () => {
       if (canWrite) return null;
       return {
@@ -1844,8 +1867,8 @@ export function createUiRouter({
         data: {
           ok: false,
           code: "PEER_PERMISSION_DENIED",
-          permission: meta?.permission || "readonly",
-          error: "Peer permission is readonly.",
+          permission: isHostReadOnly ? "readonly" : meta?.permission || "readonly",
+          error: isHostReadOnly ? "Host is in readonly mode." : "Peer permission is readonly.",
         },
       };
     };
@@ -3845,11 +3868,17 @@ export function createUiRouter({
       ? true
       : peerContext
         ? false
-        : Boolean(authState.authenticated && authState.session?.kind !== "peer");
+        : Boolean(
+            authState.authenticated &&
+              authState.session?.kind !== "peer" &&
+              (authState.via !== "ws-ticket" || authState.wsTicketIsOwner)
+          );
     const peerAuth =
       peerContext ||
       (isOwner
         ? null
+        : authState.via === "ws-ticket" && authState.wsTicketPeerAuth
+        ? authState.wsTicketPeerAuth
         : authState.authenticated && authState.session?.kind === "peer"
         ? {
             deviceId: authState.session.peerDeviceId,
@@ -8127,6 +8156,17 @@ export function createUiRouter({
           time: new Date().toISOString(),
         })}\n\n`
       );
+    const sseIsOwner = Boolean(isOwner && !peerContext && !peerAuth && !internalP2pAuth);
+      const ssePeerId = String(peerAuth?.peerDeviceId || peerAuth?.deviceId || "").trim();
+      const ssePeerRecord =
+        peerContext?.localRecord ||
+        peerAuth?.localRecord ||
+        (ssePeerId ? peerStore?.getPeer?.(ssePeerId) : null);
+      const ssePerms = resolveStrictLivePermission({
+        isOwner: sseIsOwner,
+        peerAuth: peerContext || peerAuth,
+        peerRecord: ssePeerRecord,
+      });
       const meta = createLiveClientMeta({
         kind: "sse",
         transport: res,
@@ -8134,7 +8174,9 @@ export function createUiRouter({
         sessionId: subscribedSessionId,
         terminalId: subscribedTerminalId,
         workspaceCwd: subscribedWorkspaceCwd,
-        isOwner: Boolean(isOwner && !peerContext && !peerAuth && !internalP2pAuth),
+        isOwner: sseIsOwner,
+        canWrite: ssePerms.canWrite,
+        permission: ssePerms.permission,
       });
       sseClients.set(res, meta);
       sseClientsById.set(clientId, meta);
@@ -8224,16 +8266,36 @@ export function createUiRouter({
         }
         let peer;
         try {
-          const p2pIsOwner = Boolean(isOwner && !peerContext && !peerAuth);
-          const p2pPermission = p2pIsOwner ? "owner" : String(peerAuth?.permission || "readonly");
-          const p2pCanWrite = p2pIsOwner || p2pPermission === "full" || p2pPermission === "readwrite";
+          const p2pCallerIsOwner = Boolean(isOwner && !peerContext && !peerAuth && !internalP2pAuth);
+          const p2pPeerId = String(peerAuth?.peerDeviceId || peerAuth?.deviceId || "").trim();
+          const p2pPeerRecord =
+            peerContext?.localRecord ||
+            peerAuth?.localRecord ||
+            (p2pPeerId ? peerStore?.getPeer?.(p2pPeerId) : null);
+          const p2pCallerPerms = resolveStrictLivePermission({
+            isOwner: p2pCallerIsOwner,
+            peerAuth: peerContext || peerAuth,
+            peerRecord: p2pPeerRecord,
+          });
+          const effectiveIsOwner = p2pCallerIsOwner && (linkedMeta ? Boolean(linkedMeta.isOwner) : true);
+          const effectiveCanWrite =
+            p2pCallerPerms.canWrite && (linkedMeta ? Boolean(linkedMeta.canWrite) : true);
+          const effectivePermission = effectiveIsOwner
+            ? effectiveCanWrite
+              ? "owner"
+              : "readonly"
+            : effectiveCanWrite
+              ? p2pCallerPerms.permission
+              : "readonly";
+          const safeLinkedMeta =
+            linkedMeta && Boolean(linkedMeta.isOwner) === p2pCallerIsOwner ? linkedMeta : null;
           peer = createBoundWebRtcPeer({
-            meta: linkedMeta,
-            clientId: linkedMeta?.id || rawClientId,
+            meta: safeLinkedMeta,
+            clientId: safeLinkedMeta?.id || rawClientId,
             secretKey: String(config.state.secretKey || ""),
-            isOwner: linkedMeta ? linkedMeta.isOwner : p2pIsOwner,
-            canWrite: linkedMeta ? linkedMeta.isOwner || linkedMeta.canWrite : p2pCanWrite,
-            permission: linkedMeta ? linkedMeta.permission : p2pPermission,
+            isOwner: effectiveIsOwner,
+            canWrite: effectiveCanWrite,
+            permission: effectivePermission,
           });
           const ans = await peer.acceptOffer(sdp);
           sendJson(
@@ -8503,10 +8565,11 @@ export function createUiRouter({
         !wsPeerAuth &&
         (wsAuth.via !== "ws-ticket" || wsAuth.wsTicketIsOwner)
     );
-    const wsPermission = wsIsOwner
-      ? "owner"
-      : String(wsPeerRecord?.permission || wsPeerAuth?.permission || "readonly");
-    const wsCanWrite = wsIsOwner || wsPermission === "full" || wsPermission === "readwrite";
+    const wsPerms = resolveStrictLivePermission({
+      isOwner: wsIsOwner,
+      peerAuth: wsPeerAuth,
+      peerRecord: wsPeerRecord,
+    });
     const meta = createLiveClientMeta({
       kind: "ws",
       transport: null,
@@ -8515,8 +8578,8 @@ export function createUiRouter({
       terminalId: subscribedTerminalId,
       workspaceCwd: subscribedWorkspaceCwd,
       isOwner: wsIsOwner,
-      canWrite: wsCanWrite,
-      permission: wsPermission,
+      canWrite: wsPerms.canWrite,
+      permission: wsPerms.permission,
     });
 
     const ws = acceptWebSocketUpgrade(req, socket, head, {
@@ -8587,8 +8650,13 @@ export function createUiRouter({
     const subscribedWorkspaceCwd = String(url.searchParams.get("workspaceCwd") || "").trim();
     const sinceVersion = String(url.searchParams.get("version") || url.searchParams.get("sinceVersion") || "").trim();
     const clientId = normalizeLiveClientId(url.searchParams.get("clientId"));
-    const peerPermission = String(peerContext?.permission || peerRecord?.permission || "readonly");
-    const peerCanWrite = peerPermission === "full" || peerPermission === "readwrite";
+    const peerPerms = resolveStrictLivePermission({
+      isOwner: false,
+      peerAuth: peerContext,
+      peerRecord,
+    });
+    const peerPermission = peerPerms.permission;
+    const peerCanWrite = peerPerms.canWrite;
 
     const virtualWs = {
       closed: false,

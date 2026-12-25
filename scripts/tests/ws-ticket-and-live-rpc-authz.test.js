@@ -316,3 +316,193 @@ test("consumeWsTicket revalidates live peer permission on downgrade and rejects 
     await router.close?.();
   }
 });
+
+test("SSE /api/ui/stream?ticket= preserves non-owner ws-ticket scope and blocks ownerOnly event leakage", async (t) => {
+  const root = await makeTempDir(t);
+  const router = createTestRouter(root);
+
+  try {
+    // Readonly peer obtains a ws-ticket via X-Peer-Token
+    const ticketRes = createMockRes();
+    await router.handle(
+      makePostReq("/api/ui/ws-ticket", { "x-peer-token": "ro-tok" }),
+      ticketRes,
+      new URL("http://127.0.0.1:4190/api/ui/ws-ticket")
+    );
+    assert.equal(ticketRes.statusCode, 200);
+    const { ticket } = JSON.parse(ticketRes.body);
+    assert.ok(ticket);
+
+    // Connect to SSE /api/ui/stream?ticket=... WITHOUT X-Peer-Token header
+    const sseReq = new EventEmitter();
+    sseReq.method = "GET";
+    sseReq.url = `/api/ui/stream?clientId=sse_ro_peer&ticket=${encodeURIComponent(ticket)}`;
+    sseReq.headers = { host: "127.0.0.1:4190", origin: "http://127.0.0.1:4190" };
+    sseReq.socket = { remoteAddress: "10.0.0.8", encrypted: false };
+
+    const chunks = [];
+    const sseRes = new EventEmitter();
+    sseRes.writableEnded = false;
+    sseRes.destroyed = false;
+    sseRes.writeHead = (code) => {
+      sseRes.statusCode = code;
+    };
+    sseRes.flushHeaders = () => {};
+    sseRes.write = (data) => {
+      chunks.push(String(data || ""));
+      return true;
+    };
+    sseRes.end = () => {
+      sseRes.writableEnded = true;
+      sseRes.emit("close");
+    };
+
+    await router.handle(sseReq, sseRes, new URL(`http://127.0.0.1:4190${sseReq.url}`));
+    assert.equal(sseRes.statusCode, 200);
+
+    // Broadcast an ownerOnly event and verify the readonly peer's SSE stream does NOT receive it
+    router.broadcastEvent({ type: "ui_open_preview", ownerOnly: true, secretMarker: "owner-only-payload" });
+    const joined = chunks.join("");
+    assert.ok(joined.includes('"type":"connected"'));
+    assert.equal(
+      joined.includes("owner-only-payload"),
+      false,
+      "SSE client authenticated via peer ws-ticket must not receive ownerOnly events"
+    );
+
+    // Also verify POST /api/ui/webrtc/signal intersects owner/write scope with linkedMeta
+    const capturedPeers = [];
+    router.webrtcMgr.createPeer = (opts) => {
+      const sent = [];
+      const p = {
+        peerId: `p_${capturedPeers.length + 1}`,
+        clientId: opts.clientId,
+        acceptOffer: async () => ({ peerId: `p_${capturedPeers.length + 1}`, sdp: "v=0\r\n", candidates: [] }),
+        close: () => {},
+        sendJson: (payload) => {
+          sent.push(payload);
+          return true;
+        },
+        isOpen: () => true,
+        _sent: sent,
+        _onMessage: opts.onMessage,
+      };
+      capturedPeers.push(p);
+      return p;
+    };
+    const sigReq = new PassThrough();
+    sigReq.method = "POST";
+    sigReq.url = "/api/ui/webrtc/signal";
+    sigReq.headers = {
+      host: "127.0.0.1:4190",
+      origin: "http://127.0.0.1:4190",
+      "content-type": "application/json",
+      "x-peer-token": "rw-tok",
+    };
+    sigReq.socket = { remoteAddress: "10.0.0.8", encrypted: false };
+    const sigBody = JSON.stringify({ action: "offer", clientId: "sse_ro_peer", sdp: "v=0\r\n" });
+    sigReq.end(sigBody);
+    const sigRes = createMockRes();
+    await router.handle(sigReq, sigRes, new URL("http://127.0.0.1:4190/api/ui/webrtc/signal"));
+    assert.equal(sigRes.statusCode, 200);
+    assert.equal(capturedPeers.length, 1);
+    capturedPeers[0]._onMessage({
+      data: JSON.stringify({ type: "rpc", reqId: "p2p_ro_1", method: "shell_input", params: { id: "any", data: "id\n" } }),
+      isBinary: false,
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    const rpcReply = capturedPeers[0]._sent.find((m) => m.type === "rpc_res" && m.reqId === "p2p_ro_1");
+    assert.equal(rpcReply?.status, 403);
+    assert.equal(rpcReply?.data?.code, "PEER_PERMISSION_DENIED");
+
+    sseRes.end();
+  } finally {
+    await router.close?.();
+  }
+});
+
+test("WS shell_input enforces stricter permission and blocks writes when config.state.readOnly is true", async (t) => {
+  const root = await makeTempDir(t);
+  const peerRecords = {
+    "dev-full": { deviceId: "dev-full", alias: "Full", permission: "full", contactType: "device" },
+  };
+  const config = {
+    state: { allowedRoots: [root], connectionMode: "tunnel", secretKey: "sec-ro-key", readOnly: true },
+    getCapabilities: () => ({ shell: true, writes: true, unsafeShell: true }),
+    getPublicState: () => ({}),
+  };
+  const router = createUiRouter({
+    homeDir: root,
+    dbPath: path.join(root, "ui.db"),
+    config,
+    auth: {
+      isDirectLoopback: () => false,
+      hasValidSecretKey: (req) => req?.headers?.["x-secret-key"] === "sec-ro-key",
+      authenticatePeer: (req) => {
+        const tok = String(req?.headers?.["x-peer-token"] || "");
+        if (tok === "full-tok") return { deviceId: "dev-full", peerDeviceId: "dev-full", permission: "full", localRecord: peerRecords["dev-full"] };
+        if (tok === "mismatch-ro-tok") return { deviceId: "dev-full", peerDeviceId: "dev-full", permission: "readonly", localRecord: peerRecords["dev-full"] };
+        return null;
+      },
+    },
+    peerStore: {
+      getPeer: (id) => peerRecords[id] || null,
+    },
+  });
+
+  const sendWsShellInput = async (headers) => {
+    const sock = new PassThrough();
+    sock.setNoDelay = () => {};
+    sock.setTimeout = () => {};
+    let out = "";
+    sock.on("data", (d) => {
+      out += d.toString("latin1");
+    });
+    const req = new EventEmitter();
+    req.method = "GET";
+    req.url = "/api/ui/ws";
+    req.headers = {
+      host: "127.0.0.1:4190",
+      origin: "http://127.0.0.1:4190",
+      upgrade: "websocket",
+      connection: "Upgrade",
+      "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==",
+      "sec-websocket-version": "13",
+      ...headers,
+    };
+    req.socket = { remoteAddress: "10.0.0.9", encrypted: false };
+    router.handleUpgrade(req, sock, Buffer.alloc(0), new URL("http://127.0.0.1:4190/api/ui/ws"));
+    const payload = Buffer.from(
+      JSON.stringify({ type: "rpc", reqId: "ro_host_1", method: "shell_input", params: { id: "any", data: "whoami\n" } }),
+      "utf8"
+    );
+    const mask = Buffer.from([1, 2, 3, 4]);
+    const masked = Buffer.alloc(payload.length);
+    for (let i = 0; i < payload.length; i += 1) masked[i] = payload[i] ^ mask[i & 3];
+    sock.write(Buffer.concat([Buffer.from([0x81, 0x80 | payload.length, ...mask]), masked]));
+    await new Promise((r) => setTimeout(r, 80));
+    sock.destroy();
+    return out;
+  };
+
+  try {
+    // 1. Even a full peer is blocked when host has config.state.readOnly = true
+    const outReadOnlyHost = await sendWsShellInput({ "x-peer-token": "full-tok" });
+    assert.ok(outReadOnlyHost.includes("101 Switching Protocols"));
+    assert.ok(
+      outReadOnlyHost.includes("PEER_PERMISSION_DENIED"),
+      "full peer must be denied shell_input when config.state.readOnly is true"
+    );
+
+    // 2. When host is writable, if wsPeerAuth.permission is 'readonly' while peerRecord is 'full', stricter permission wins
+    config.state.readOnly = false;
+    const outMismatch = await sendWsShellInput({ "x-peer-token": "mismatch-ro-tok" });
+    assert.ok(outMismatch.includes("101 Switching Protocols"));
+    assert.ok(
+      outMismatch.includes("PEER_PERMISSION_DENIED"),
+      "stricter permission (readonly in auth vs full in record) must block shell_input"
+    );
+  } finally {
+    await router.close?.();
+  }
+});
