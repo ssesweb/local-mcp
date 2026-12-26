@@ -1,6 +1,7 @@
 import { closeSync, existsSync, lstatSync, openSync, realpathSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { platformLabel } from "./config.js";
 import { resolveRuntimeLocale } from "./locale.js";
 import { MCP_SERVER_ISSUES_URL, MCP_SERVER_WEBSITE_URL } from "./protocol.js";
@@ -967,7 +968,65 @@ export function resolveGlobalInstructionSource({ mode = "auto", filePath = "", h
   }
 }
 
-export function buildServerInstructions({ config, guideRawOverride, peerGateway = null, roomService = null } = {}) {
+export const GEMINI_CONTINUITY_INSTRUCTION =
+  "Cloud continuity: if LocalMCP tools are unloaded/offline or you approach a per-turn step limit, call gemini_bootstrap for reconnect and checkpoint-relay rules.";
+
+const NON_CLOUD_GEMINI_CLIENT_RE = /\b(gemini[-_ ]?cli|claude|codex|cursor|opencode|antigravity|zcode|localmcp|windsurf|cline|aider)\b/i;
+const GEMINI_CLOUD_CLIENT_RE = /\b(gemini|bard|google[-_ ]?agent)\b/i;
+
+export function isGeminiCloudClient({ clientInfo = null, userAgent = "" } = {}) {
+  const clientName = String(clientInfo?.name || "").trim();
+  const ua = String(userAgent || "").trim();
+  const combined = `${clientName} ${ua}`.trim();
+  if (!combined) return false;
+  if (NON_CLOUD_GEMINI_CLIENT_RE.test(combined)) return false;
+  return GEMINI_CLOUD_CLIENT_RE.test(combined);
+}
+
+const CONTEXT_DISCOVERY_DIR = path.dirname(fileURLToPath(import.meta.url));
+const BOOTSTRAP_SKILL_PATH = path.resolve(CONTEXT_DISCOVERY_DIR, "..", "..", "skills", "localmcp-bootstrap", "SKILL.md");
+
+export function readBuiltinBootstrapSkill() {
+  try {
+    return readFileSync(BOOTSTRAP_SKILL_PATH, "utf8");
+  } catch {
+    return "";
+  }
+}
+
+export function buildCloudBootstrapHint(state = {}) {
+  const autoReconnect = state?.geminiAutoReconnect !== false;
+  const checkpointRelay = state?.geminiCheckpointRelay !== false;
+  const enabled = autoReconnect || checkpointRelay;
+  const connectorDisplayName = String(state?.serverName || "LocalMCP").trim() || "LocalMCP";
+  const rules = [];
+  if (autoReconnect) {
+    rules.push(
+      `Auto-reconnect: if LocalMCP tools are missing in a turn, schedule a one-off follow-up 1-2 minutes ahead starting with @${connectorDisplayName} instead of falling back to an isolated cloud sandbox.`,
+      "Offline backoff: if the host or tunnel returns 502/503/timeout/connection-refused, cap automatic retries at 2 attempts (tracking retry: 1/2, 2/2) and stop to notify the user if still unreachable."
+    );
+  }
+  if (checkpointRelay) {
+    rules.push(
+      "Step-limit freeze: when warned that only a few tool/model calls remain (3-5 left), immediately freeze new operations.",
+      "Checkpoint persistence: if >= 3 calls remain, write .localmcp-checkpoint.md (Goal, Completed, Remaining, hop: N/3); if <= 2 calls remain, skip disk write and put a compact summary directly in the scheduled prompt.",
+      "Relay guardrails: clean up or park metered/high-cost processes before yielding, cap relays at 3 hops (hop: 3/3), stop if a hop makes no progress, and delete .localmcp-checkpoint.md once finished."
+    );
+  }
+  return {
+    enabled,
+    autoReconnect,
+    checkpointRelay,
+    connectorDisplayName,
+    checkpointFile: ".localmcp-checkpoint.md",
+    maxHops: 3,
+    maxOfflineRetries: 2,
+    instructions: enabled ? rules.join(" ") : "Cloud bootstrap continuity workflows are disabled by server configuration.",
+    rules,
+  };
+}
+
+export function buildServerInstructions({ config, guideRawOverride, peerGateway = null, roomService = null, clientInfo = null, userAgent = "" } = {}) {
   const osName = platformLabel(config.state.platform);
   const roots = config.state.allowedRoots.join(", ");
   const guide =
@@ -1082,6 +1141,13 @@ export function buildServerInstructions({ config, guideRawOverride, peerGateway 
   const skillsSection = formatInstructionsSkillsSection({ skills, instrLocale });
   if (skillsSection) {
     lines.push("", skillsSection);
+  }
+
+  if (
+    isGeminiCloudClient({ clientInfo, userAgent }) &&
+    (config.state.geminiAutoReconnect !== false || config.state.geminiCheckpointRelay !== false)
+  ) {
+    lines.push("", `- ${GEMINI_CONTINUITY_INSTRUCTION}`);
   }
 
   return lines.join("\n");

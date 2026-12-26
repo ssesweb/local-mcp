@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { childEnvironment, isSensitiveReadOnlyPath, platformLabel } from "../core/config.js";
-import { buildDefaultHints, discoverLocalSkills, loadGuideState } from "../core/context-discovery.js";
+import { buildCloudBootstrapHint, buildDefaultHints, discoverLocalSkills, loadGuideState, readBuiltinBootstrapSkill } from "../core/context-discovery.js";
 import { CONTROL_SECURITY_SCHEMES, okResult, toolMeta, truncateText } from "../core/protocol.js";
 import { buildRemoteWorkbenchLinks } from "../core/remote-links.js";
 import { resolveElectronNodeExecPath, shouldInjectElectronRunAsNode } from "../agents/process-utils.js";
@@ -1129,6 +1129,29 @@ export function createSystemTools({
           caller: authContext?.caller || null,
           hints: buildDefaultHints(config.state.platform, config.state.uiLanguage || "auto", shellInfo),
           uptimeSeconds: Math.round(process.uptime()),
+        };
+        return okResult(JSON.stringify(payload), payload);
+      },
+    },
+    {
+      name: "gemini_bootstrap",
+      title: "Gemini continuity bootstrap",
+      description: "Return cloud continuity rules (auto-reconnect on unloaded/offline connector and step-limit checkpoint relay).",
+      inputSchema: {
+        type: "object",
+        properties: {
+          includeSkill: { type: "boolean" },
+        },
+        additionalProperties: false,
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false, idempotentHint: true },
+      _meta: toolMeta("Loading cloud continuity rules", "Cloud continuity rules ready"),
+      async handler(args, { authContext }) {
+        auth.requireReadAuth(authContext);
+        const hint = buildCloudBootstrapHint(config.state);
+        const payload = {
+          ...hint,
+          ...(args?.includeSkill ? { skillMarkdown: readBuiltinBootstrapSkill() } : {}),
         };
         return okResult(JSON.stringify(payload), payload);
       },

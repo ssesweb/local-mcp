@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { auditJsonByteLength as safeJsonByteLength } from "../core/audit.js";
 import { errorResult, MCP_SERVER_WEBSITE_URL } from "../core/protocol.js";
-import { buildServerInstructions } from "../core/context-discovery.js";
+import { buildServerInstructions, isGeminiCloudClient } from "../core/context-discovery.js";
 import {
   attachUpdateNoticeToToolResult,
   consumeMcpResultNotice,
@@ -325,7 +325,7 @@ export function createToolRegistry({
     instructionsCache = { key: "", at: 0, text: "" };
   }
 
-  function getInstructions(authContext = null) {
+  function getInstructions(authContext = null, clientContext = null) {
     if (authContext?.kind === "bot-share") {
       return "Use shared_bot_chat to send a message to the shared Bot and shared_bot_status to check a delivery created with this token.";
     }
@@ -348,11 +348,19 @@ export function createToolRegistry({
     const peerVersion = peerGateway ? peerGateway.getSchemaVersion() : "0";
     const loadedHub = resolveLoadedHub();
     const roomCount = loadedHub?.roomService?.listRooms?.().length || 0;
-    const key = `${config.state.configGeneration || 0}|${guideStamp}|${config.state.platform}|${config.state.defaultShell || "auto"}|${config.state.serverName}|${config.state.uiLanguage}|${config.state.primarySkillDir}|${(config.state.disabledSkills || []).join(",")}|${(config.state.pinnedSkills || []).join(",")}|${config.state.allowedRoots.join(";")}|${peerVersion}|r${roomCount}`;
+    const isGeminiCloud = isGeminiCloudClient(clientContext || {});
+    const geminiFlags = `${config.state.geminiAutoReconnect !== false ? 1 : 0}${config.state.geminiCheckpointRelay !== false ? 1 : 0}`;
+    const key = `${config.state.configGeneration || 0}|${guideStamp}|${config.state.platform}|${config.state.defaultShell || "auto"}|${config.state.serverName}|${config.state.uiLanguage}|${config.state.primarySkillDir}|${(config.state.disabledSkills || []).join(",")}|${(config.state.pinnedSkills || []).join(",")}|${config.state.allowedRoots.join(";")}|${peerVersion}|r${roomCount}|g${isGeminiCloud ? 1 : 0}|gf${geminiFlags}`;
     if (instructionsCache.key === key && now - instructionsCache.at < 5000) {
       return instructionsCache.text;
     }
-    const text = buildServerInstructions({ config, peerGateway, roomService: loadedHub?.roomService || null });
+    const text = buildServerInstructions({
+      config,
+      peerGateway,
+      roomService: loadedHub?.roomService || null,
+      clientInfo: clientContext?.clientInfo || null,
+      userAgent: clientContext?.userAgent || "",
+    });
     instructionsCache = { key, at: now, text };
     return text;
   }
