@@ -497,7 +497,7 @@ test("local workbench groups remain private to the owner when enabled", async (t
   });
   assert.equal(ownerUpload.status, 200);
   const ownerUploadResult = await ownerUpload.json();
-  assert.equal(ownerUploadResult.attachment.workspaceDir, realpathSync(roomCwd));
+  assert.equal(realpathSync.native(ownerUploadResult.attachment.workspaceDir), realpathSync.native(roomCwd));
   const ownerHeaders = { "x-secret-key": "private-room-fixture" };
   config.state.workbenchRoomsEnabled = false;
   assert.equal((await fetch(base, { headers: ownerHeaders })).status, 404);
