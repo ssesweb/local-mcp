@@ -192,11 +192,6 @@ test("preview disables room HTTP routes and MCP room actions while preserving sr
 
 async function startWorkbench(t, { enableRooms = false, width = 1440, height = 900 } = {}) {
   const dir = mkdtempSync(path.join(os.tmpdir(), "lmcp-hide-rooms-ui-"));
-  if (enableRooms) {
-    const artifactDir = path.join(dir, ".mcp-artifacts");
-    mkdirSync(artifactDir, { recursive: true });
-    writeFileSync(path.join(artifactDir, "workbench-rooms.enabled"), "");
-  }
   const port = await reservePort();
   const key = `test-${randomUUID()}`;
   const env = {
@@ -213,6 +208,7 @@ async function startWorkbench(t, { enableRooms = false, width = 1440, height = 9
     SECRET_KEY: key,
     CONNECTION_MODE: "tunnel",
     ALLOW_AGENTS: "1",
+    LOCALMCP_WORKBENCH_ROOMS_ENABLED: enableRooms ? "1" : "0",
     LOCALMCP_INSTANCE_ID: `ui-hide-rooms-${randomUUID()}`,
   };
   const { spawn } = await import("node:child_process");
@@ -449,9 +445,8 @@ test("local workbench groups remain private to the owner when enabled", async (t
   const dir = mkdtempSync(path.join(os.tmpdir(), "lmcp-owner-rooms-"));
   const config = createRuntimeConfig({ cwd: dir, env: {
     LOCALMCP_RUNTIME_DIR: dir, SECRET_KEY: "private-room-fixture", LOCAL_CONTROL_ROOTS: dir,
+    LOCALMCP_WORKBENCH_ROOMS_ENABLED: "1",
   } });
-  mkdirSync(config.state.artifactDir, { recursive: true });
-  writeFileSync(path.join(config.state.artifactDir, "workbench-rooms.enabled"), "");
   const router = createUiRouter({
     config, auth: createAuthService({ config }), audit: createAuditLogger({ auditDir: config.state.auditDir }),
     homeDir: dir, dbPath: path.join(dir, "ui.sqlite"), agentHub: {}, enableRoomScheduleTimer: false,

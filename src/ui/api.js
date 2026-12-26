@@ -896,7 +896,7 @@ export function createUiRouter({
         const clean = String(w || "").trim();
         if (clean) dirs.add(path.resolve(clean));
       }
-      if (ROOMS_FEATURE_ENABLED) {
+      if (ROOMS_FEATURE_ENABLED || config.state.workbenchRoomsEnabled) {
         try {
           for (const rm of roomService?.listRooms?.() || []) {
             const clean = String(rm?.cwd || "").trim();
@@ -952,7 +952,7 @@ export function createUiRouter({
     let session = null;
     let roomCwd = "";
     let isValidRoomUpload = false;
-    if (ROOMS_FEATURE_ENABLED && cleanSessionId.startsWith("room:")) {
+    if ((ROOMS_FEATURE_ENABLED || config.state.workbenchRoomsEnabled) && cleanSessionId.startsWith("room:")) {
       const roomId = cleanSessionId.slice(5).trim();
       if (roomId) {
         try {
@@ -2478,9 +2478,8 @@ export function createUiRouter({
       pingPeer,
     });
 
-  // This instance can opt its signed-in workbench into local groups during the preview.
-  const workbenchRoomsEnabled = Boolean(config.state.artifactDir &&
-    existsSync(path.join(config.state.artifactDir, "workbench-rooms.enabled")));
+  const workbenchRoomsEnabled = config.state.workbenchRoomsEnabled === true;
+  const roomsEnabled = ROOMS_FEATURE_ENABLED || workbenchRoomsEnabled;
   const roomService =
     providedRoomService ||
     createRoomService({
@@ -2500,10 +2499,10 @@ export function createUiRouter({
       getSharedBotContactsService: () => getSharedBotContactsService(),
       onEvent: (ev) => broadcastLiveEvent(workbenchRoomsEnabled && ev.type?.startsWith("room_")
         ? { ...ev, ownerOnly: true } : ev),
-      restoreLocalTasks: workbenchRoomsEnabled,
-      enableScheduleTimer: ROOMS_FEATURE_ENABLED && enableRoomScheduleTimer,
+      restoreLocalTasks: roomsEnabled,
+      enableScheduleTimer: roomsEnabled && enableRoomScheduleTimer,
     });
-  if ((ROOMS_FEATURE_ENABLED || workbenchRoomsEnabled) && agentHub && typeof agentHub.setRoomService === "function" && !agentHub.roomService) {
+  if (roomsEnabled && agentHub && typeof agentHub.setRoomService === "function" && !agentHub.roomService) {
     agentHub.setRoomService(roomService);
   }
   const handleRoomsRoute = createRoomsHttpHandler({
@@ -4419,13 +4418,13 @@ export function createUiRouter({
       return true;
     }
 
-    if (!ROOMS_FEATURE_ENABLED && pathname.startsWith("/api/ui/rooms") && (!workbenchRooms || pathname.includes("/webhooks/"))) {
+    if (!roomsEnabled && pathname.startsWith("/api/ui/rooms")) {
       sendJson(res, 404, { ok: false, error: "Not Found" }, SECURITY_HEADERS);
       return true;
     }
 
     if (
-      ((ROOMS_FEATURE_ENABLED || workbenchRooms) && pathname.startsWith("/api/ui/rooms")) ||
+      ((roomsEnabled && (ROOMS_FEATURE_ENABLED || workbenchRooms)) && pathname.startsWith("/api/ui/rooms")) ||
       pathname.startsWith("/api/ui/bot-templates") ||
       pathname.startsWith("/api/ui/questions") ||
       pathname.startsWith("/api/ui/policy")
@@ -4533,7 +4532,7 @@ export function createUiRouter({
       }
       const uiVersion = staticAssets.getVersion();
       const quota = sessionCtl.getQuotaCached?.() || null;
-      const rooms = ROOMS_FEATURE_ENABLED || workbenchRooms ? roomService.listRooms() : [];
+      const rooms = roomsEnabled && (ROOMS_FEATURE_ENABLED || workbenchRooms) ? roomService.listRooms() : [];
       const pendingQuestions = roomService.listPendingQuestions({ limit: 40 });
       const pendingQuestionCount = roomService.countPendingQuestions();
       const globalPolicy = roomService.getGlobalPolicy();

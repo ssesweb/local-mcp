@@ -84,7 +84,16 @@ function history(home, read) {
   }
 }
 
+const ROLLOUT_RECEIPT_CACHE_LIMIT = 256;
 const rolloutReceiptCache = new Map();
+
+function cacheRolloutReceipt(cacheKey, receipt) {
+  rolloutReceiptCache.delete(cacheKey);
+  rolloutReceiptCache.set(cacheKey, receipt);
+  while (rolloutReceiptCache.size > ROLLOUT_RECEIPT_CACHE_LIMIT) {
+    rolloutReceiptCache.delete(rolloutReceiptCache.keys().next().value);
+  }
+}
 
 function findRolloutFiles(home, threadId) {
   const root = path.join(home, "sessions");
@@ -120,6 +129,7 @@ function readDesktopTurnFromRollout(home, threadId, clientId) {
     const cacheKey = `${filePath}:${stat.size}:${stat.mtimeMs}:${clientId}`;
     if (rolloutReceiptCache.has(cacheKey)) {
       const cached = rolloutReceiptCache.get(cacheKey);
+      cacheRolloutReceipt(cacheKey, cached);
       if (cached) return cached;
       continue;
     }
@@ -166,7 +176,7 @@ function readDesktopTurnFromRollout(home, threadId, clientId) {
     } catch {
       receipt = null;
     }
-    rolloutReceiptCache.set(cacheKey, receipt);
+    cacheRolloutReceipt(cacheKey, receipt);
     if (receipt) return receipt;
   }
   return null;

@@ -6,7 +6,6 @@ import { promisify } from "node:util";
 
 import { isAntigravityOfficialAcpOnly } from "../../core/config.js";
 import {
-  ISSUE_CODES,
   applyAvailabilityToProbe,
   createStructuredError,
   evaluateEngineAvailability,
@@ -1722,12 +1721,6 @@ export function createAntigravityAdapter({
           steerStrategy: "agentapi_inject",
         };
       }
-      if (!headless && !agentApiReady && !findAgyCli()) {
-        await winState.refresh();
-        if (winState.get().detected && cuaClient) {
-          return await pushViaCua({ engine: "antigravity", message, title, cwd, mode: "steer", cuaClient });
-        }
-      }
       return { supported: false, reason: "antigravity_daemon_offline" };
     },
 
@@ -1741,7 +1734,6 @@ export function createAntigravityAdapter({
       asUser = true,
       headless = false,
       noCliFallback = false,
-      deliveryMode = "auto",
       taskId = null,
       store = null,
     }) {
@@ -1861,30 +1853,7 @@ export function createAntigravityAdapter({
         try {
           return await sendViaAgentApi();
         } catch (err) {
-          if (err?.issue === ISSUE_CODES.QUARANTINED && !agyCli) {
-            await winState.refresh();
-            if (winState.get().detected) {
-              return await pushViaCua({ engine: "antigravity", message, title, cuaClient });
-            }
-            throw err;
-          }
           if (!agyCli || noCliFallback) throw err;
-        }
-      }
-
-      // A running desktop window has the MCP and approval context the caller
-      // selected. Do not silently redirect it to the standalone agy CLI.
-      if (!officialAcpOnly && !headless && !noCliFallback) {
-        await winState.refresh();
-        if (winState.get().detected) {
-          return await pushViaCua({
-            engine: "antigravity",
-            message,
-            title,
-            cwd,
-            mode: deliveryMode === "interrupt" ? "interrupt" : deliveryMode === "steer" ? "steer" : "send",
-            cuaClient,
-          });
         }
       }
 
@@ -1897,7 +1866,7 @@ export function createAntigravityAdapter({
           cuaClient,
           message,
           title,
-          allowCuaFallback: true,
+          allowCuaFallback: false,
         });
         if (guard.cuaResult) return guard.cuaResult;
         const payload = title ? `[${title}]\n${message}` : message;

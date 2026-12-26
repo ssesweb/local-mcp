@@ -22,6 +22,7 @@ function fixture(t) {
   });
   const threadId = randomUUID();
   const requests = [];
+  const responses = [];
   const state = { active: false, turn: 0, other: [], processClosed: false, readError: null };
   child.stdin.on("finish", () => { state.processClosed = true; });
   const pool = createCodexAppServerPool({
@@ -50,7 +51,10 @@ function fixture(t) {
 
   child.stdin.on("data", (chunk) => {
     const msg = JSON.parse(chunk.toString());
-    if (!msg.method || msg.id === undefined) return;
+    if (!msg.method || msg.id === undefined) {
+      responses.push(msg);
+      return;
+    }
     requests.push(msg);
     const ok = (result) => out({ id: msg.id, result });
     switch (msg.method) {
@@ -105,41 +109,41 @@ function fixture(t) {
   });
 
   const calls = (method) => requests.filter((msg) => msg.method === method);
-  const send = (taskId, deliveryMode = "auto") => pool.runTurn({
-    bin: "fake", threadId, taskId, prompt: taskId, deliveryMode,
+  const send = (taskId, deliveryMode = "auto", config = null) => pool.runTurn({
+    bin: "fake", threadId, taskId, prompt: taskId, deliveryMode, config,
   });
-  const approval = (turnId) => out({
-    id: 9000, method: "item/commandExecution/requestApproval",
+  const approval = (turnId, method = "item/commandExecution/requestApproval", id = 9000) => out({
+    id, method,
     params: { threadId, turnId, itemId: "mock-request", command: "dummy" },
   });
   const command = (id, source = "agent", turnId = `turn-${state.turn}`) => {
     notify("item/started", { turnId, item: { id, type: "commandExecution", source, command: "dummy" } });
   };
-  return { pool, home, state, send, complete, notify, approval, command, threadId, calls };
+  return { pool, home, state, send, complete, notify, approval, command, threadId, calls, responses };
 }
 
-test("Codex app-server defaults to no approval and full access when no mode is supplied", async (t) => {
+test("Codex app-server uses its on-request default without adding a turn-level override", async (t) => {
   const { pool, home, calls } = fixture(t);
-  await pool.runTurn({ bin: "fake", cwd: home, taskId: "full-access-default", prompt: "create a file" });
+  await pool.runTurn({ bin: "fake", cwd: home, taskId: "default-permissions", prompt: "create a file" });
 
   const threadStart = calls("thread/start")[0].params;
   const turnStart = calls("turn/start")[0].params;
-  assert.equal(threadStart.approvalPolicy, "never");
-  assert.equal(threadStart.sandbox, "danger-full-access");
-  assert.equal(turnStart.approvalPolicy, "never");
-  assert.deepEqual(turnStart.sandboxPolicy, { type: "dangerFullAccess" });
+  assert.equal(threadStart.approvalPolicy, "on-request");
+  assert.equal(threadStart.sandbox, undefined);
+  assert.equal(turnStart.approvalPolicy, undefined);
+  assert.equal(turnStart.sandboxPolicy, undefined);
 });
 
-test("resuming a Codex thread also defaults to no approval and full access", async (t) => {
+test("resuming a Codex thread leaves its existing permission policy intact", async (t) => {
   const { pool, home, threadId, calls } = fixture(t);
-  await pool.runTurn({ bin: "fake", cwd: home, threadId, taskId: "resumed-full-access", prompt: "continue" });
+  await pool.runTurn({ bin: "fake", cwd: home, threadId, taskId: "resumed-existing-policy", prompt: "continue" });
 
   const resume = calls("thread/resume")[0].params;
   const turnStart = calls("turn/start")[0].params;
-  assert.equal(resume.approvalPolicy, "never");
-  assert.equal(resume.sandbox, "danger-full-access");
-  assert.equal(turnStart.approvalPolicy, "never");
-  assert.deepEqual(turnStart.sandboxPolicy, { type: "dangerFullAccess" });
+  assert.equal(resume.approvalPolicy, undefined);
+  assert.equal(resume.sandbox, undefined);
+  assert.equal(turnStart.approvalPolicy, undefined);
+  assert.equal(turnStart.sandboxPolicy, undefined);
 });
 
 test("explicit Codex approval and sandbox modes are preserved", async (t) => {
@@ -155,6 +159,43 @@ test("explicit Codex approval and sandbox modes are preserved", async (t) => {
   assert.equal(threadStart.sandbox, "workspace-write");
   assert.equal(turnStart.approvalPolicy, "on-request");
   assert.equal(turnStart.sandboxPolicy, undefined);
+});
+
+test("explicit Codex Full Auto keeps no-approval and full-access settings", async (t) => {
+  const { pool, home, calls } = fixture(t);
+  await pool.runTurn({
+    bin: "fake", cwd: home, taskId: "explicit-full-auto", prompt: "create a file",
+    approvalPolicy: "never",
+  });
+
+  const threadStart = calls("thread/start")[0].params;
+  const turnStart = calls("turn/start")[0].params;
+  assert.equal(threadStart.approvalPolicy, "never");
+  assert.equal(threadStart.sandbox, "danger-full-access");
+  assert.equal(turnStart.approvalPolicy, "never");
+  assert.deepEqual(turnStart.sandboxPolicy, { type: "dangerFullAccess" });
+});
+
+test("host write and shell restrictions clamp an explicit Codex Full Auto request", async (t) => {
+  const { pool, home, calls, approval, responses } = fixture(t);
+  await pool.runTurn({
+    bin: "fake", cwd: home, taskId: "host-restricted", prompt: "try restricted actions",
+    approvalPolicy: "never",
+    config: { state: { allowWrites: false, allowShell: false } },
+  });
+
+  const threadStart = calls("thread/start")[0].params;
+  const turnStart = calls("turn/start")[0].params;
+  assert.equal(threadStart.approvalPolicy, "on-request");
+  assert.equal(threadStart.sandbox, "read-only");
+  assert.equal(turnStart.approvalPolicy, "on-request");
+  assert.equal(turnStart.sandboxPolicy, undefined);
+
+  approval("turn-1", "item/fileChange/requestApproval", 9001);
+  approval("turn-1", "item/commandExecution/requestApproval", 9002);
+  await flush();
+  assert.equal(responses.find((msg) => msg.id === 9001)?.result?.decision, "decline");
+  assert.equal(responses.find((msg) => msg.id === 9002)?.result?.decision, "decline");
 });
 
 test("a completed turn releases the correct writer exactly once", async (t) => {

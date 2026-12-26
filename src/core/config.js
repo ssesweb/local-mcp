@@ -551,6 +551,7 @@ export function createRuntimeConfig({ cwd = process.cwd(), env = process.env, co
     linuxDesktop: String(env.LOCALMCP_LINUX_DESKTOP ?? "").trim(),
     linuxHyprlandTools: String(env.LOCALMCP_HYPRLAND_TOOLS ?? "").trim(),
     allowAgents: (env.ALLOW_AGENTS ?? "1") === "1",
+    workbenchRoomsEnabled: env.LOCALMCP_WORKBENCH_ROOMS_ENABLED === "1",
     relaxToolAnnotations: parseEnvFlag(env.LOCALMCP_RELAX_TOOL_ANNOTATIONS),
     sensitivePathGuard: (env.SENSITIVE_PATH_GUARD ?? "1") !== "0",
     allowPublicShare: (env.ALLOW_PUBLIC_SHARE ?? "1") === "1",
@@ -612,6 +613,7 @@ export function createRuntimeConfig({ cwd = process.cwd(), env = process.env, co
       state.linuxDesktop = String(pick("LOCALMCP_LINUX_DESKTOP") ?? "").trim();
       state.linuxHyprlandTools = String(pick("LOCALMCP_HYPRLAND_TOOLS") ?? "").trim();
       state.allowAgents = (pick("ALLOW_AGENTS") ?? "1") === "1";
+      state.workbenchRoomsEnabled = pick("LOCALMCP_WORKBENCH_ROOMS_ENABLED") === "1";
       if (Object.prototype.hasOwnProperty.call(parsed, "LOCALMCP_RELAX_TOOL_ANNOTATIONS")) {
         runtimeRelaxOverride = null;
         state.relaxToolAnnotations = parseEnvFlag(parsed.LOCALMCP_RELAX_TOOL_ANNOTATIONS);

@@ -45,6 +45,14 @@ import {
   mergeBotMcpServers,
 } from "../../bots/cli-inject.js";
 
+function hasHostPermissionRestrictions(config) {
+  const state = config?.state;
+  return Boolean(
+    (state && (state.allowWrites === false || state.allowShell === false)) ||
+    config?.isReadOnlyMode?.()
+  );
+}
+
 export function parseCodexLine(line, state) {
   try {
     const obj = JSON.parse(line);
@@ -312,17 +320,19 @@ export function createCodexAdapter({
     }) {
       const effectiveConfig = dispatchConfig || config || null;
       const wantsDesktop = profile === "desktop";
-      const readOnly = wantsDesktop && (config?.isReadOnlyMode?.() ?? !(
-        config?.state?.allowWrites || config?.state?.allowShell || config?.state?.allowUnsafeShell
-      ));
-      const restrictedSandbox = readOnly ? "read-only" : sandbox;
+      const hostState = effectiveConfig?.state;
+      const hostRestricted = hasHostPermissionRestrictions(effectiveConfig);
+      const readOnly = wantsDesktop && hostRestricted;
+      const restrictedSandbox = hostState?.allowWrites === false || effectiveConfig?.isReadOnlyMode?.()
+        ? "read-only"
+        : sandbox;
       const approval = approvalPolicy || mode;
       const bin = findBin();
       const cliAuthed = Boolean(bin && inspectCodexAuth({ home: effectiveHome, env: effectiveEnv }).loggedIn);
       if (profile === "rpc" && (foreground || !bin || !cliAuthed)) {
         throw new Error("Codex app-server is unavailable; native RPC is required.");
       }
-      if (!wantsDesktop && (foreground || !bin || !cliAuthed)) {
+      if (!hostRestricted && !wantsDesktop && (foreground || !bin || !cliAuthed)) {
         await winState.refresh();
         if (winState.get().detected) {
           const cuaRes = await pushViaCua({ engine: "codex", message: prompt, title, cwd, newSession: true, cuaClient });
@@ -345,6 +355,9 @@ export function createCodexAdapter({
         appServerOption === true ||
         typeof spawnAppServer === "function" ||
         (await detectAppServerSupport(bin));
+      if (hostRestricted && !wantRpc) {
+        throw new Error("Codex CLI cannot enforce the LocalMCP write and shell restrictions.");
+      }
       let fallbackReason = "";
       if (wantsDesktop) {
         if (!wantRpc) throw new Error("Codex desktop dispatch requires app-server support");
@@ -378,7 +391,7 @@ export function createCodexAdapter({
           return fallbackReason ? { ...launched, fallbackReason } : launched;
         } catch (err) {
           if (
-            wantsDesktop ||
+            hostRestricted || wantsDesktop ||
             profile === "rpc" ||
             appServerOption === true ||
             typeof spawnAppServer === "function" ||
@@ -456,7 +469,10 @@ export function createCodexAdapter({
       return codexRpc.getSessionStatus(sessionId);
     },
     writerReleased: codexRpc.writerReleased,
-    async steer({ targetId = "", message, title = "", cwd, model = "", effort = "", mode = "", profile = "", taskId, store } = {}) {
+    async steer({ targetId = "", message, title = "", cwd, model = "", effort = "", mode = "", profile = "", taskId, store, config: dispatchConfig = null } = {}) {
+      if (hasHostPermissionRestrictions(dispatchConfig || config)) {
+        return { supported: false, reason: "host_permissions_restricted" };
+      }
       const cleanSid = String(targetId || "").trim();
       const resolvedSteerCwd = cwd ? resolveCwdPath(cwd) : "";
       if (cleanSid && codexRpc.hasActiveSession(cleanSid)) {
@@ -501,12 +517,13 @@ export function createCodexAdapter({
     },
     async pushMessage({ targetId = "", message, title = "", cwd, model = "", effort = "", mode = "", profile = "", deliveryMode = "auto", foreground = false, taskId, store, strictNativePermission = false, botContext = null, config: dispatchConfig = null }) {
       const effectiveConfig = dispatchConfig || config || null;
+      const hostRestricted = hasHostPermissionRestrictions(effectiveConfig);
       const bin = findBin();
       const cliAuthed = Boolean(bin && inspectCodexAuth({ home: effectiveHome, env: effectiveEnv }).loggedIn);
       if (strictNativePermission && (!bin || !targetId || !cliAuthed || foreground || !resolveCodexApprovalPolicy(mode))) {
         throw new Error("Codex native permission policy cannot be enforced for this session.");
       }
-      if (foreground || !bin || !targetId || !cliAuthed) {
+      if (!hostRestricted && (foreground || !bin || !targetId || !cliAuthed)) {
         await winState.refresh();
         if (winState.get().detected && (foreground || !bin || !targetId || !cliAuthed)) {
           return await pushViaCua({
@@ -528,7 +545,7 @@ export function createCodexAdapter({
         cuaClient,
         message,
         title,
-        allowCuaFallback: !strictNativePermission,
+        allowCuaFallback: !strictNativePermission && !hostRestricted,
       });
       if (guard.cuaResult) return guard.cuaResult;
 
@@ -539,6 +556,9 @@ export function createCodexAdapter({
         appServerOption === true ||
         typeof spawnAppServer === "function" ||
         (await detectAppServerSupport(bin));
+      if (hostRestricted && (!wantRpc || !targetId)) {
+        throw new Error("Codex CLI cannot enforce the LocalMCP write and shell restrictions.");
+      }
       if (wantRpc && targetId) {
         try {
           return await codexRpc.runTurn({
@@ -559,7 +579,7 @@ export function createCodexAdapter({
           });
         } catch (err) {
           if (err?.code === "CODEX_ACTIVE_WRITER" && isUuid(targetId)) {
-            if (strictNativePermission) throw err;
+            if (strictNativePermission || hostRestricted) throw err;
             const queued = await desktop.pushExisting({
               threadId: targetId,
               cwd: resolvedPushCwd || cwd,
@@ -571,7 +591,7 @@ export function createCodexAdapter({
             throw err;
           }
           if (
-            strictNativePermission || profile === "rpc" ||
+            hostRestricted || strictNativePermission || profile === "rpc" ||
             appServerOption === true ||
             typeof spawnAppServer === "function" ||
             codexRpc.hasInitializedClient(bin)

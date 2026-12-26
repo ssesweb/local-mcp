@@ -1569,6 +1569,29 @@ test("Short session IDs resolve across immediate new_session index, task store, 
   );
   assert.equal(apiCalls.length, 0);
 
+  let cuaCalls = 0;
+  const targetScopedFallback = createAntigravityAdapter({
+    findLsExe: () => "language_server_mock",
+    findAgyCli: () => "",
+    findActiveHub: () => ({ pid: process.pid, httpPort: 54399, csrfToken: "csrf-target-cua" }),
+    homeDir,
+    env: {},
+    cuaClient: {
+      async callTool() {
+        cuaCalls += 1;
+        return { structuredContent: { windows: [{ window_id: 12, pid: 34, app_name: "Antigravity", title: "Antigravity" }] } };
+      },
+    },
+    execAgentApi: async () => {
+      throw createMacQuarantineError({ engine: "antigravity", bin: "/Applications/Antigravity.app/Contents/MacOS/Antigravity" });
+    },
+  });
+  await assert.rejects(
+    () => targetScopedFallback.pushMessage({ targetId: createdUuid, message: "must stay on this conversation" }),
+    /macOS Gatekeeper quarantine/
+  );
+  assert.equal(cuaCalls, 0, "an existing conversation ID cannot be substituted with an unverified desktop window");
+
   // 5. Multi-hit prefix collision fails fast with ambiguous_session_id and lists candidates.
   await mkdir(path.join(brainDir, collideUuidA), { recursive: true });
   await mkdir(path.join(brainDir, collideUuidB), { recursive: true });

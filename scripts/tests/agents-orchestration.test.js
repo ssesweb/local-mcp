@@ -277,7 +277,7 @@ test("Antigravity keeps the VS Code hub transport when language_server.exe is ab
   assert.equal(spawnCalls.length, 0);
 });
 
-test("Antigravity uses the open desktop window before falling back to agy CLI", async t => {
+test("Antigravity uses the open desktop window for new sessions and keeps existing IDs on session-aware transports", async t => {
   const dir = await temporary(t);
   const spawnCalls = [];
   const cuaCalls = [];
@@ -338,8 +338,8 @@ test("Antigravity uses the open desktop window before falling back to agy CLI", 
     targetId: randomUUID(),
     message: "continue in the open editor",
   });
-  assert.equal(pushed.transport, "cua_ui");
-  assert.equal(spawnCalls.length, 0);
+  assert.equal(pushed.transport, "agy_cli");
+  assert.equal(spawnCalls.length, 1);
 });
 
 test("Antigravity existing-session baseline prevents stale old-reply completion and handles same-text & input_required resumes", async t => {

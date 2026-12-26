@@ -20625,7 +20625,13 @@ async function refreshBotTemplates({ silent = false } = {}) {
 }
 
 async function refreshRoomsList({ silent = false } = {}) {
-  if (!state.capabilities.workbenchRooms) return;
+  if (!state.capabilities.workbenchRooms) {
+    state.rooms = [];
+    if (!silent && state.roomModal === "templates") {
+      await refreshBotTemplates({ silent });
+    }
+    return;
+  }
   const deviceId = activeUiDeviceId();
   const res = await apiFetch("/api/ui/rooms");
   if (activeUiDeviceId() !== deviceId) return;

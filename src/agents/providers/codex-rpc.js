@@ -5,6 +5,7 @@ import path from "node:path";
 
 import { getSqliteSync } from "../../core/sqlite.js";
 import { normalizeEffortToken, resolveEngineDispatchDefaults } from "../model-catalog.js";
+import { ENGINE_PERMISSION_SPECS, resolveCodexApprovalPolicy } from "../permission-modes.js";
 import { stripExtendedPathPrefix } from "../project-grouping.js";
 import { ensureCodexProjectRegistered } from "../projects.js";
 import { sanitizeSensitiveText } from "../store.js";
@@ -812,6 +813,12 @@ export function createCodexAppServerPool({
     if (!isFileChange && !isCommand && !isUserInput) {
       return Promise.resolve({});
     }
+    if (isFileChange && run?.config?.state?.allowWrites === false) {
+      return Promise.resolve({ decision: "decline" });
+    }
+    if (isCommand && run?.config?.state?.allowShell === false) {
+      return Promise.resolve({ decision: "decline" });
+    }
 
     const requestId = String(params.approvalId || params.itemId || `codex_req_${rawRpcId}`);
     const command = typeof params.command === "string" ? params.command : "";
@@ -1203,10 +1210,20 @@ export function createCodexAppServerPool({
     const effectiveModel = resolvedDefaults.model;
     const cleanEffort = normalizeEffortToken(resolvedDefaults.effort);
 
-    const cleanApprovalPolicy = ["untrusted", "on-failure", "on-request", "never"].includes(String(approvalPolicy || "").trim())
-      ? String(approvalPolicy).trim()
-      : "never";
-    const effectiveSandbox = sandbox || "danger-full-access";
+    const requestedApprovalPolicy = resolveCodexApprovalPolicy(approvalPolicy);
+    const hostState = config?.state;
+    const hostBlocksWrites = hostState?.allowWrites === false;
+    const hostBlocksShell = hostState?.allowShell === false;
+    let cleanApprovalPolicy = requestedApprovalPolicy;
+    let effectiveSandbox = String(sandbox || "").trim();
+    if (requestedApprovalPolicy === "never" && !effectiveSandbox && !hostBlocksWrites && !hostBlocksShell) {
+      effectiveSandbox = "danger-full-access";
+    }
+    if (hostBlocksWrites) effectiveSandbox = "read-only";
+    if (hostBlocksShell) cleanApprovalPolicy = "on-request";
+    const applyApprovalPolicy = Boolean(requestedApprovalPolicy || hostBlocksShell);
+    const applySandbox = Boolean(effectiveSandbox);
+    const defaultApprovalPolicy = ENGINE_PERMISSION_SPECS.codex.defaultMode;
     let resolvedThreadId = cleanThreadId;
     if (!resolvedThreadId) {
       let botThreadConfig = null;
@@ -1241,8 +1258,8 @@ export function createCodexAppServerPool({
       const baseStartParams = {
         cwd: cleanCwd,
         ...(effectiveModel ? { model: effectiveModel } : {}),
-        approvalPolicy: cleanApprovalPolicy,
-        sandbox: effectiveSandbox,
+        approvalPolicy: cleanApprovalPolicy || defaultApprovalPolicy,
+        ...(effectiveSandbox ? { sandbox: effectiveSandbox } : {}),
       };
       const enrichedStartParams = {
         ...baseStartParams,
@@ -1387,7 +1404,8 @@ export function createCodexAppServerPool({
         const resumed = await resumeThread(entry, {
           threadId: cleanThreadId,
           ...(resolvedProjectCwd ? { cwd: resolvedProjectCwd } : {}),
-          approvalPolicy: cleanApprovalPolicy, sandbox: effectiveSandbox,
+          ...(applyApprovalPolicy ? { approvalPolicy: cleanApprovalPolicy || defaultApprovalPolicy } : {}),
+          ...(applySandbox ? { sandbox: effectiveSandbox } : {}),
         });
         if (resumed?.thread?.status?.type === "active") {
           releaseWriter({ entry, threadId: cleanThreadId, diskLogger });
@@ -1425,6 +1443,7 @@ export function createCodexAppServerPool({
     const run = {
       taskId: taskId || `codex_rpc_${Date.now()}_${randomBytes(6).toString("hex")}`,
       threadId: resolvedThreadId,
+      config,
       turnId: "",
       turnReadyResolve,
       turnReadyPromise,
@@ -1465,7 +1484,7 @@ export function createCodexAppServerPool({
         input: [{ type: "text", text: prompt }],
         ...(effectiveModel ? { model: effectiveModel } : {}),
         ...(cleanEffort ? { effort: cleanEffort } : {}),
-        approvalPolicy: cleanApprovalPolicy,
+        ...(applyApprovalPolicy ? { approvalPolicy: cleanApprovalPolicy || defaultApprovalPolicy } : {}),
         ...(effectiveSandbox === "danger-full-access" ? {
           sandboxPolicy: { type: "dangerFullAccess" },
         } : {}),

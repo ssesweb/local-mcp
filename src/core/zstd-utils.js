@@ -394,6 +394,7 @@ export async function streamZstdLines(
       });
       const zs = zlib.createZstdDecompress({ chunkSize });
       try {
+        rs.on("error", (err) => zs.destroy(err));
         for await (const buf of rs.pipe(zs)) {
           consumeOutput(buf);
         }
