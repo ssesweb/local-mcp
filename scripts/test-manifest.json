@@ -54,6 +54,7 @@
   "scripts/tests/cli-bootstrap.test.js",
   "scripts/tests/cli-stdio.test.js",
   "scripts/tests/client-core.test.js",
+  "scripts/tests/cloud-continuity-skill-pack.test.js",
   "scripts/tests/cn-access-fallback.test.js",
   "scripts/tests/codex-notify-tracking.test.js",
   "scripts/tests/codex-rpc-writer-handoff.test.js",
