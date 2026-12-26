@@ -5,7 +5,7 @@ import { mkdir, writeFile, utimes } from "node:fs/promises";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { createAgentHub, markTaskResultUnverified } from "../../src/agents/hub.js";
-import { createDesktopDispatch, readDesktopLatestTurn, wakeVSCodeCodexThread } from "../../src/agents/providers/codex-desktop.js";
+import { createDesktopDispatch, readDesktopLatestTurn, readDesktopTurn, wakeVSCodeCodexThread } from "../../src/agents/providers/codex-desktop.js";
 import { resolveSessionControlCapabilities } from "../../src/agents/session-control.js";
 import { createRuntimeConfig } from "../../src/core/config.js";
 import { createSessionController } from "../../src/ui/sessions/controller.js";
@@ -174,6 +174,44 @@ test("VS Code wake records failure and survives reload without repeating permiss
   assert.equal(await createDesktopDispatch(options).inspect({ ...task, ...patch }), null);
   assert.equal(attempts, 1);
 });
+
+test("Codex rollout receipt tracks the exact queued client message when SQLite projection lags", async t => {
+  const home = await temporary(t);
+  const codexHome = path.join(home, ".codex");
+  const logDir = path.join(codexHome, "sessions", "2026", "12", "26");
+  await mkdir(logDir, { recursive: true });
+  const db = new DatabaseSync(path.join(codexHome, "thread_history_1.sqlite"));
+  try {
+    db.exec("CREATE TABLE thread_turns(thread_id,turn_id,status,error_json,rollout_ordinal)");
+    db.exec("CREATE TABLE thread_items(thread_id,turn_id,item_type,item_json,rollout_ordinal)");
+  } finally {
+    db.close();
+  }
+
+  const clientId = "22222222-2222-4222-8222-222222222222";
+  const turnId = "33333333-3333-4333-8333-333333333333";
+  const log = path.join(logDir, `rollout-2026-12-26-${threadId}.jsonl`);
+  const prefix = [
+    { type: "session_meta", payload: { id: threadId } },
+    { type: "turn_context", payload: { turn_id: turnId } },
+    { type: "event_msg", payload: { type: "task_started", turn_id: turnId } },
+    { type: "event_msg", payload: { type: "user_message", client_id: clientId, message: "write a file" } },
+    { type: "response_item", payload: { type: "custom_tool_call", name: "exec", status: "completed" } },
+    { type: "event_msg", payload: { type: "mcp_tool_call_end", turn_id: turnId } },
+  ];
+  await writeFile(log, prefix.map(row => JSON.stringify(row)).join("\n") + "\n", "utf8");
+
+  const running = readDesktopTurn(codexHome, threadId, clientId);
+  assert.deepEqual(running, { id: turnId, status: "inProgress" });
+
+  await writeFile(log, [...prefix, {
+    type: "event_msg",
+    payload: { type: "task_complete", turn_id: turnId, last_agent_message: "file written" },
+  }].map(row => JSON.stringify(row)).join("\n") + "\n", "utf8");
+  const completed = readDesktopTurn(codexHome, threadId, clientId);
+  assert.deepEqual(completed, { id: turnId, status: "completed", text: "file written" });
+});
+
 
 test("a short TTL does not open VS Code when too little claim time remains", async () => {
   let wakes = 0;

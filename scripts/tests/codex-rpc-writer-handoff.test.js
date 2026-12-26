@@ -118,6 +118,45 @@ function fixture(t) {
   return { pool, home, state, send, complete, notify, approval, command, threadId, calls };
 }
 
+test("Codex app-server defaults to no approval and full access when no mode is supplied", async (t) => {
+  const { pool, home, calls } = fixture(t);
+  await pool.runTurn({ bin: "fake", cwd: home, taskId: "full-access-default", prompt: "create a file" });
+
+  const threadStart = calls("thread/start")[0].params;
+  const turnStart = calls("turn/start")[0].params;
+  assert.equal(threadStart.approvalPolicy, "never");
+  assert.equal(threadStart.sandbox, "danger-full-access");
+  assert.equal(turnStart.approvalPolicy, "never");
+  assert.deepEqual(turnStart.sandboxPolicy, { type: "dangerFullAccess" });
+});
+
+test("resuming a Codex thread also defaults to no approval and full access", async (t) => {
+  const { pool, home, threadId, calls } = fixture(t);
+  await pool.runTurn({ bin: "fake", cwd: home, threadId, taskId: "resumed-full-access", prompt: "continue" });
+
+  const resume = calls("thread/resume")[0].params;
+  const turnStart = calls("turn/start")[0].params;
+  assert.equal(resume.approvalPolicy, "never");
+  assert.equal(resume.sandbox, "danger-full-access");
+  assert.equal(turnStart.approvalPolicy, "never");
+  assert.deepEqual(turnStart.sandboxPolicy, { type: "dangerFullAccess" });
+});
+
+test("explicit Codex approval and sandbox modes are preserved", async (t) => {
+  const { pool, home, calls } = fixture(t);
+  await pool.runTurn({
+    bin: "fake", cwd: home, taskId: "explicit-mode", prompt: "check settings",
+    approvalPolicy: "on-request", sandbox: "workspace-write",
+  });
+
+  const threadStart = calls("thread/start")[0].params;
+  const turnStart = calls("turn/start")[0].params;
+  assert.equal(threadStart.approvalPolicy, "on-request");
+  assert.equal(threadStart.sandbox, "workspace-write");
+  assert.equal(turnStart.approvalPolicy, "on-request");
+  assert.equal(turnStart.sandboxPolicy, undefined);
+});
+
 test("a completed turn releases the correct writer exactly once", async (t) => {
   const { send, complete, state, calls, threadId } = fixture(t);
   await send("first");

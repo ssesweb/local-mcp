@@ -1,9 +1,7 @@
 import { escHtml as esc } from "/assets/markdown.js";
 
-export const PREVIEW_ROOMS_HIDDEN = true;
-
-export function renderRoomScopeBarMarkup({ scope = "all", roomCount = 0, copy = {}, icons = {} } = {}) {
-  if (PREVIEW_ROOMS_HIDDEN) return "";
+export function renderRoomScopeBarMarkup({ enabled = false, scope = "all", roomCount = 0, copy = {}, icons = {} } = {}) {
+  if (!enabled) return "";
   const c = copy || {};
   const tabs = [
     { id: "all", label: c.scopeAll || "All", disabled: false },
@@ -113,6 +111,7 @@ export function renderRoomItemMarkup(room, { activeRoomId = "", formatRelativeTi
 }
 
 export function renderRoomsListSectionMarkup({
+  enabled = false,
   rooms = [],
   activeRoomId = "",
   scope = "all",
@@ -121,7 +120,7 @@ export function renderRoomsListSectionMarkup({
   copy = {},
   icons = {},
 } = {}) {
-  if (PREVIEW_ROOMS_HIDDEN) return "";
+  if (!enabled) return "";
   if (scope === "direct") return "";
   const c = copy || {};
   const q = String(searchQuery || "").trim().toLowerCase();

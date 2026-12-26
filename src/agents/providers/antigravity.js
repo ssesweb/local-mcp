@@ -47,7 +47,7 @@ import {
   isUuid,
   resolveCwdPath,
 } from "./bin-resolve.js";
-import { createWindowProbeState, spawnAsyncCli } from "./cli-runner.js";
+import { createWindowProbeState, formatCuaDispatchResult, spawnAsyncCli } from "./cli-runner.js";
 import {
   BACKGROUND_TASK_STALE_TIMEOUT_MS,
   DEFAULT_STALE_REPLY_WAIT_WINDOW_MS,
@@ -220,6 +220,11 @@ export function extractAntigravityPlanModelFromMetadata(meta) {
   return "";
 }
 
+function markRoomTurn(text, taskId, store) {
+  if (!taskId || !store?.getTask?.(taskId)?.fromAgent?.startsWith("room:")) return text;
+  return `[LocalMCP room task ${taskId}]\n${text}`;
+}
+
 export function createAntigravityAdapter({
   findLsExe: findLsExeOverride,
   findAgyCli: findAgyCliOverride,
@@ -339,6 +344,12 @@ export function createAntigravityAdapter({
     return findExecutable(["agy"], extras);
   };
 
+  // Recent Windows VS Code installs expose the hub through agy.exe without
+  // shipping a separate language_server.exe beside it. Keep the native hub
+  // transport in that case instead of treating the open VS Code session as
+  // CLI-only.
+  const findAgentApiExe = () => findLsExe() || (findActiveHub() ? findAgyCli() : "");
+
   // Bound decoded bytes, including compressed replies from older daemons.
   async function readProbeText(res) {
     if (!res.body?.[Symbol.asyncIterator]) return res.text();
@@ -457,9 +468,9 @@ export function createAntigravityAdapter({
     if (isOfficialAcpOnly()) {
       throw new Error("Antigravity agentapi is disabled in Official ACP Only mode.");
     }
-    const lsExe = findLsExe();
+    const lsExe = findAgentApiExe();
     if (!lsExe) {
-      throw new Error("Antigravity language_server binary not found on this machine.");
+      throw new Error("Antigravity Agent API executable not found on this machine.");
     }
     const hub = findActiveHub();
     if (!hub) {
@@ -538,10 +549,11 @@ export function createAntigravityAdapter({
         return applyAvailabilityToProbe(baseProbe, availability);
       }
       const lsExe = findLsExe();
+      const agentApiExe = findAgentApiExe();
       const guiExe = findBundledAppExecutable("antigravity");
       const desktopExe = lsExe || guiExe;
-      const hub = lsExe ? findActiveHub() : null;
-      const agentApiReady = Boolean(lsExe && hub);
+      const hub = agentApiExe ? findActiveHub() : null;
+      const agentApiReady = Boolean(agentApiExe && hub);
       const win = winState.get();
       const windowDetected = Boolean(agentApiReady || win.detected);
       const desktopInstalled = Boolean(desktopExe || windowDetected);
@@ -566,7 +578,7 @@ export function createAntigravityAdapter({
         bundledBin: Boolean(lsExe || agyCli),
         windowDetected,
         hasAgyCli: Boolean(agyCli),
-        executable: agentApiReady ? lsExe : agyCli || desktopExe || "",
+        executable: agentApiReady ? agentApiExe : agyCli || desktopExe || "",
         dataDir: resolveDaemonDir(),
         transport,
         foregroundHint: agentApiReady
@@ -597,7 +609,7 @@ export function createAntigravityAdapter({
     listSessions({ limit = 10 } = {}) {
       const brainDirs = resolveBrainDirs();
       const officialAcpOnly = isOfficialAcpOnly();
-      const agentApiReady = !officialAcpOnly && Boolean(findLsExe() && findActiveHub());
+      const agentApiReady = !officialAcpOnly && Boolean(findAgentApiExe() && findActiveHub());
       const agyCli = findAgyCli();
       const pushReady = Boolean(agentApiReady || agyCli);
       const maxDirs = Math.max(1, Math.min(Number(limit) || 10, 30));
@@ -737,7 +749,8 @@ export function createAntigravityAdapter({
       taskId,
       store,
     }) {
-      const lsExe = findLsExe();
+      prompt = markRoomTurn(prompt, taskId, store);
+      const lsExe = findAgentApiExe();
       const activeHub = findActiveHub();
       const agentApiReady = Boolean(lsExe && activeHub);
       const agyCli = findAgyCli();
@@ -920,6 +933,24 @@ export function createAntigravityAdapter({
           return await startProjectScopedForeground();
         } catch (err) {
           if (!agyCli || !taskId || !store) throw err;
+        }
+      }
+
+      // Keep a live desktop conversation in its native UI context. Falling back
+      // to agy CLI here starts a separate process without the desktop MCP setup.
+      if (!headless) {
+        await winState.refresh();
+        if (winState.get().detected) {
+          const cuaRes = await pushViaCua({
+            engine: "antigravity",
+            message: prompt,
+            title,
+            cwd: cwd || "",
+            strictProjectWindow: shouldScopeWorkspace,
+            newSession: true,
+            cuaClient,
+          });
+          return formatCuaDispatchResult(cuaRes);
         }
       }
 
@@ -1196,6 +1227,14 @@ export function createAntigravityAdapter({
                 `Waiting for subagent ${activeSub.subId.slice(0, 8)}`,
             };
           }
+        }
+        if (!waitingMetaHint && !runningHint &&
+            task.fromAgent?.startsWith("room:") && task.taskId && tail.roomTaskId === task.taskId &&
+            ["agentapi", "agentapi_connectrpc"].includes(task.transport) &&
+            !tail.skippedLines && lastEntry?.type === "PLANNER_RESPONSE" && lastEntry.source === "MODEL" &&
+            lastEntry.status === "DONE" && !lastEntry.tool_calls?.length && typeof lastEntry.content === "string" && lastEntry.content.trim()) {
+          return { status: "completed", statusMessage: "Antigravity room reply received",
+            result: { summary: sanitizeSensitiveText(lastEntry.content.trim()) } };
         }
         return unverifiedReply();
       }
@@ -1540,7 +1579,7 @@ export function createAntigravityAdapter({
           // Fall back to agentapi metadata probe below.
         }
       }
-      if (!metaRunning && !metaKnownIdle && hasBrainDir && findLsExe() && activeHub) {
+      if (!metaRunning && !metaKnownIdle && hasBrainDir && findAgentApiExe() && activeHub) {
         try {
           const { stdout } = await runAgentApi(["get-conversation-metadata", cleanSid], 5_000);
           const text = String(stdout || "").trim();
@@ -1603,7 +1642,7 @@ export function createAntigravityAdapter({
         return { supported: false, reason: "antigravity_official_acp_only" };
       }
       const activeHub = findActiveHub();
-      const agentApiReady = Boolean(findLsExe() && activeHub);
+      const agentApiReady = Boolean(findAgentApiExe() && activeHub);
       const canUseLiveRpc = Boolean(activeHub) && hasLiveRpcTransport;
       if (!headless && cleanTargetId && isUuid(cleanTargetId) && agentApiReady) {
         if (canUseLiveRpc) {
@@ -1620,7 +1659,7 @@ export function createAntigravityAdapter({
                 allowDefaultFallback: true,
               });
               let enumPlanModel = resolvedModel.enumModel || "";
-              if (!enumPlanModel && findLsExe()) {
+              if (!enumPlanModel && findAgentApiExe()) {
                 try {
                   const { stdout } = await runAgentApi(["get-conversation-metadata", cleanTargetId], 5_000);
                   const meta = JSON.parse(String(stdout || "{}"));
@@ -1702,9 +1741,11 @@ export function createAntigravityAdapter({
       asUser = true,
       headless = false,
       noCliFallback = false,
+      deliveryMode = "auto",
       taskId = null,
       store = null,
     }) {
+      message = markRoomTurn(message, taskId, store);
       const cleanTargetId = String(targetId || "").trim();
       if (!cleanTargetId) {
         await winState.refresh();
@@ -1733,7 +1774,7 @@ export function createAntigravityAdapter({
       const baseline = captureTranscriptBaseline(cleanTargetId, resolveTranscriptBrainDir(cleanTargetId), getNow());
       const officialAcpOnly = isOfficialAcpOnly();
       const activeHub = officialAcpOnly ? null : findActiveHub();
-      const agentApiReady = !officialAcpOnly && Boolean(findLsExe() && activeHub);
+      const agentApiReady = !officialAcpOnly && Boolean(findAgentApiExe() && activeHub);
       const agyCli = findAgyCli();
       const hasExplicitModelOrEffort = Boolean(String(model || "").trim() || String(effort || "").trim());
       const resolvedFollowUp = hasExplicitModelOrEffort
@@ -1778,7 +1819,7 @@ export function createAntigravityAdapter({
                   allowDefaultFallback: true,
                 });
             let enumPlanModel = resolvedModel.enumModel || "";
-            if (!enumPlanModel && findLsExe()) {
+            if (!enumPlanModel && findAgentApiExe()) {
               try {
                 const { stdout } = await runAgentApi(["get-conversation-metadata", cleanTargetId], 5_000);
                 const meta = JSON.parse(String(stdout || "{}"));
@@ -1828,6 +1869,22 @@ export function createAntigravityAdapter({
             throw err;
           }
           if (!agyCli || noCliFallback) throw err;
+        }
+      }
+
+      // A running desktop window has the MCP and approval context the caller
+      // selected. Do not silently redirect it to the standalone agy CLI.
+      if (!officialAcpOnly && !headless && !noCliFallback) {
+        await winState.refresh();
+        if (winState.get().detected) {
+          return await pushViaCua({
+            engine: "antigravity",
+            message,
+            title,
+            cwd,
+            mode: deliveryMode === "interrupt" ? "interrupt" : deliveryMode === "steer" ? "steer" : "send",
+            cuaClient,
+          });
         }
       }
 

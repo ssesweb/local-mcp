@@ -150,7 +150,6 @@ export function renderRoomHeaderMarkup({
   const members = Array.isArray(detail?.members) ? detail.members : [];
   const hasRunning =
     members.some((m) => m.status === "running" || m.status === "waiting") ||
-    Boolean(room.activeChain && Number(room.activeChain.stepCount || 0) > 0) ||
     room.status === "running" ||
     room.status === "arbitrating";
   const showChainBadge = Boolean(room.activeChain && Number(room.activeChain.stepCount || 0) > 0);
@@ -511,7 +510,7 @@ export function renderRoomTimelineMarkup({
         >
           ${liveAvatarHtml}
           <span class="room-telemetry-engine">@${esc(m.alias)}${deviceSuffix ? ` · ${esc(deviceSuffix)}` : ""}</span>
-          <span class="room-telemetry-stat">${esc(copy.telemetryLive || "Running")}</span>
+          <span class="room-telemetry-stat">${esc(m.status === "waiting" ? (copy.askPendingBadge || "Pending") : (copy.telemetryLive || "Running"))}</span>
           ${canDrill ? `<span class="room-telemetry-link">${icons.arrowUpRight || icons.externalLink || ""}</span>` : ""}
         </button>
       `;

@@ -2478,6 +2478,9 @@ export function createUiRouter({
       pingPeer,
     });
 
+  // This instance can opt its signed-in workbench into local groups during the preview.
+  const workbenchRoomsEnabled = Boolean(config.state.artifactDir &&
+    existsSync(path.join(config.state.artifactDir, "workbench-rooms.enabled")));
   const roomService =
     providedRoomService ||
     createRoomService({
@@ -2495,10 +2498,12 @@ export function createUiRouter({
       getExternalBotAdapter: () => getExternalBotAdapter(),
       getExternalAuthority,
       getSharedBotContactsService: () => getSharedBotContactsService(),
-      onEvent: (ev) => broadcastLiveEvent(ev),
+      onEvent: (ev) => broadcastLiveEvent(workbenchRoomsEnabled && ev.type?.startsWith("room_")
+        ? { ...ev, ownerOnly: true } : ev),
+      restoreLocalTasks: workbenchRoomsEnabled,
       enableScheduleTimer: ROOMS_FEATURE_ENABLED && enableRoomScheduleTimer,
     });
-  if (ROOMS_FEATURE_ENABLED && agentHub && typeof agentHub.setRoomService === "function" && !agentHub.roomService) {
+  if ((ROOMS_FEATURE_ENABLED || workbenchRoomsEnabled) && agentHub && typeof agentHub.setRoomService === "function" && !agentHub.roomService) {
     agentHub.setRoomService(roomService);
   }
   const handleRoomsRoute = createRoomsHttpHandler({
@@ -4207,6 +4212,7 @@ export function createUiRouter({
       return true;
     }
     const isPeerReadonly = Boolean(peerAuth && peerAuth.permission === "readonly");
+    const workbenchRooms = workbenchRoomsEnabled && isOwner && !peerAuth && !peerContext;
     const effectiveCapabilities = isPeerReadonly
       ? {
           ...config.getCapabilities(),
@@ -4219,7 +4225,7 @@ export function createUiRouter({
           gui: false,
           agents: false,
         }
-      : config.getCapabilities();
+      : { ...config.getCapabilities(), workbenchRooms };
 
     if (pathname.startsWith("/api/ui/bots/external/") || /^\/api\/ui\/bots\/[a-zA-Z0-9_-]{1,100}\/external(?:\/(?:revoke|reset|challenge|permissions|deliveries\/[a-zA-Z0-9_-]{1,128}\/cancel))?$/.test(pathname)) {
       if (!isOwner || peerContext || peerAuth) { sendJson(res, 403, { ok: false, error: "Owner authorization required" }, SECURITY_HEADERS); return true; }
@@ -4413,13 +4419,13 @@ export function createUiRouter({
       return true;
     }
 
-    if (!ROOMS_FEATURE_ENABLED && pathname.startsWith("/api/ui/rooms")) {
+    if (!ROOMS_FEATURE_ENABLED && pathname.startsWith("/api/ui/rooms") && (!workbenchRooms || pathname.includes("/webhooks/"))) {
       sendJson(res, 404, { ok: false, error: "Not Found" }, SECURITY_HEADERS);
       return true;
     }
 
     if (
-      (ROOMS_FEATURE_ENABLED && pathname.startsWith("/api/ui/rooms")) ||
+      ((ROOMS_FEATURE_ENABLED || workbenchRooms) && pathname.startsWith("/api/ui/rooms")) ||
       pathname.startsWith("/api/ui/bot-templates") ||
       pathname.startsWith("/api/ui/questions") ||
       pathname.startsWith("/api/ui/policy")
@@ -4527,7 +4533,7 @@ export function createUiRouter({
       }
       const uiVersion = staticAssets.getVersion();
       const quota = sessionCtl.getQuotaCached?.() || null;
-      const rooms = ROOMS_FEATURE_ENABLED ? roomService.listRooms() : [];
+      const rooms = ROOMS_FEATURE_ENABLED || workbenchRooms ? roomService.listRooms() : [];
       const pendingQuestions = roomService.listPendingQuestions({ limit: 40 });
       const pendingQuestionCount = roomService.countPendingQuestions();
       const globalPolicy = roomService.getGlobalPolicy();

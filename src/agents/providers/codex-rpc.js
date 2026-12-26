@@ -1205,7 +1205,8 @@ export function createCodexAppServerPool({
 
     const cleanApprovalPolicy = ["untrusted", "on-failure", "on-request", "never"].includes(String(approvalPolicy || "").trim())
       ? String(approvalPolicy).trim()
-      : "on-request";
+      : "never";
+    const effectiveSandbox = sandbox || "danger-full-access";
     let resolvedThreadId = cleanThreadId;
     if (!resolvedThreadId) {
       let botThreadConfig = null;
@@ -1241,7 +1242,7 @@ export function createCodexAppServerPool({
         cwd: cleanCwd,
         ...(effectiveModel ? { model: effectiveModel } : {}),
         approvalPolicy: cleanApprovalPolicy,
-        ...(sandbox ? { sandbox } : {}),
+        sandbox: effectiveSandbox,
       };
       const enrichedStartParams = {
         ...baseStartParams,
@@ -1386,7 +1387,7 @@ export function createCodexAppServerPool({
         const resumed = await resumeThread(entry, {
           threadId: cleanThreadId,
           ...(resolvedProjectCwd ? { cwd: resolvedProjectCwd } : {}),
-          ...(approvalPolicy ? { approvalPolicy: cleanApprovalPolicy } : {}),
+          approvalPolicy: cleanApprovalPolicy, sandbox: effectiveSandbox,
         });
         if (resumed?.thread?.status?.type === "active") {
           releaseWriter({ entry, threadId: cleanThreadId, diskLogger });
@@ -1464,7 +1465,10 @@ export function createCodexAppServerPool({
         input: [{ type: "text", text: prompt }],
         ...(effectiveModel ? { model: effectiveModel } : {}),
         ...(cleanEffort ? { effort: cleanEffort } : {}),
-        ...(approvalPolicy ? { approvalPolicy: cleanApprovalPolicy } : {}),
+        approvalPolicy: cleanApprovalPolicy,
+        ...(effectiveSandbox === "danger-full-access" ? {
+          sandboxPolicy: { type: "dangerFullAccess" },
+        } : {}),
         cwd: cleanCwd,
       });
       if (!run.turnId && turnRes?.turn?.id) {
