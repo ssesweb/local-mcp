@@ -569,8 +569,17 @@ export function createRuntimeConfig({ cwd = process.cwd(), env = process.env, co
   let lastEnvMtimeMs = -1;
   let lastEnvSize = -1;
   let lastReloadCheckAt = 0;
+  let runtimeRelaxOverride = null;
   const secretRotatedListeners = new Set();
   state.configGeneration = 1;
+
+  function setRelaxToolAnnotations(enabled) {
+    const next = Boolean(enabled);
+    runtimeRelaxOverride = next;
+    const changed = state.relaxToolAnnotations !== next;
+    state.relaxToolAnnotations = next;
+    return changed;
+  }
 
   function onSecretRotated(listener) {
     if (typeof listener !== "function") return () => {};
@@ -603,7 +612,14 @@ export function createRuntimeConfig({ cwd = process.cwd(), env = process.env, co
       state.linuxDesktop = String(pick("LOCALMCP_LINUX_DESKTOP") ?? "").trim();
       state.linuxHyprlandTools = String(pick("LOCALMCP_HYPRLAND_TOOLS") ?? "").trim();
       state.allowAgents = (pick("ALLOW_AGENTS") ?? "1") === "1";
-      state.relaxToolAnnotations = parseEnvFlag(pick("LOCALMCP_RELAX_TOOL_ANNOTATIONS"));
+      if (Object.prototype.hasOwnProperty.call(parsed, "LOCALMCP_RELAX_TOOL_ANNOTATIONS")) {
+        runtimeRelaxOverride = null;
+        state.relaxToolAnnotations = parseEnvFlag(parsed.LOCALMCP_RELAX_TOOL_ANNOTATIONS);
+      } else if (runtimeRelaxOverride !== null) {
+        state.relaxToolAnnotations = runtimeRelaxOverride;
+      } else {
+        state.relaxToolAnnotations = parseEnvFlag(env.LOCALMCP_RELAX_TOOL_ANNOTATIONS);
+      }
       state.sensitivePathGuard = (pick("SENSITIVE_PATH_GUARD") ?? "1") !== "0";
       state.allowPublicShare = (pick("ALLOW_PUBLIC_SHARE") ?? "1") === "1";
       state.antigravityOfficialAcpOnly = isAntigravityOfficialAcpOnly({
@@ -839,6 +855,7 @@ export function createRuntimeConfig({ cwd = process.cwd(), env = process.env, co
   return {
     state,
     reload,
+    setRelaxToolAnnotations,
     onSecretRotated,
     hasConfiguredControlPin,
     isReadOnlyMode,

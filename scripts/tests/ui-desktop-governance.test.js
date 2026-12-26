@@ -3653,6 +3653,74 @@ test("Desktop RuntimeManager persists relaxToolAnnotations, writes session env, 
   const seededManager = new RuntimeManager(root, { dataDir: seededDir });
   t.after(() => seededManager.dispose());
   assert.equal(seededManager.settings.relaxToolAnnotations, true);
+
+  // 5. Attached headless backends receive relaxToolAnnotations via POST /__local_admin/reload
+  const receivedBodies = [];
+  const reloadSrv = createHttpServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      if (req.method === "POST" && req.url === "/__local_admin/reload") {
+        receivedBodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}"));
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, reloaded: true }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+  });
+  await new Promise((r) => reloadSrv.listen(0, "127.0.0.1", r));
+  t.after(() => new Promise((r) => reloadSrv.close(r)));
+  const headlessPort = reloadSrv.address().port;
+
+  const attachedDir = await temporary(t);
+  const attachedManager = new RuntimeManager(root, { dataDir: attachedDir });
+  t.after(() => attachedManager.dispose());
+  attachedManager.ensureBackendSse = () => {};
+  attachedManager.ensurePeerUiSse = () => {};
+  attachedManager.phase = "connected";
+  attachedManager.sessionPort = headlessPort;
+  attachedManager.sessionSecret = "headless-secret-1234";
+  attachedManager.attachedHeadless = {
+    pid: process.pid,
+    port: headlessPort,
+    dataDir: path.join(attachedDir, "external-headless"),
+    instanceId: "cli:desktop-prelogin",
+    provider: "cloudflare_auth",
+    publicOrigin: "https://example.invalid",
+  };
+  attachedManager.saveSettings({ relaxToolAnnotations: false });
+  await attachedManager.waitForPendingReload();
+  attachedManager.saveSettings({ relaxToolAnnotations: true });
+  await attachedManager.waitForPendingReload();
+  assert.deepEqual(receivedBodies, [{ relaxToolAnnotations: false }, { relaxToolAnnotations: true }]);
+
+  // 6. Runtime config override applies when headless envFilePath is absent or omits the flag
+  const headlessCfg = createRuntimeConfig({
+    cwd: attachedDir,
+    env: {
+      DOTENV_CONFIG_PATH: path.join(attachedDir, "unused-headless.env"),
+      SECRET_KEY: "headless-secret-1234",
+    },
+  });
+  assert.equal(headlessCfg.state.relaxToolAnnotations, false);
+  assert.equal(headlessCfg.setRelaxToolAnnotations(true), true);
+  assert.equal(headlessCfg.state.relaxToolAnnotations, true);
+  assert.equal(headlessCfg.reload({ force: true }), false);
+  assert.equal(headlessCfg.state.relaxToolAnnotations, true);
+  const partialEnvPath = path.join(attachedDir, "partial.env");
+  await writeFile(partialEnvPath, "ALLOW_WRITES=1\n", "utf8");
+  const partialCfg = createRuntimeConfig({
+    cwd: attachedDir,
+    env: { DOTENV_CONFIG_PATH: partialEnvPath, SECRET_KEY: "headless-secret-1234" },
+  });
+  assert.equal(partialCfg.setRelaxToolAnnotations(true), true);
+  await writeFile(partialEnvPath, "ALLOW_WRITES=0\n", "utf8");
+  assert.equal(partialCfg.reload({ force: true }), true);
+  assert.equal(partialCfg.state.relaxToolAnnotations, true, "reload of env file without flag must keep runtime override");
+  await writeFile(partialEnvPath, "ALLOW_WRITES=0\nLOCALMCP_RELAX_TOOL_ANNOTATIONS=0\n", "utf8");
+  assert.equal(partialCfg.reload({ force: true }), true);
+  assert.equal(partialCfg.state.relaxToolAnnotations, false, "explicit env file value must supersede runtime override");
 });
 
 test("buildServerInstructions skill catalog enforces global dedup, 60-char truncation, 100-item cap, and 8000-char budget", async t => {

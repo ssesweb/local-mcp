@@ -5899,6 +5899,9 @@ class RuntimeManager extends EventEmitter {
     this.phaseDetail = "";
     this.connectedAt = new Date().toISOString();
     this.ensureBackendSse(candidate.port, candidate.secret);
+    if (this.settings.relaxToolAnnotations) {
+      void this.notifyBackendReload(candidate.port, candidate.secret).catch(() => {});
+    }
     this.writeAppLog(
       "info",
       `Attached to running headless tunnel on ${candidate.publicOrigin} (pid=${candidate.pid}, port=${candidate.port}, provider=${this.activeProvider})`
@@ -7045,7 +7048,13 @@ class RuntimeManager extends EventEmitter {
     try {
       const res = await fetch(`http://127.0.0.1:${port}/__local_admin/reload`, {
         method: "POST",
-        headers: { "x-secret-key": secret },
+        headers: {
+          "x-secret-key": secret,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          relaxToolAnnotations: Boolean(this.settings.relaxToolAnnotations),
+        }),
         signal: AbortSignal.timeout(2000),
       });
       return res.ok;
@@ -12742,7 +12751,13 @@ class RuntimeManager extends EventEmitter {
       try {
         const res = await fetch(`http://127.0.0.1:${port}/__local_admin/reload`, {
           method: "POST",
-          headers: { "x-secret-key": secret },
+          headers: {
+            "x-secret-key": secret,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            relaxToolAnnotations: Boolean(this.settings.relaxToolAnnotations),
+          }),
           signal: AbortSignal.timeout(5000),
         });
         return res.ok;
