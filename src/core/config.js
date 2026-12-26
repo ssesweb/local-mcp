@@ -551,8 +551,6 @@ export function createRuntimeConfig({ cwd = process.cwd(), env = process.env, co
     linuxDesktop: String(env.LOCALMCP_LINUX_DESKTOP ?? "").trim(),
     linuxHyprlandTools: String(env.LOCALMCP_HYPRLAND_TOOLS ?? "").trim(),
     allowAgents: (env.ALLOW_AGENTS ?? "1") === "1",
-    geminiAutoReconnect: (env.GEMINI_AUTO_RECONNECT ?? "1") !== "0" && String(env.GEMINI_AUTO_RECONNECT ?? "1").trim().toLowerCase() !== "false",
-    geminiCheckpointRelay: (env.GEMINI_CHECKPOINT_RELAY ?? "1") !== "0" && String(env.GEMINI_CHECKPOINT_RELAY ?? "1").trim().toLowerCase() !== "false",
     relaxToolAnnotations: parseEnvFlag(env.LOCALMCP_RELAX_TOOL_ANNOTATIONS),
     sensitivePathGuard: (env.SENSITIVE_PATH_GUARD ?? "1") !== "0",
     allowPublicShare: (env.ALLOW_PUBLIC_SHARE ?? "1") === "1",
@@ -605,8 +603,6 @@ export function createRuntimeConfig({ cwd = process.cwd(), env = process.env, co
       state.linuxDesktop = String(pick("LOCALMCP_LINUX_DESKTOP") ?? "").trim();
       state.linuxHyprlandTools = String(pick("LOCALMCP_HYPRLAND_TOOLS") ?? "").trim();
       state.allowAgents = (pick("ALLOW_AGENTS") ?? "1") === "1";
-      state.geminiAutoReconnect = (pick("GEMINI_AUTO_RECONNECT") ?? "1") !== "0" && String(pick("GEMINI_AUTO_RECONNECT") ?? "1").trim().toLowerCase() !== "false";
-      state.geminiCheckpointRelay = (pick("GEMINI_CHECKPOINT_RELAY") ?? "1") !== "0" && String(pick("GEMINI_CHECKPOINT_RELAY") ?? "1").trim().toLowerCase() !== "false";
       state.relaxToolAnnotations = parseEnvFlag(pick("LOCALMCP_RELAX_TOOL_ANNOTATIONS"));
       state.sensitivePathGuard = (pick("SENSITIVE_PATH_GUARD") ?? "1") !== "0";
       state.allowPublicShare = (pick("ALLOW_PUBLIC_SHARE") ?? "1") === "1";
