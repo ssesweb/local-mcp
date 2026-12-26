@@ -939,3 +939,35 @@ test("preview release notes emit 3 structured user-facing sections, domain group
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("preview-release.yml normalizes single-artifact flattened downloads across all 5 targets", () => {
+  const wf = readFileSync(path.join(REPO_ROOT, ".github", "workflows", "preview-release.yml"), "utf8");
+  const downloadIdx = wf.indexOf("- name: Download verified preview artifacts in parallel");
+  const normalizeIdx = wf.indexOf("- name: Normalize single-artifact download layout");
+  const publishIdx = wf.indexOf("- name: Publish immutable archive Pre-release");
+
+  assert.ok(downloadIdx > 0, "download step must exist");
+  assert.ok(normalizeIdx > downloadIdx, "normalize step must run right after download step");
+  assert.ok(publishIdx > normalizeIdx, "normalize step must run before publish step");
+
+  const normalizeStep = wf.slice(normalizeIdx, publishIdx);
+  for (const envName of ["RUN_ANDROID", "RUN_WIN", "RUN_MAC", "RUN_LINUX", "RUN_NPM"]) {
+    assert.match(normalizeStep, new RegExp(`^\\s*${envName}:\\s*\\$\\{\\{\\s*needs\\.prepare\\.outputs\\.run_`, "m"));
+  }
+  assert.ok(normalizeStep.includes("[ -d verified-artifacts ] || exit 0"), "missing verified-artifacts dir guard");
+  assert.ok(normalizeStep.includes("preview-*) continue ;;"), "must preserve existing preview-* directories");
+
+  const targets = [
+    ["RUN_ANDROID", "preview-android", "LocalMCP-android-preview.apk"],
+    ["RUN_WIN", "preview-windows", "LocalMCP-preview-win-x64.msi"],
+    ["RUN_MAC", "preview-macos", "LocalMCP-preview-mac-arm64.dmg"],
+    ["RUN_LINUX", "preview-linux", "LocalMCP-preview-linux-x64.*"],
+    ["RUN_NPM", "preview-npm", "*.tgz"],
+  ];
+  for (const [envVar, dirName, sigFile] of targets) {
+    assert.ok(normalizeStep.includes(`"\${${envVar}}" = "true"`), `missing flag guard for ${envVar}`);
+    assert.ok(normalizeStep.includes(`! -d verified-artifacts/${dirName}`), `missing dir guard for ${dirName}`);
+    assert.ok(normalizeStep.includes(`verified-artifacts/${sigFile}`), `missing signature check for ${sigFile}`);
+    assert.ok(normalizeStep.includes(`move_root_into ${dirName}`), `missing move target ${dirName}`);
+  }
+});

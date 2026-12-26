@@ -61,6 +61,7 @@ jobs:
           node mobile-rn/scripts/check-rn-i18n.mjs
           npm --prefix mobile-rn run typecheck
           node --test scripts/tests/client-core.test.js scripts/tests/mobile-rn-contract.test.js scripts/tests/mobile-rn-ui-parity-gate.test.js
+          npm run desktop:ui
           npm run check
 
       - name: Setup JDK 21

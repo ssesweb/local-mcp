@@ -1089,6 +1089,46 @@ jobs:
           path: verified-artifacts
           merge-multiple: false
 
+      - name: Normalize single-artifact download layout
+        env:
+          RUN_ANDROID: ${{ needs.prepare.outputs.run_android }}
+          RUN_WIN: ${{ needs.prepare.outputs.run_win }}
+          RUN_MAC: ${{ needs.prepare.outputs.run_mac }}
+          RUN_LINUX: ${{ needs.prepare.outputs.run_linux }}
+          RUN_NPM: ${{ needs.prepare.outputs.run_npm }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          [ -d verified-artifacts ] || exit 0
+
+          move_root_into() {
+            local dest="verified-artifacts/$1"
+            mkdir -p "$dest"
+            local item base
+            for item in verified-artifacts/*; do
+              base="$(basename "$item")"
+              case "$base" in
+                preview-*) continue ;;
+              esac
+              mv "$item" "$dest/"
+            done
+          }
+
+          if [ "${RUN_ANDROID}" = "true" ] && [ ! -d verified-artifacts/preview-android ] && [ -f verified-artifacts/LocalMCP-android-preview.apk ]; then
+            move_root_into preview-android
+          elif [ "${RUN_WIN}" = "true" ] && [ ! -d verified-artifacts/preview-windows ] && [ -f verified-artifacts/LocalMCP-preview-win-x64.msi ]; then
+            move_root_into preview-windows
+          elif [ "${RUN_MAC}" = "true" ] && [ ! -d verified-artifacts/preview-macos ] && [ -f verified-artifacts/LocalMCP-preview-mac-arm64.dmg ]; then
+            move_root_into preview-macos
+          elif [ "${RUN_LINUX}" = "true" ] && [ ! -d verified-artifacts/preview-linux ] && compgen -G "verified-artifacts/LocalMCP-preview-linux-x64.*" >/dev/null; then
+            move_root_into preview-linux
+          elif [ "${RUN_NPM}" = "true" ] && [ ! -d verified-artifacts/preview-npm ] && compgen -G "verified-artifacts/*.tgz" >/dev/null; then
+            move_root_into preview-npm
+          fi
+
+          find verified-artifacts -maxdepth 2 -mindepth 1 | sort
+
       - name: Publish immutable archive Pre-release (v<ver>) and update rolling preview pointer
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
