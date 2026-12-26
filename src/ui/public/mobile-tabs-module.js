@@ -242,6 +242,7 @@ export function renderAskUserQuestionCardMarkup(
 }
 
 export function renderMobileQuickAddPopoverMarkup({
+  workbenchRooms = false,
   open = false,
   isAndroid = false,
   batchMode = false,
@@ -262,6 +263,9 @@ export function renderMobileQuickAddPopoverMarkup({
             </button>`
           : ""
       }
+      ${workbenchRooms ? `<button type="button" class="topbar-more-item" data-action="room-open-create-modal">
+        <span class="topbar-more-item-main">${icons.layers || icons.plus || "+"}<span>${esc(c.quickNewRoom || "New Group Room")}</span></span>
+      </button>` : ""}
       <div class="topbar-more-divider"></div>
       <button type="button" class="topbar-more-item" data-action="room-open-templates-modal">
         <span class="topbar-more-item-main">${icons.sliders || ""}<span>${esc(c.templatesTitle || "Bot Templates")}</span></span>

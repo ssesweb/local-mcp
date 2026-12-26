@@ -768,7 +768,9 @@ export async function pushViaCua({
   if (!win) {
     const proj = extractProjectBasename(cwd);
     if (proj && enforceProject) {
-      throw new Error(`No running desktop window found for '${cleanEngine}' matching project '${proj}'.`);
+      const error = new Error(`No running desktop window found for '${cleanEngine}' matching project '${proj}'.`);
+      error.code = "CUA_PROJECT_WINDOW_NOT_FOUND";
+      throw error;
     }
     throw new Error(`No running desktop window found for '${cleanEngine}'.`);
   }

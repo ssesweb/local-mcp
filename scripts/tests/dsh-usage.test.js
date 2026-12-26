@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { zstdCompressSync } from "node:zlib";
 import { collectDshUsage, mergeDshUsageSummary, scanDshUsage, scanDshUsageAsync } from "../../src/ui/sessions/dsh-usage.js";
-import { decompressZstdSync, isZstdMaxOutputError } from "../../src/core/zstd-utils.js";
+import { decompressZstdSync, isZstdMaxOutputError, streamZstdLines } from "../../src/core/zstd-utils.js";
 import { createDshUsageObserver } from "../../src/ui/sessions/dsh-usage-observer.js";
 import { removeUsageFixture } from "./helpers/usage-fixture.mjs";
 import { openUiDb } from "../../src/ui/ui-db.js";
@@ -189,4 +189,26 @@ test("DSH negative-caches unchanged broken files, streams async zstd, and avoids
   assert.equal(a2.complete, true);
   assert.equal(a2.scannedFiles, 0);
   assert.equal(a2.reusedFiles, 1);
+
+  await assert.rejects(
+    () => streamZstdLines(zstdFile, () => {}, { maxOutputBytes: 16 }),
+    (err) => isZstdMaxOutputError(err)
+  );
+
+  const truncatedFile = path.join(dir, "truncated-session.jsonl.zstd");
+  const incompleteFrame = zstdCompressSync(Buffer.from(line("c", 11))).subarray(0, 6);
+  writeFileSync(truncatedFile, Buffer.concat([zstdBuf, incompleteFrame]));
+  const streamedLines = [];
+  const truncatedResult = await streamZstdLines(truncatedFile, (value) => streamedLines.push(value.toString("utf8")));
+  assert.equal(truncatedResult.lines, 2);
+  assert.deepEqual(streamedLines, [line("a", 5).trimEnd(), line("b", 7).trimEnd()]);
+
+  const skippedFrame = Buffer.alloc(11);
+  skippedFrame.writeUInt32LE(0x184d2a50, 0);
+  skippedFrame.writeUInt32LE(3, 4);
+  const skippedOnlyFile = path.join(dir, "skipped-only.jsonl.zstd");
+  writeFileSync(skippedOnlyFile, Buffer.concat([skippedFrame, incompleteFrame]));
+  const skippedOnlyResult = await streamZstdLines(skippedOnlyFile, () => assert.fail("skippable frames have no output"));
+  assert.equal(skippedOnlyResult.totalBytes, 0);
+  assert.equal(skippedOnlyResult.lines, 0);
 });

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -83,6 +84,104 @@ function history(home, read) {
   }
 }
 
+const ROLLOUT_RECEIPT_CACHE_LIMIT = 256;
+const rolloutReceiptCache = new Map();
+
+function cacheRolloutReceipt(cacheKey, receipt) {
+  rolloutReceiptCache.delete(cacheKey);
+  rolloutReceiptCache.set(cacheKey, receipt);
+  while (rolloutReceiptCache.size > ROLLOUT_RECEIPT_CACHE_LIMIT) {
+    rolloutReceiptCache.delete(rolloutReceiptCache.keys().next().value);
+  }
+}
+
+function findRolloutFiles(home, threadId) {
+  const root = path.join(home, "sessions");
+  const archived = path.join(home, "archived_sessions");
+  const needle = String(threadId || "").toLowerCase();
+  const files = [];
+  const walk = (dir, depth, maxDepth) => {
+    if (!existsSync(dir)) return;
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      const target = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (depth < maxDepth) walk(target, depth + 1, maxDepth);
+      } else if (
+        entry.isFile() &&
+        /\.jsonl$/i.test(entry.name) &&
+        (!needle || entry.name.toLowerCase().includes(needle))
+      ) {
+        files.push(target);
+      }
+    }
+  };
+  walk(root, 0, 3);
+  walk(archived, 0, 0);
+  return files;
+}
+
+function readDesktopTurnFromRollout(home, threadId, clientId) {
+  for (const filePath of findRolloutFiles(home, threadId)) {
+    let stat;
+    try { stat = statSync(filePath); } catch { continue; }
+    const cacheKey = `${filePath}:${stat.size}:${stat.mtimeMs}:${clientId}`;
+    if (rolloutReceiptCache.has(cacheKey)) {
+      const cached = rolloutReceiptCache.get(cacheKey);
+      cacheRolloutReceipt(cacheKey, cached);
+      if (cached) return cached;
+      continue;
+    }
+    let matched = false;
+    let matchedTurnId = "";
+    let currentTurnId = "";
+    let finalText = "";
+    let receipt = null;
+    try {
+      const source = readFileSync(filePath, "utf8");
+      for (const line of source.split("\n")) {
+        if (!line.trim()) continue;
+        let row;
+        try { row = JSON.parse(line); } catch { continue; }
+        const payload = row?.payload || {};
+        if (row.type === "turn_context" && payload.turn_id) currentTurnId = String(payload.turn_id);
+        if (payload.type === "task_started" && payload.turn_id) currentTurnId = String(payload.turn_id);
+        if (payload.type === "user_message" && String(payload.client_id || "") === String(clientId)) {
+          matched = true;
+          matchedTurnId = String(payload.turn_id || currentTurnId || "");
+          continue;
+        }
+        if (!matched) continue;
+        const eventTurnId = String(payload.turn_id || payload.turn_attribution?.turn_id || "");
+        if (matchedTurnId && eventTurnId && eventTurnId !== matchedTurnId) continue;
+        if (payload.type === "task_complete") {
+          receipt = {
+            id: String(payload.turn_id || matchedTurnId || clientId),
+            status: "completed",
+            text: String(payload.last_agent_message || finalText || ""),
+          };
+          break;
+        }
+        if (payload.type === "task_aborted" || payload.type === "turn_aborted") {
+          receipt = { id: String(payload.turn_id || matchedTurnId || clientId), status: "interrupted" };
+          break;
+        }
+        if (payload.type === "agent_message" && payload.message) finalText = String(payload.message);
+      }
+      if (!receipt && matched) {
+        receipt = { id: matchedTurnId || String(clientId), status: "inProgress" };
+        if (finalText) receipt.text = finalText;
+      }
+    } catch {
+      receipt = null;
+    }
+    cacheRolloutReceipt(cacheKey, receipt);
+    if (receipt) return receipt;
+  }
+  return null;
+}
+
 export function readDesktopLatestTurn(home, threadId) {
   return history(home, (db) => db.prepare(
     "SELECT turn_id AS id, status FROM thread_turns WHERE thread_id=? ORDER BY rollout_ordinal DESC LIMIT 1"
@@ -92,7 +191,7 @@ export function readDesktopLatestTurn(home, threadId) {
 // Another server's thread/turns/list can report "interrupted" for a live turn.
 // Read the desktop's persisted turn and match our message, never the latest turn.
 export function readDesktopTurn(home, threadId, clientId) {
-  return history(home, (db) => {
+  const persisted = history(home, (db) => {
     const row = db.prepare(
       "SELECT t.turn_id, t.status, t.error_json FROM thread_turns t JOIN thread_items i " +
       "ON t.thread_id=i.thread_id AND t.turn_id=i.turn_id WHERE i.thread_id=? AND i.item_type='userMessage' " +
@@ -109,6 +208,7 @@ export function readDesktopTurn(home, threadId, clientId) {
     }
     return result;
   });
+  return persisted || readDesktopTurnFromRollout(home, threadId, clientId);
 }
 
 async function withServer(options, fn) {
@@ -346,12 +446,12 @@ export function createDesktopDispatch({
     // completion is still valid after a reload or a stale UI verification marker.
     const settled = terminalReceipt(task, turn);
     if (settled) return settled;
-    if (!turn && task.desktopQueueRemovalUnconfirmed) {
-      return { statusMessage: "Queue removal outcome is unknown; do not resend this message yet." };
-    }
     if (!turn && task.ttlMs && now() + 2000 >= Date.parse(task.createdAt) + task.ttlMs) {
       untrack(task);
       return failure("Desktop tracking timed out. Check the original thread before retrying.");
+    }
+    if (!turn && task.desktopQueueRemovalUnconfirmed) {
+      return { statusMessage: "Queue removal outcome is unknown; do not resend this message yet." };
     }
     if (!turn && queuePaused(task.sessionId)) {
       if (task.desktopQueuePauseReason === "previous_turn_interrupted") return null;

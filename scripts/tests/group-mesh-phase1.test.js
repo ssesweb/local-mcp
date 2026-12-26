@@ -10,6 +10,7 @@ import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { runInNewContext } from "node:vm";
 
+import { createAntigravityAdapter } from "../../src/agents/providers/antigravity.js";
 import { createAgentHub } from "../../src/agents/hub.js";
 import { createAuditLogger } from "../../src/core/audit.js";
 import { createAuthService } from "../../src/core/auth.js";
@@ -3277,4 +3278,187 @@ test("Mid-task room_post progress updates preserve distinct final reply while st
   assert.equal(agentMsgs2.length, 4, "Meta-ack after final room_post must still be deduplicated");
   assert.equal(agentMsgs2[3].meta?.terminalDeduped, true);
   assert.match(agentMsgs2[3].content, /60 MB\/s/);
+});
+
+
+test("an older room approval task survives reopening and reaches the named worker once", async (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "lmcp-room-receipt-"));
+  const uiDb = openUiDb(path.join(dir, "cache.sqlite"));
+  const tasks = new Map();
+  const deliveries = [];
+  let listener;
+  const hub = {
+    store: {
+      getTask: (id) => tasks.get(id),
+      onTaskUpdate(fn) { listener = fn; return () => { listener = null; }; },
+    },
+    async dispatchTask(args) {
+      deliveries.push(args.engine);
+      const task = { taskId: "task-" + deliveries.length, engine: args.engine, fromAgent: args.from_agent,
+        sessionId: args.engine + "-session", status: "working" };
+      tasks.set(task.taskId, task);
+      return { task };
+    },
+  };
+  const open = () => createRoomService({ uiDb, agentHub: hub, config: { state: { allowAgents: true, deviceId: "local" } },
+    restoreLocalTasks: true, enableScheduleTimer: false, remoteTaskPollMs: 25 });
+  let service = open();
+  t.after(() => { service.close(); uiDb.close(); rmSync(dir, { recursive: true, force: true }); });
+  const { room } = service.createRoom({ title: "Two replies", members: [
+    { alias: "antigravity", engine: "antigravity", setAsMaster: true }, { alias: "codex", engine: "codex" },
+  ] });
+  await service.postHumanMessage(room.id, { content: "both please reply" });
+  const first = tasks.get("task-1");
+  Object.assign(first, { status: "input_required", inputRequests: { result_verification: { requestId: "check" } } });
+  listener({ task: first });
+  assert.equal(service.getRoomDetail(room.id).members.find(m => m.engine === "antigravity").status, "waiting");
+  service.close();
+  // Older databases only saved the member's task, session, and parent anchor.
+  const master = uiDb.rooms.listMembers(room.id).find(m => m.engine === "antigravity");
+  assert.ok(master.telemetry.roomDispatch);
+  uiDb.rooms.updateMember(master.id, { telemetry: { roomDispatch: null } });
+  assert.equal(uiDb.rooms.getMember(master.id).telemetry.roomDispatch, null);
+  service = open();
+  await new Promise(resolve => setTimeout(resolve, 80));
+  let detail = service.getRoomDetail(room.id);
+  let masterMember = detail.members.find(m => m.engine === "antigravity");
+  assert.equal(masterMember.status, "waiting");
+  assert.equal(masterMember.currentTaskId, first.taskId);
+  assert.deepEqual(deliveries, ["antigravity"]);
+  assert.equal(detail.messages.filter(m => m.kind === "result").length, 0);
+
+  Object.assign(first, { status: "completed", result: { summary: "First reply. @codex please reply." } });
+  listener({ task: first });
+  await new Promise(resolve => setTimeout(resolve, 80));
+  assert.deepEqual(deliveries, ["antigravity", "codex"]);
+  const worker = tasks.get("task-2");
+  // A result written by another store instance has no in-process event.
+  for (const trg of service.repo.listTriggers(room.id)) service.updateTrigger(room.id, trg.id, { enabled: false });
+  Object.assign(worker, { status: "completed", result: { summary: "Second reply." } });
+  await new Promise(resolve => setTimeout(resolve, 100));
+  detail = service.getRoomDetail(room.id);
+  assert.equal(detail.room.status, "ready");
+  assert.ok(detail.members.every(m => !m.currentTaskId));
+  assert.deepEqual(detail.messages.filter(m => m.kind === "result").map(m => [m.senderEngine, m.parentSeq]), [["antigravity", 1], ["codex", 2]]);
+  service.close(); service = open();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(deliveries, ["antigravity", "codex"]);
+});
+
+test("Antigravity only completes the native user turn carrying this room task's receipt", async (t) => {
+  const brainDir = mkdtempSync(path.join(os.tmpdir(), "lmcp-room-turn-"));
+  t.after(() => rmSync(brainDir, { recursive: true, force: true }));
+  const sessionId = "12aaa111-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+  const task = { taskId: "tsk_a123456789abcdef", sessionId, transport: "agentapi_connectrpc", fromAgent: "room:r:human", status: "working" };
+  const dir = path.join(brainDir, sessionId, ".system_generated", "logs");
+  mkdirSync(dir, { recursive: true });
+  const adapter = createAntigravityAdapter({ brainDir, homeDir: brainDir, findActiveHub: () => null,
+    execAgentApi: async () => ({ stdout: "{}", stderr: "" }) });
+  const user = { source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE",
+    content: `<USER_REQUEST>\n[LocalMCP room task ${task.taskId}]\nreply\n</USER_REQUEST>` };
+  const final = { source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", content: "Done. @codex reply." };
+  const steps = Array.from({ length: 28 }, () => ({ type: "RUN_COMMAND", status: "DONE" }));
+  async function inspect(entries) {
+    writeFileSync(path.join(dir, "transcript.jsonl"), entries.map(e => JSON.stringify(e)).join("\n") + "\n");
+    return adapter.inspect(task);
+  }
+  const result = await inspect([user, ...steps, final]);
+  assert.equal(result.status, "completed");
+  assert.equal(result.result.summary, final.content);
+  const stale = await inspect([user, final, { ...user, content: "another request" }, final]);
+  assert.equal(stale.status, "input_required");
+  assert.ok(stale.inputRequests.result_verification);
+  const waiting = await inspect([user, { ...final, tool_calls: [{ id: "q", name: "ask_question", args: { question: "Continue?" } }] }]);
+  assert.equal(waiting.status, "input_required");
+  assert.ok(waiting.inputRequests.ask_question);
+});
+
+test("reopening a room preserves an approval wait until its exact task completes", async (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "lmcp-room-wait-"));
+  const uiDb = openUiDb(path.join(dir, "cache.sqlite"));
+  const tasks = new Map();
+  let listener;
+  const hub = {
+    store: {
+      getTask: (id) => tasks.get(id),
+      onTaskUpdate(fn) { listener = fn; return () => { listener = null; }; },
+    },
+    async dispatchTask(args) {
+      const task = { taskId: "wait-" + (tasks.size + 1), engine: args.engine, fromAgent: args.from_agent,
+        sessionId: args.engine + "-session", status: "working" };
+      tasks.set(task.taskId, task);
+      return { task };
+    },
+  };
+  const open = () => createRoomService({ uiDb, agentHub: hub, config: { state: { allowAgents: true, deviceId: "local" } },
+    restoreLocalTasks: true, enableScheduleTimer: false, remoteTaskPollMs: 25 });
+  let service = open();
+  t.after(() => { service.close(); uiDb.close(); rmSync(dir, { recursive: true, force: true }); });
+  const { room } = service.createRoom({ title: "Approval wait", members: [
+    { alias: "antigravity", engine: "antigravity", setAsMaster: true },
+  ] });
+  await service.postHumanMessage(room.id, { content: "wait for approval" });
+  const task = tasks.get("wait-1");
+  Object.assign(task, { status: "input_required", inputRequests: { approval: { requestId: "approval-1" } } });
+  listener({ task });
+  const waitingMember = service.getRoomDetail(room.id).members.find(member => member.engine === "antigravity");
+  assert.equal(waitingMember.status, "waiting", JSON.stringify({ taskStatus: task.status, currentTaskId: waitingMember.currentTaskId, taskId: task.taskId }));
+  service.close();
+
+  service = open();
+  await new Promise(resolve => setTimeout(resolve, 70));
+  let detail = service.getRoomDetail(room.id);
+  let agentMember = detail.members.find(member => member.engine === "antigravity");
+  assert.equal(detail.room.status, "running");
+  assert.equal(agentMember.status, "waiting", JSON.stringify({
+    memberStatus: agentMember.status,
+    hasCurrentTask: Boolean(agentMember.currentTaskId),
+    hasRoomDispatch: Boolean(agentMember.telemetry?.roomDispatch),
+    taskStatus: task.status,
+  }));
+  assert.equal(agentMember.currentTaskId, task.taskId);
+  assert.equal(detail.messages.filter(message => message.kind === "result").length, 0);
+
+  Object.assign(task, { status: "completed", result: { summary: "Approved and complete." } });
+  listener({ task });
+  await new Promise(resolve => setTimeout(resolve, 70));
+  detail = service.getRoomDetail(room.id);
+  agentMember = detail.members.find(member => member.engine === "antigravity");
+  assert.equal(detail.room.status, "ready");
+  assert.equal(agentMember.status, "ready");
+  assert.equal(agentMember.currentTaskId, "");
+  assert.equal(detail.messages.filter(message => message.kind === "result").length, 1);
+});
+
+test("completed and cancelled terminal tasks settle an idle arbitrating room", async (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "lmcp-room-settle-"));
+  const uiDb = openUiDb(path.join(dir, "cache.sqlite"));
+  const tasks = new Map();
+  const hub = {
+    store: { getTask: (id) => tasks.get(id), onTaskUpdate: () => () => {} },
+    async dispatchTask(args) {
+      const task = { taskId: "settle-" + (tasks.size + 1), engine: args.engine, fromAgent: args.from_agent,
+        sessionId: args.engine + "-session", status: "working" };
+      tasks.set(task.taskId, task);
+      return { task };
+    },
+  };
+  const service = createRoomService({ uiDb, agentHub: hub, config: { state: { allowAgents: true, deviceId: "local" } },
+    enableScheduleTimer: false });
+  t.after(() => { service.close(); uiDb.close(); rmSync(dir, { recursive: true, force: true }); });
+  const { room } = service.createRoom({ title: "Terminal status", members: [
+    { alias: "antigravity", engine: "antigravity", setAsMaster: true },
+  ] });
+
+  await service.postHumanMessage(room.id, { content: "finish the first turn" });
+  service.updateRoom(room.id, { status: "arbitrating" });
+  const completed = tasks.get("settle-1");
+  await service.handleTaskTerminal({ ...completed, status: "completed", result: { summary: "Done." } });
+  assert.equal(service.getRoomDetail(room.id).room.status, "ready");
+
+  await service.postHumanMessage(room.id, { content: "cancel the second turn" });
+  service.updateRoom(room.id, { status: "arbitrating" });
+  const cancelled = tasks.get("settle-2");
+  await service.handleTaskTerminal({ ...cancelled, status: "cancelled" });
+  assert.equal(service.getRoomDetail(room.id).room.status, "ready");
 });

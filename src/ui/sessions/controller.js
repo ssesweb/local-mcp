@@ -706,7 +706,7 @@ export function createSessionController({
         const currentTask = session.activeTaskId ? agentHub?.store?.getTask?.(session.activeTaskId) : overlayTask;
         if (overlaySettled && (!currentTask || currentTask.taskId === overlayTaskId ||
             ["completed", "failed", "cancelled", "canceled"].includes(currentTask.status))) {
-          const cal = resolveSessionTaskCalibration(agentHub, scheduleTaskInspectReconcile, [overlayTask], null, next);
+          const cal = resolveSessionTaskCalibration(agentHub, scheduleTaskInspectReconcile, [overlayTask], null, session);
           return { ...next, status: cal.effStatus, canStop: cal.canStop, stopMode: cal.stopMode,
             remoteStopSupported: cal.remoteStopSupported, pendingQuestion: cal.pendingQuestion,
             pendingPermission: cal.pendingPermission };

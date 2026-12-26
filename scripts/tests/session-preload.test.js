@@ -171,9 +171,11 @@ test("POST /api/ui/sessions/preload batches up to 12 sessions, respects versions
 
   // Second call passing exact version must mark unchangedIds instead of resending payload.
   const versions = {};
-  for (const [k, s] of Object.entries(res.body.sessions)) {
+  // Keep the version check below the four-cold-parse budget. The first request exercises the full batch.
+  for (const [k, s] of Object.entries(res.body.sessions).slice(0, 2)) {
     if (s?.version) versions[k] = s.version;
   }
+  assert.ok(Object.keys(versions).length > 0);
   const second = await postJson(port, "/api/ui/sessions/preload", {
     ids: Object.keys(versions),
     limit: 12,
@@ -181,7 +183,7 @@ test("POST /api/ui/sessions/preload batches up to 12 sessions, respects versions
   });
   assert.equal(second.status, 200);
   assert.equal(Object.keys(second.body.sessions || {}).length, 0);
-  assert.equal(second.body.unchangedIds.length, Object.keys(versions).length);
+  assert.deepEqual(second.body.unchangedIds, Object.keys(versions));
 
   // GET form (used by browser to stay proxy/readonly-safe without triggering mutation origin check)
   const getQs = new URLSearchParams({ limit: "12" });
@@ -190,7 +192,7 @@ test("POST /api/ui/sessions/preload batches up to 12 sessions, respects versions
   const getRes = await getJson(port, `/api/ui/sessions/preload?${getQs.toString()}`);
   assert.equal(getRes.status, 200);
   assert.equal(Object.keys(getRes.body.sessions || {}).length, 0);
-  assert.equal(getRes.body.unchangedIds.length, Object.keys(versions).length);
+  assert.deepEqual(getRes.body.unchangedIds, Object.keys(versions));
 });
 
 test("preload frontend invariants: bounded snapshot, 2-slot pool, no abort cooldown lock, weak-net/hidden guards", () => {

@@ -267,6 +267,7 @@ export function createRoomService({
   onEvent = null,
   fetchFn = globalThis.fetch,
   execProbeFn = undefined,
+  restoreLocalTasks = false,
   enableScheduleTimer = true,
   scheduleTickMs = 15_000,
   remoteTaskPollMs = 2000,
@@ -301,8 +302,8 @@ export function createRoomService({
     }
   }
   let scheduleTimer = null;
-  let remoteTaskPollTimer = null;
-  let remoteTaskPollInFlight = false;
+  let roomTaskPollTimer = null;
+  let roomTaskPollInFlight = false;
   let loadedExternalAdapter = null;
   async function resolveExternalBotAdapter() {
     if (loadedExternalAdapter) return loadedExternalAdapter;
@@ -713,7 +714,7 @@ export function createRoomService({
       if (binding?.roomId === room.id) taskBindings.delete(tid);
     }
     clearSharedBotPollTimers({ roomId: room.id });
-    maybeStopRemoteTaskPoller();
+    maybeStopRoomTaskPoller();
     const ok = repo.deleteRoom(room.id);
     if (ok) {
       disableExternalBotMembersInAuthority(room.id, members);
@@ -1089,7 +1090,7 @@ export function createRoomService({
       if (binding?.memberId === memberId) taskBindings.delete(tid);
     }
     clearSharedBotPollTimers({ roomId, memberId });
-    maybeStopRemoteTaskPoller();
+    maybeStopRoomTaskPoller();
     const ok = repo.removeMember(memberId);
     if (ok) {
       disableExternalBotMembersInAuthority(roomId, [member]);
@@ -1476,6 +1477,7 @@ export function createRoomService({
         phase: isArbitration ? "arbitrating" : "running",
         startedAt,
         lastAnchor: anchorUri,
+        roomDispatch: null,
       },
     });
     repo.updateRoom(room.id, {
@@ -1496,7 +1498,11 @@ export function createRoomService({
         effort: tpl?.defaultEffort || "",
       });
 
+      const context = { parentSeq, chainId, chainStep, senderAlias, dispatchSource, preset, isArbitration, isBypassArbiter };
       const updatedMember = repo.updateMember(member.id, {
+        ...(!dispatchRes.remote && dispatchRes.taskId ? {
+          telemetry: { phase: "running", startedAt, lastAnchor: anchorUri, roomDispatch: { ...context, taskId: dispatchRes.taskId } },
+        } : {}),
         ...(dispatchRes.sessionId
           ? {
               sessionId: dispatchRes.sessionId,
@@ -1529,8 +1535,12 @@ export function createRoomService({
           startedAt,
           toolPostedMessages: [],
         });
-        if (isRemoteBinding && !dispatchRes.terminal) {
-          ensureRemoteTaskPoller();
+        if (!dispatchRes.remote && !dispatchRes.terminal) {
+          const latest = agentHub?.store?.getTask?.(dispatchRes.taskId);
+          if (latest) onLocalTaskUpdate(latest);
+        }
+        if ((isRemoteBinding || restoreLocalTasks) && !dispatchRes.terminal) {
+          ensureRoomTaskPoller();
         }
       }
 
@@ -2500,6 +2510,13 @@ export function createRoomService({
     return { ok: true, message: msg, relayedDispatches };
   }
 
+  function settleRoomIfIdle(roomId) {
+    const room = repo.getRoom(roomId);
+    if (!room || !["running", "arbitrating"].includes(room.status)) return;
+    const hasActiveMember = repo.listMembers(roomId).some((member) => member.status === "running" || member.status === "waiting");
+    if (!hasActiveMember) repo.updateRoom(roomId, { status: "ready" });
+  }
+
   async function handleTaskTerminal(task) {
     if (closed || !task?.taskId || !TERMINAL_TASK_STATUSES.has(task.status)) return;
     const dedupeKey = `${task.taskId}:${task.status}`;
@@ -2512,7 +2529,7 @@ export function createRoomService({
       if (oldest) handledTerminalTasks.delete(oldest);
     }
     taskBindings.delete(task.taskId);
-    maybeStopRemoteTaskPoller();
+    maybeStopRoomTaskPoller();
 
     const room = repo.getRoom(binding.roomId);
     const member = repo.getMember(binding.memberId);
@@ -2544,6 +2561,7 @@ export function createRoomService({
     });
 
     if (task.status === "cancelled") {
+      settleRoomIfIdle(room.id);
       emit({ type: "room_updated", roomId: room.id, action: "task_cancelled", memberId: member.id });
       return;
     }
@@ -2621,13 +2639,8 @@ export function createRoomService({
       message: postRes.message,
     }).catch(() => {});
 
-    // Check if any member still running
-    const allMembers = repo.listMembers(room.id);
-    const anyStillRunning = allMembers.some((m) => m.status === "running" || m.status === "waiting");
+    settleRoomIfIdle(room.id);
     const latestRoom = repo.getRoom(room.id);
-    if (!anyStillRunning && latestRoom && latestRoom.status === "running") {
-      repo.updateRoom(room.id, { status: "ready" });
-    }
 
     // Reverse wakeup to Master when a Worker finishes (via task_lifecycle triggers)
     const master = getMasterMember(room.id);
@@ -2767,7 +2780,7 @@ export function createRoomService({
         });
       }
     }
-    maybeStopRemoteTaskPoller();
+    maybeStopRoomTaskPoller();
     clearSharedBotPollTimers({ roomId: room.id });
     repo.updateRoom(room.id, { status: "killed", activeChainId: "" });
     const killMsg = repo.appendMessage({
@@ -3431,11 +3444,60 @@ export function createRoomService({
     return updated;
   }
 
-  const unsubHubTask = agentHub?.store?.onTaskUpdate?.(({ task }) => {
-    if (task && TERMINAL_TASK_STATUSES.has(task.status) && taskBindings.has(task.taskId)) {
-      void handleTaskTerminal(task).catch(() => {});
+  function onLocalTaskUpdate(task) {
+    const binding = task && taskBindings.get(task.taskId);
+    if (!binding || binding.isRemote || closed) return;
+    if (TERMINAL_TASK_STATUSES.has(task.status)) {
+      void handleTaskTerminal(task).catch((error) => console.error("[rooms] Failed to project task result:", error.message));
+      return;
     }
-  });
+    const member = repo.getMember(binding.memberId);
+    const status = task.status === "input_required" ? "waiting" : task.status === "working" ? "running" : "";
+    if (status && member?.currentTaskId === task.taskId && member.status !== status) {
+      repo.updateMember(member.id, { status });
+      emit({ type: "room_updated", roomId: binding.roomId, memberId: member.id, action: "task_status" });
+    }
+  }
+
+  const unsubHubTask = agentHub?.store?.onTaskUpdate?.(({ task }) => onLocalTaskUpdate(task));
+
+  // The hub may finish before the room subscriber starts, or while a different backend owns the listener.
+  // Restore only the task still named by the member and its exact parent message. Never dispatch the input again.
+  function restoreRoomTasks() {
+    if (closed) return;
+    for (const room of repo.listRooms()) {
+      for (const member of repo.listMembers(room.id)) {
+        if (member.memberOrigin !== "local" || !member.currentTaskId) continue;
+        const task = agentHub?.store?.getTask?.(member.currentTaskId);
+        if (!task || task.engine !== member.engine || (task.sessionId && task.sessionId !== member.sessionId)) continue;
+        const anchorUri = member.telemetry?.lastAnchor;
+        const anchor = parseRoomAnchorUri(anchorUri);
+        if (anchor?.roomId !== room.id) continue;
+        const parent = repo.getMessageBySeq(room.id, anchor.seq);
+        if (!parent || !parent.chainId) continue;
+        let context = member.telemetry.roomDispatch;
+        if (!context) {
+          // Older builds persisted the anchor but no dispatch context. Only restore an unambiguous human root.
+          const chain = repo.getChain(parent.chainId);
+          const roots = repo.listMessagesByChain(room.id, parent.chainId).filter((message) =>
+            message.senderKind === "human" && message.parentSeq === 0);
+          if (parent.senderKind !== "human" || parent.parentSeq !== 0 || parent.mentions?.length ||
+              !task.sessionId || room.masterMemberId !== member.id || chain?.roomId !== room.id || chain.status !== "active" ||
+              (chain.rootSeq !== 0 && chain.rootSeq !== parent.seq) || roots.length !== 1 || roots[0].seq !== parent.seq ||
+              task.fromAgent !== `room:${room.id}:${parent.senderAlias}`) continue;
+          context = { taskId: task.taskId, parentSeq: parent.seq, chainId: parent.chainId, chainStep: 0,
+            senderAlias: parent.senderAlias, dispatchSource: "human_master_default" };
+        }
+        if (context.taskId !== task.taskId || context.parentSeq !== parent.seq || context.chainId !== parent.chainId ||
+            task.fromAgent !== `room:${room.id}:${context.senderAlias}`) continue;
+        taskBindings.set(task.taskId, { ...context, roomId: room.id, memberId: member.id,
+          anchorUri, startedAt: member.telemetry.startedAt, toolPostedMessages: [] });
+        onLocalTaskUpdate(task);
+        if (taskBindings.has(task.taskId)) ensureRoomTaskPoller();
+      }
+    }
+  }
+  if (restoreLocalTasks) queueMicrotask(restoreRoomTasks);
 
   let scheduleTickInFlight = false;
   const scheduleFailCounts = new Map();
@@ -3489,10 +3551,10 @@ export function createRoomService({
     return false;
   }
 
-  function maybeStopRemoteTaskPoller() {
-    if (remoteTaskPollTimer && !hasRemoteTaskBindings()) {
-      clearInterval(remoteTaskPollTimer);
-      remoteTaskPollTimer = null;
+  function maybeStopRoomTaskPoller() {
+    if (roomTaskPollTimer && !(restoreLocalTasks ? taskBindings.size : hasRemoteTaskBindings())) {
+      clearInterval(roomTaskPollTimer);
+      roomTaskPollTimer = null;
     }
   }
 
@@ -3544,17 +3606,23 @@ export function createRoomService({
     }
   }
 
-  async function pollRemoteTasks() {
-    if (closed || remoteTaskPollInFlight || !peerGateway) return;
+  async function pollRoomTasks() {
+    if (closed || roomTaskPollInFlight) return;
+    if (restoreLocalTasks) {
+      for (const [taskId, binding] of [...taskBindings]) {
+        if (!binding.isRemote) onLocalTaskUpdate(agentHub?.store?.getTask?.(taskId));
+      }
+    }
+    if (!peerGateway) return;
     const now = Date.now();
     const entries = [...taskBindings.entries()].filter(
       ([, b]) => b?.isRemote && b?.deviceId && (!b.nextPollAfterMs || now >= b.nextPollAfterMs)
     );
     if (entries.length === 0) {
-      maybeStopRemoteTaskPoller();
+      maybeStopRoomTaskPoller();
       return;
     }
-    remoteTaskPollInFlight = true;
+    roomTaskPollInFlight = true;
     try {
       await Promise.allSettled(
         entries.map(async ([taskId, binding]) => {
@@ -3599,26 +3667,26 @@ export function createRoomService({
         })
       );
     } finally {
-      remoteTaskPollInFlight = false;
-      maybeStopRemoteTaskPoller();
+      roomTaskPollInFlight = false;
+      maybeStopRoomTaskPoller();
     }
   }
 
-  function ensureRemoteTaskPoller() {
+  function ensureRoomTaskPoller() {
     if (
       closed ||
-      !peerGateway ||
+      (!peerGateway && !restoreLocalTasks) ||
       Number(remoteTaskPollMs) <= 0 ||
-      remoteTaskPollTimer ||
-      !hasRemoteTaskBindings()
+      roomTaskPollTimer ||
+      !(restoreLocalTasks ? taskBindings.size : hasRemoteTaskBindings())
     ) {
       return;
     }
     const intervalMs = Math.max(20, Number(remoteTaskPollMs) || 2000);
-    remoteTaskPollTimer = setInterval(() => {
-      void pollRemoteTasks().catch(() => {});
+    roomTaskPollTimer = setInterval(() => {
+      void pollRoomTasks().catch(() => {});
     }, intervalMs);
-    remoteTaskPollTimer.unref?.();
+    roomTaskPollTimer.unref?.();
   }
 
   function close() {
@@ -3628,9 +3696,9 @@ export function createRoomService({
       clearInterval(scheduleTimer);
       scheduleTimer = null;
     }
-    if (remoteTaskPollTimer) {
-      clearInterval(remoteTaskPollTimer);
-      remoteTaskPollTimer = null;
+    if (roomTaskPollTimer) {
+      clearInterval(roomTaskPollTimer);
+      roomTaskPollTimer = null;
     }
     for (const entry of sharedBotPollTimers.values()) {
       if (entry?.timer) clearTimeout(entry.timer);

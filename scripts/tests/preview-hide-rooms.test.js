@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -190,7 +190,7 @@ test("preview disables room HTTP routes and MCP room actions while preserving sr
   }
 });
 
-test("UI hides all room entries across desktop & mobile, keeps Bot pinned at top of agents & 1-on-1 chat working", { timeout: 120000 }, async (t) => {
+async function startWorkbench(t, { enableRooms = false, width = 1440, height = 900 } = {}) {
   const dir = mkdtempSync(path.join(os.tmpdir(), "lmcp-hide-rooms-ui-"));
   const port = await reservePort();
   const key = `test-${randomUUID()}`;
@@ -208,6 +208,7 @@ test("UI hides all room entries across desktop & mobile, keeps Bot pinned at top
     SECRET_KEY: key,
     CONNECTION_MODE: "tunnel",
     ALLOW_AGENTS: "1",
+    LOCALMCP_WORKBENCH_ROOMS_ENABLED: enableRooms ? "1" : "0",
     LOCALMCP_INSTANCE_ID: `ui-hide-rooms-${randomUUID()}`,
   };
   const { spawn } = await import("node:child_process");
@@ -255,13 +256,21 @@ test("UI hides all room entries across desktop & mobile, keeps Bot pinned at top
   }
   if (!browser) return skipOrFailPlaywright(t, "Chromium unavailable");
 
-  const context = await browser.newContext({ locale: "zh-CN", viewport: { width: 1440, height: 900 } });
+  const context = await browser.newContext({ locale: "zh-CN", viewport: { width, height } });
   await context.addInitScript(() => localStorage.setItem("lmcp_ui_lang", "zh"));
   await context.addCookies([{ name: cookie[0], value: cookie.slice(1).join("="), url: origin }]);
   const page = await context.newPage();
   const errors = [];
   page.on("pageerror", (err) => errors.push(err.message));
   page.on("console", (msg) => { if (msg.type() === "error") errors.push(msg.text()); });
+
+  return { page, origin, errors };
+}
+
+test("UI hides all room entries across desktop & mobile, keeps Bot pinned at top of agents & 1-on-1 chat working", { timeout: 120000 }, async (t) => {
+  const workbench = await startWorkbench(t);
+  if (!workbench) return;
+  const { page, origin, errors } = workbench;
 
   let botSent = null;
   let botRuntime = {};
@@ -373,4 +382,125 @@ test("UI hides all room entries across desktop & mobile, keeps Bot pinned at top
     assert.equal(mobileText.includes(forbidden), false, `Mobile Contacts must not contain "${forbidden}"`);
   }
   assert.equal(errors.length, 0, `Unexpected browser errors: ${errors.join(" | ")}`);
+});
+
+test("owner tablet creates a local Antigravity and Codex group and reopens it after reload", { timeout: 120000 }, async (t) => {
+  const workbench = await startWorkbench(t, { enableRooms: true, width: 768, height: 1024 });
+  if (!workbench) return;
+  const { page, origin, errors } = workbench;
+  await page.route("**/api/ui/bootstrap?*", async (route) => {
+    const res = await route.fetch();
+    const body = await res.json();
+    assert.equal(body.capabilities.workbenchRooms, true);
+    body.engines = ["antigravity", "codex"].map((engine) => ({ engine, installed: true, available: true }));
+    await route.fulfill({ response: res, json: body });
+  });
+  const createUrl = origin + "/api/ui/rooms";
+  const unauthorized = await fetch(createUrl, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ title: "unauthorized" }),
+  });
+  assert.equal(unauthorized.status, 401);
+  let posts = 0;
+  page.on("request", (req) => { if (req.method() === "POST" && req.url() === createUrl) posts++; });
+  await page.goto(origin + "/remote/chat");
+  await page.locator('#room-scope-strip').waitFor({ state: "attached" });
+  const drawer = page.locator('[data-action="toggle-tablet-drawer"]:visible').first();
+  if (!await page.locator('[data-action="room-set-scope"][data-scope="groups"]').isVisible() && await drawer.isVisible()) await drawer.click();
+  await page.locator('[data-action="room-set-scope"][data-scope="groups"]').click({timeout: 6000});
+  await page.locator('[data-action="room-open-create-modal"]:visible').first().click();
+  const form = page.locator("#room-create-form");
+  for (const engine of ["antigravity", "codex"]) {
+    await form.locator('input[name="memberKey"][data-engine="' + engine + '"]').check();
+  }
+  for (const [width, height] of [[375, 812], [768, 1024], [1024, 768], [1180, 820], [1440, 900], [2560, 1080], [812, 375]]) {
+    await page.setViewportSize({ width, height });
+    const fits = await form.evaluate((el) => {
+      const rect = el.closest(".room-modal-card").getBoundingClientRect();
+      return rect.left >= -1 && rect.right <= innerWidth + 1 && rect.top >= -1 && rect.bottom <= innerHeight + 1
+        && document.documentElement.scrollWidth <= innerWidth + 1;
+    });
+    assert.ok(fits, `group picker fits ${width} × ${height}`);
+  }
+  await page.setViewportSize({ width: 768, height: 1024 });
+  const [created] = await Promise.all([
+    page.waitForResponse((res) => res.url() === createUrl && res.request().method() === "POST"),
+    form.locator('button[type="submit"]').click(),
+  ]);
+  assert.equal(created.status(), 201);
+  const { room, members } = await created.json();
+  assert.match(room.title, /antigravity/i);
+  assert.match(room.title, /codex/i);
+  assert.deepEqual(members.filter((m) => m.kind !== "human").map((m) => m.engine).sort(), ["antigravity", "codex"]);
+  const header = page.locator('#detail-header-region[data-room-id="' + room.id + '"]');
+  await header.waitFor({ state: "visible" });
+  await page.reload();
+  const row = page.locator('[data-action="room-select"][data-room-id="' + room.id + '"]');
+  await row.click();
+  await header.waitFor({ state: "visible" });
+  assert.equal(posts, 1);
+  assert.deepEqual(errors, []);
+});
+
+test("local workbench groups remain private to the owner when enabled", async (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "lmcp-owner-rooms-"));
+  const config = createRuntimeConfig({ cwd: dir, env: {
+    LOCALMCP_RUNTIME_DIR: dir, SECRET_KEY: "private-room-fixture", LOCAL_CONTROL_ROOTS: dir,
+    ALLOW_AGENTS: "1",
+    LOCALMCP_WORKBENCH_ROOMS_ENABLED: "1",
+  } });
+  const router = createUiRouter({
+    config, auth: createAuthService({ config }), audit: createAuditLogger({ auditDir: config.state.auditDir }),
+    homeDir: dir, dbPath: path.join(dir, "ui.sqlite"), agentHub: {}, enableRoomScheduleTimer: false,
+  });
+  const roomCwd = path.join(dir, "owner-room-workspace");
+  mkdirSync(roomCwd, { recursive: true });
+  const room = router.roomService.createRoom({ title: "Owner group", cwd: roomCwd }).room;
+  const server = http.createServer((req, res) => {
+    const permission = req.headers["x-test-peer"];
+    const peerContext = permission ? { deviceId: "fixture-peer", permission, localRecord: { contactType: "device" } } : null;
+    void router.handle(req, res, new URL(req.url, "http://localhost"), { peerContext })
+      .catch(() => res.writeHead(500).end());
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve));
+    router.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const base = `http://127.0.0.1:${server.address().port}/api/ui/rooms`;
+  for (const permission of ["readonly", "full"]) {
+    const headers = { "x-test-peer": permission, "content-type": "application/json" };
+    assert.equal((await fetch(base + "/" + room.id, { headers })).status, 404);
+    const create = await fetch(base, { method: "POST", headers, body: '{"title":"unauthorized"}' });
+    assert.equal(create.status, permission === "readonly" ? 403 : 404);
+  }
+  assert.equal(router.roomService.listRooms().length, 1);
+
+  const uploadUrl = `http://127.0.0.1:${server.address().port}/api/ui/attachments/upload`;
+  const roomUpload = {
+    sessionId: `room:${room.id}`,
+    name: "room-note.txt",
+    mimeType: "text/plain",
+    dataBase64: Buffer.from("owner room attachment").toString("base64"),
+  };
+  const peerUpload = await fetch(uploadUrl, {
+    method: "POST",
+    headers: { "x-test-peer": "full", "content-type": "application/json" },
+    body: JSON.stringify(roomUpload),
+  });
+  assert.equal(peerUpload.status, 403);
+
+  const ownerUpload = await fetch(uploadUrl, {
+    method: "POST",
+    headers: { "x-secret-key": "private-room-fixture", "content-type": "application/json" },
+    body: JSON.stringify(roomUpload),
+  });
+  assert.equal(ownerUpload.status, 200);
+  const ownerUploadResult = await ownerUpload.json();
+  assert.equal(realpathSync.native(ownerUploadResult.attachment.workspaceDir), realpathSync.native(roomCwd));
+  const ownerHeaders = { "x-secret-key": "private-room-fixture" };
+  config.state.workbenchRoomsEnabled = false;
+  assert.equal((await fetch(base, { headers: ownerHeaders })).status, 404);
+  config.state.workbenchRoomsEnabled = true;
+  assert.equal((await fetch(base, { headers: ownerHeaders })).status, 200);
 });

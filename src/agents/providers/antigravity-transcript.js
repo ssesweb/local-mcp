@@ -513,6 +513,7 @@ export function readTranscriptTail(conversationId, maxLines = 12, brainDir = "")
     }
     const lookbackFloor = Math.max(0, lineCount - Math.max(maxLines, MAX_TURN_LOOKBACK_LINES));
     let turnStartIdx = lookbackFloor;
+    let roomTaskId = "";
     for (let i = lineCount - 1; i >= lookbackFloor; i -= 1) {
       const rawLine = allLines[i];
       if (!rawLine.includes("USER_INPUT") && !rawLine.includes('"USER_EXPLICIT"') && !rawLine.includes('"USER"')) {
@@ -522,6 +523,9 @@ export function readTranscriptTail(conversationId, maxLines = 12, brainDir = "")
         const parsed = JSON.parse(rawLine);
         if (isTurnBoundaryUserEntry(parsed)) {
           turnStartIdx = i;
+          if (parsed.type === "USER_INPUT" && typeof parsed.content === "string") {
+            roomTaskId = /^(?:<USER_REQUEST>\s*)?\[LocalMCP room task (tsk_[a-f0-9]{16})\]\r?\n/.exec(parsed.content)?.[1] || "";
+          }
           break;
         }
       } catch {
@@ -536,6 +540,7 @@ export function readTranscriptTail(conversationId, maxLines = 12, brainDir = "")
       try {
         feedBackgroundTaskTracker(bgTracker, JSON.parse(allLines[i]));
       } catch {
+        roomTaskId = "";
         continue;
       }
     }
@@ -549,6 +554,7 @@ export function readTranscriptTail(conversationId, maxLines = 12, brainDir = "")
       size: st.size,
       lineCount,
       skippedLines,
+      roomTaskId,
       tailFingerprint: fingerprintTranscriptEntry(lastEntry),
       plannerLineIndex,
       plannerFingerprint: fingerprintTranscriptEntry(plannerEntry),

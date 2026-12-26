@@ -235,6 +235,113 @@ test("Antigravity existing-session push prefers agentapi, redacts CSRF, and fall
   assert.match(inspectedFallback.task.statusMessage, /agy CLI is running/i);
 });
 
+test("Antigravity keeps the VS Code hub transport when language_server.exe is absent", async t => {
+  const dir = await temporary(t);
+  const sessionId = randomUUID();
+  const agentApiCalls = [];
+  const spawnCalls = [];
+  const adapter = createAntigravityAdapter({
+    findLsExe: () => "",
+    findAgyCli: () => "agy_mock",
+    findActiveHub: () => ({ pid: process.pid, httpPort: 54323, csrfToken: "csrf-vscode-hub" }),
+    brainDir: path.join(dir, "brain"),
+    execAgentApi: async (file, args, opts) => {
+      agentApiCalls.push({ file, args, env: opts.env });
+      return { stdout: '{"response":{"sendMessage":{"recipientId":"' + sessionId + '"}}}', stderr: "" };
+    },
+    spawnCli: opts => {
+      spawnCalls.push(opts);
+      return { pid: process.pid };
+    },
+  });
+
+  const result = await adapter.pushMessage({
+    targetId: sessionId,
+    title: "VS Code hub follow-up",
+    message: "use the existing VS Code tools",
+  });
+
+  assert.equal(result.delivered, true);
+  assert.equal(result.transport, "agentapi");
+  assert.equal(result.foregroundVisible, true);
+  assert.equal(agentApiCalls.length, 1);
+  assert.equal(agentApiCalls[0].file, "agy_mock");
+  assert.deepEqual(agentApiCalls[0].args.slice(0, 4), [
+    "agentapi",
+    "send-message",
+    "--title=VS Code hub follow-up",
+    sessionId,
+  ]);
+  assert.equal(agentApiCalls[0].env.ANTIGRAVITY_LS_ADDRESS, "127.0.0.1:54323");
+  assert.equal(agentApiCalls[0].env.ANTIGRAVITY_CSRF_TOKEN, "csrf-vscode-hub");
+  assert.equal(spawnCalls.length, 0);
+});
+
+test("Antigravity uses the open desktop window for new sessions and keeps existing IDs on session-aware transports", async t => {
+  const dir = await temporary(t);
+  const spawnCalls = [];
+  const cuaCalls = [];
+  const project = path.basename(dir);
+  const elements = [
+    {
+      role: "textbox",
+      label: "Ask Antigravity",
+      element_token: "input",
+      actions: ["set_value"],
+      frame: { x: 20, y: 700, width: 800, height: 40 },
+    },
+    { role: "button", label: "Send", element_token: "send", actions: ["invoke"] },
+  ];
+  const cuaClient = {
+    async callTool(name, args) {
+      cuaCalls.push({ name, args });
+      if (name === "list_windows") {
+        return {
+          structuredContent: {
+            windows: [{
+              window_id: 42,
+              pid: 4242,
+              app_name: "Antigravity",
+              title: `Antigravity - ${project}`,
+              is_on_screen: true,
+              minimized: false,
+              bounds: { width: 1200, height: 800 },
+            }],
+          },
+        };
+      }
+      if (name === "get_window_state") return { structuredContent: { elements, ui_tree_revision: 1 } };
+      return { structuredContent: {} };
+    },
+  };
+  const adapter = createAntigravityAdapter({
+    findLsExe: () => "",
+    findAgyCli: () => "agy_mock",
+    findActiveHub: () => null,
+    cuaClient,
+    spawnCli: opts => { spawnCalls.push(opts); return { pid: 9876 }; },
+  });
+  const store = { updateTask() {} };
+
+  const started = await adapter.dispatch({
+    prompt: "create the requested file",
+    cwd: dir,
+    taskId: "task-desktop-window",
+    store,
+  });
+  assert.equal(started.transport, "cua_ui");
+  assert.equal(spawnCalls.length, 0);
+  assert.ok(cuaCalls.some(call => call.name === "set_value"));
+  assert.ok(cuaCalls.some(call => call.name === "click"));
+
+  const pushed = await adapter.pushMessage({
+    targetId: randomUUID(),
+    message: "continue in the open editor",
+  });
+  assert.equal(pushed.transport, "agy_cli");
+  assert.equal(spawnCalls.length, 1);
+});
+
 test("Antigravity existing-session baseline prevents stale old-reply completion and handles same-text & input_required resumes", async t => {
   const dir = await temporary(t);
   const brainDir = path.join(dir, "brain");

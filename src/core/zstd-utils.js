@@ -1,4 +1,4 @@
-import { createReadStream } from "node:fs";
+import { open as openFile } from "node:fs/promises";
 import zlib from "node:zlib";
 
 // RFC 8878 标准帧魔数与可跳过帧魔数区间
@@ -159,6 +159,109 @@ export function isZstdMaxOutputError(err) {
   return /maxOutputLength|maxOutputBytes|output.*exceeded/i.test(msg);
 }
 
+function createBufferedReader(fileHandle, fileSize, chunkSize) {
+  let cachedStart = -1;
+  let cachedBytes = Buffer.alloc(0);
+
+  return async (position, length) => {
+    if (position < 0 || position + length > fileSize) return null;
+    if (position >= cachedStart && position + length <= cachedStart + cachedBytes.length) {
+      return cachedBytes.subarray(position - cachedStart, position - cachedStart + length);
+    }
+
+    const start = Math.floor(position / chunkSize) * chunkSize;
+    const buffer = Buffer.alloc(Math.min(chunkSize, fileSize - start));
+    const { bytesRead } = await fileHandle.read(buffer, 0, buffer.length, start);
+    cachedStart = start;
+    cachedBytes = buffer.subarray(0, bytesRead);
+    if (position >= cachedStart && position + length <= cachedStart + cachedBytes.length) {
+      return cachedBytes.subarray(position - cachedStart, position - cachedStart + length);
+    }
+
+    const exact = Buffer.alloc(length);
+    const result = await fileHandle.read(exact, 0, length, position);
+    return result.bytesRead === length ? exact : null;
+  };
+}
+
+async function readZstdFrameBounds(readAt, offset, fileSize, hasCompleteFrame) {
+  const magicBytes = await readAt(offset, 4);
+  if (!magicBytes) {
+    if (hasCompleteFrame) return null;
+    throw new Error("Truncated zstd frame magic");
+  }
+
+  const magic = magicBytes.readUInt32LE(0);
+  if ((magic & ZSTD_SKIPPABLE_MAGIC_MASK) === ZSTD_SKIPPABLE_MAGIC_BASE) {
+    const skippableHeader = await readAt(offset, 8);
+    if (!skippableHeader) return null;
+    const frameSize = skippableHeader.readUInt32LE(4);
+    const end = offset + 8 + frameSize;
+    return end <= fileSize ? { end, skippable: true } : null;
+  }
+
+  if (magic !== ZSTD_FRAME_MAGIC) {
+    if (hasCompleteFrame) return null;
+    throw new Error(`Invalid zstd frame magic 0x${magic.toString(16)} at offset ${offset}`);
+  }
+
+  const firstHeaderBytes = await readAt(offset, 5);
+  if (!firstHeaderBytes) {
+    if (hasCompleteFrame) return null;
+    throw new Error("Truncated zstd frame header");
+  }
+
+  const fhd = firstHeaderBytes[4];
+  const fcsFlag = (fhd >> 6) & 0x3;
+  const singleSegment = Boolean((fhd >> 5) & 0x1);
+  const contentChecksum = Boolean((fhd >> 2) & 0x1);
+  const dictIdFlag = fhd & 0x3;
+  const headerSize =
+    5 +
+    (singleSegment ? 0 : 1) +
+    (dictIdFlag === 3 ? 4 : dictIdFlag) +
+    (fcsFlag === 0 ? (singleSegment ? 1 : 0) : 1 << fcsFlag);
+  const header = await readAt(offset, headerSize);
+  if (!header) {
+    if (hasCompleteFrame) return null;
+    throw new Error("Truncated zstd frame header fields");
+  }
+
+  let frameOffset = offset + headerSize;
+  while (true) {
+    const blockHeader = await readAt(frameOffset, 3);
+    if (!blockHeader) {
+      if (hasCompleteFrame) return null;
+      throw new Error("Truncated zstd block payload");
+    }
+
+    const block = blockHeader[0] | (blockHeader[1] << 8) | (blockHeader[2] << 16);
+    const lastBlock = Boolean(block & 1);
+    const blockType = (block >> 1) & 0x3;
+    const blockSize = block >> 3;
+    if (blockType === 3) {
+      if (hasCompleteFrame) return null;
+      throw new Error(`Reserved zstd block type 3 at offset ${frameOffset}`);
+    }
+
+    frameOffset += 3 + (blockType === 1 ? 1 : blockSize);
+    if (frameOffset > fileSize) {
+      if (hasCompleteFrame) return null;
+      throw new Error("Truncated zstd block payload");
+    }
+    if (!lastBlock) continue;
+
+    if (contentChecksum) {
+      frameOffset += 4;
+      if (frameOffset > fileSize) {
+        if (hasCompleteFrame) return null;
+        throw new Error("Truncated zstd content checksum");
+      }
+    }
+    return { end: frameOffset, skippable: false };
+  }
+}
+
 /**
  * 完整同步解压单帧或多帧拼接的 Zstandard 缓冲区。
  * - 优先在支持多帧的 Node 版本上走单次原生解压，失败时回退逐帧拆分抢救完整前缀帧；
@@ -209,95 +312,108 @@ export function decompressZstdSync(buf, { maxOutputLength = 128 * 1024 * 1024 } 
  * 以 O(1) 常量内存流式解压 Zstandard JSONL 文件并逐行回调（不触发整文件 readFileSync 或 512 MiB V8 字符串上限）。
  * 仅向 onLine 派发以 `\n` 完整终止的行；若 EOF 存在未换行残留，通过 hasTrailingFragment=true 返回给调用方。
  */
-export function streamZstdLines(
+export async function streamZstdLines(
   filePath,
   onLine,
   { chunkSize = 256 * 1024, maxLineBytes = 16 * 1024 * 1024, maxOutputBytes = 512 * 1024 * 1024 } = {}
 ) {
   if (typeof zlib.createZstdDecompress !== "function") {
-    return Promise.reject(new Error("zlib.createZstdDecompress is not available in this Node.js runtime"));
+    throw new Error("zlib.createZstdDecompress is not available in this Node.js runtime");
   }
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    let totalBytes = 0;
-    let lines = 0;
-    let skippedLongLines = 0;
-    let skippingLongLine = false;
-    let carry = Buffer.alloc(0);
+  let totalBytes = 0;
+  let lines = 0;
+  let skippedLongLines = 0;
+  let skippingLongLine = false;
+  let carry = Buffer.alloc(0);
 
-    const rs = createReadStream(filePath, { highWaterMark: chunkSize });
-    const zs = zlib.createZstdDecompress({ chunkSize });
+  const consumeOutput = (buf) => {
+    totalBytes += buf.length;
+    if (maxOutputBytes > 0 && totalBytes > maxOutputBytes) {
+      const err = new Error(`Zstd decompressed output exceeded maxOutputBytes (${maxOutputBytes})`);
+      err.code = "ERR_ZSTD_MAX_OUTPUT";
+      throw err;
+    }
 
-    const fail = (err) => {
-      if (settled) return;
-      settled = true;
-      rs.destroy();
-      zs.destroy();
-      reject(err);
-    };
-
-    rs.on("error", fail);
-    zs.on("error", fail);
-    zs.on("data", (buf) => {
-      if (settled) return;
-      totalBytes += buf.length;
-      if (maxOutputBytes > 0 && totalBytes > maxOutputBytes) {
-        const err = new Error(`Zstd decompressed output exceeded maxOutputBytes (${maxOutputBytes})`);
-        err.code = "ERR_ZSTD_MAX_OUTPUT";
-        fail(err);
+    const chunk = carry.length > 0 ? Buffer.concat([carry, buf]) : buf;
+    let start = 0;
+    if (skippingLongLine) {
+      const nl = chunk.indexOf(10, 0);
+      if (nl === -1) {
+        carry = Buffer.alloc(0);
         return;
       }
-      const chunk = carry.length > 0 ? Buffer.concat([carry, buf]) : buf;
-      let start = 0;
-      if (skippingLongLine) {
-        const nl = chunk.indexOf(10, 0);
-        if (nl === -1) {
-          carry = Buffer.alloc(0);
-          return;
-        }
-        start = nl + 1;
-        skippingLongLine = false;
+      start = nl + 1;
+      skippingLongLine = false;
+    }
+    while (true) {
+      const nl = chunk.indexOf(10, start);
+      if (nl === -1) break;
+      const end = nl > start && chunk[nl - 1] === 13 ? nl - 1 : nl;
+      const len = end - start;
+      if (len > 0 && len <= maxLineBytes) {
+        onLine(chunk.subarray(start, end));
+        lines += 1;
+      } else if (len > maxLineBytes) {
+        skippedLongLines += 1;
       }
-      while (true) {
-        const nl = chunk.indexOf(10, start);
-        if (nl === -1) break;
-        const end = nl > start && chunk[nl - 1] === 13 ? nl - 1 : nl;
-        const len = end - start;
-        if (len > 0 && len <= maxLineBytes) {
-          try {
-            onLine(chunk.subarray(start, end));
-            lines += 1;
-          } catch (err) {
-            fail(err);
-            return;
-          }
-        } else if (len > maxLineBytes) {
-          skippedLongLines += 1;
-        }
-        start = nl + 1;
-      }
-      if (start < chunk.length) {
-        if (chunk.length - start <= maxLineBytes) {
-          carry = Buffer.from(chunk.subarray(start));
-        } else {
-          carry = Buffer.alloc(0);
-          skippingLongLine = true;
-          skippedLongLines += 1;
-        }
+      start = nl + 1;
+    }
+    if (start < chunk.length) {
+      if (chunk.length - start <= maxLineBytes) {
+        carry = Buffer.from(chunk.subarray(start));
       } else {
         carry = Buffer.alloc(0);
+        skippingLongLine = true;
+        skippedLongLines += 1;
       }
-    });
-    zs.on("end", () => {
-      if (settled) return;
-      settled = true;
-      resolve({
-        totalBytes,
-        lines,
-        hasTrailingFragment: skippingLongLine || carry.length > 0,
-        skippedLongLines,
+    } else {
+      carry = Buffer.alloc(0);
+    }
+  };
+
+  const fileHandle = await openFile(filePath, "r");
+  try {
+    const { size: fileSize } = await fileHandle.stat();
+    const readAt = createBufferedReader(fileHandle, fileSize, chunkSize);
+    let offset = 0;
+    let completeFrames = 0;
+    while (offset < fileSize) {
+      const frame = await readZstdFrameBounds(readAt, offset, fileSize, completeFrames > 0);
+      if (!frame) break;
+      if (frame.skippable) {
+        offset = frame.end;
+        completeFrames += 1;
+        continue;
+      }
+
+      const rs = fileHandle.createReadStream({
+        start: offset,
+        end: frame.end - 1,
+        highWaterMark: chunkSize,
+        autoClose: false,
       });
-    });
-    rs.pipe(zs);
-  });
+      const zs = zlib.createZstdDecompress({ chunkSize });
+      try {
+        rs.on("error", (err) => zs.destroy(err));
+        for await (const buf of rs.pipe(zs)) {
+          consumeOutput(buf);
+        }
+      } catch (err) {
+        rs.destroy();
+        zs.destroy();
+        throw err;
+      }
+      offset = frame.end;
+      completeFrames += 1;
+    }
+  } finally {
+    await fileHandle.close();
+  }
+
+  return {
+    totalBytes,
+    lines,
+    hasTrailingFragment: skippingLongLine || carry.length > 0,
+    skippedLongLines,
+  };
 }
