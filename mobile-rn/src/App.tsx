@@ -1,8 +1,9 @@
 import React, { useEffect } from "react";
 import { BackHandler, Pressable, StatusBar, StyleSheet, Text, View } from "react-native";
-import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
+import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 import { DESIGN_METRICS } from "@localmcp/client-core";
 import { BottomTabBar } from "./components/BottomTabBar";
+import { ToastStack } from "./components/ToastStack";
 import { ChatScreen } from "./screens/ChatScreen";
 import { ConnectGateScreen } from "./screens/ConnectGateScreen";
 import { ConnectScreen } from "./screens/ConnectScreen";
@@ -12,6 +13,7 @@ import { SettingsScreen } from "./screens/SettingsScreen";
 import { AppStoreProvider, useAppStore } from "./state/AppStore";
 
 function RootShell() {
+  const insets = useSafeAreaInsets();
   const {
     ready,
     tokens,
@@ -24,7 +26,8 @@ function RootShell() {
     closeActiveSession,
     authError,
     reconnectNow,
-    toastText,
+    toasts,
+    dismissToast,
   } = useAppStore();
 
   const showGate = devices.length === 0;
@@ -91,17 +94,13 @@ function RootShell() {
         )}
       </View>
       {!showGate && !inChat ? <BottomTabBar /> : null}
-      {toastText ? (
-        <View
-          pointerEvents="none"
-          style={[
-            styles.toast,
-            { backgroundColor: tokens.bgOverlay, borderColor: tokens.accentBorder },
-          ]}
-        >
-          <Text style={[styles.toastText, { color: tokens.textPrimary }]}>{toastText}</Text>
-        </View>
-      ) : null}
+      <ToastStack
+        toasts={toasts}
+        tokens={tokens}
+        onDismiss={dismissToast}
+        closeLabel={copy.workbench.closePopover}
+        topOffset={Math.max(52, insets.top + 52)}
+      />
     </SafeAreaView>
   );
 }
@@ -126,12 +125,12 @@ const styles = StyleSheet.create({
     gap: 6,
     paddingHorizontal: 10,
     paddingVertical: 8,
-    borderBottomWidth: 1,
+    borderBottomWidth: StyleSheet.hairlineWidth,
   },
   authText: {
     flex: 1,
     fontSize: DESIGN_METRICS.minFontSizePx,
-    fontFamily: "ChakraPetch-SemiBold",
+    fontWeight: "600",
   },
   authBtn: {
     height: 30,
@@ -142,21 +141,6 @@ const styles = StyleSheet.create({
   },
   authBtnText: {
     fontSize: DESIGN_METRICS.minFontSizePx,
-    fontFamily: "ChakraPetch-SemiBold",
-  },
-  toast: {
-    position: "absolute",
-    left: 16,
-    right: 16,
-    bottom: 72,
-    borderWidth: 1,
-    borderRadius: 3,
-    paddingHorizontal: 12,
-    paddingVertical: 9,
-    alignItems: "center",
-  },
-  toastText: {
-    fontSize: DESIGN_METRICS.minFontSizePx,
-    fontFamily: "ChakraPetch-SemiBold",
+    fontWeight: "600",
   },
 });

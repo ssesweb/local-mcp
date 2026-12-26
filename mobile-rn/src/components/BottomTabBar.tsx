@@ -1,11 +1,31 @@
 import React from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
-import { Link2, MessageSquare, Settings, Users } from "lucide-react-native";
+import { MessageSquare, Power, SlidersHorizontal, Users } from "lucide-react-native";
 import { DESIGN_METRICS, MOBILE_TAB_ORDER, type MobileTabId } from "@localmcp/client-core";
+import { BrandMonoText } from "./BrandMonoText";
 import { useAppStore } from "../state/AppStore";
 
 export function BottomTabBar() {
-  const { activeTab, setActiveTab, tokens, copy } = useAppStore();
+  const {
+    activeTab,
+    setActiveTab,
+    tokens,
+    copy,
+    pendingQuestions,
+    connectionState,
+    appUpdateState,
+  } = useAppStore();
+
+  const pendingBadgeCount = pendingQuestions.filter((q) => !q.status || q.status === "pending").length;
+  const hasUpdateAvailable = String(appUpdateState.status || "").toLowerCase() === "available";
+  const connectDotColor =
+    connectionState === "online"
+      ? tokens.statusRunning
+      : connectionState === "connecting"
+        ? tokens.statusWaiting
+        : connectionState === "error"
+          ? tokens.statusError
+          : "";
 
   const labelFor = (tab: MobileTabId): string => {
     const rooms = copy.workbench.rooms;
@@ -22,17 +42,17 @@ export function BottomTabBar() {
   };
 
   const renderIcon = (tab: MobileTabId, color: string) => {
-    const size = 18;
-    const stroke = DESIGN_METRICS.iconStroke;
+    const size = 20;
+    const stroke = 1.7;
     switch (tab) {
       case "messages":
         return <MessageSquare size={size} color={color} strokeWidth={stroke} />;
       case "contacts":
         return <Users size={size} color={color} strokeWidth={stroke} />;
       case "connect":
-        return <Link2 size={size} color={color} strokeWidth={stroke} />;
+        return <Power size={size} color={color} strokeWidth={stroke} />;
       case "me":
-        return <Settings size={size} color={color} strokeWidth={stroke} />;
+        return <SlidersHorizontal size={size} color={color} strokeWidth={stroke} />;
     }
   };
 
@@ -41,6 +61,10 @@ export function BottomTabBar() {
       {MOBILE_TAB_ORDER.map((tab) => {
         const active = activeTab === tab;
         const color = active ? tokens.accentText : tokens.textSecondary;
+        const showMsgBadge = tab === "messages" && pendingBadgeCount > 0;
+        const showConnDot = tab === "connect" && Boolean(connectDotColor);
+        const showUpdateDot = tab === "me" && hasUpdateAvailable;
+
         return (
           <Pressable
             key={tab}
@@ -49,14 +73,21 @@ export function BottomTabBar() {
             onPress={() => setActiveTab(tab)}
             style={styles.tabItem}
           >
-            <View
-              style={[
-                styles.activeTopLine,
-                { backgroundColor: active ? tokens.accentBorder : "transparent" },
-              ]}
-            />
-            {renderIcon(tab, color)}
-            <Text style={[styles.label, { color, fontWeight: active ? "700" : "500" }]} numberOfLines={1}>
+            <View style={styles.iconWrap}>
+              {renderIcon(tab, color)}
+              {showMsgBadge ? (
+                <View style={[styles.badge, { backgroundColor: tokens.statusError }]}>
+                  <BrandMonoText weight="bold" style={styles.badgeText}>
+                    {pendingBadgeCount > 99 ? "99+" : String(pendingBadgeCount)}
+                  </BrandMonoText>
+                </View>
+              ) : showConnDot ? (
+                <View style={[styles.dot, { backgroundColor: connectDotColor }]} />
+              ) : showUpdateDot ? (
+                <View style={[styles.dot, { backgroundColor: tokens.statusError }]} />
+              ) : null}
+            </View>
+            <Text style={[styles.label, { color, fontWeight: active ? "600" : "500" }]} numberOfLines={1}>
               {labelFor(tab)}
             </Text>
           </Pressable>
@@ -69,25 +100,53 @@ export function BottomTabBar() {
 const styles = StyleSheet.create({
   bar: {
     flexDirection: "row",
-    height: 60,
+    minHeight: 54,
+    paddingTop: 4,
+    paddingBottom: 6,
+    paddingHorizontal: 6,
     borderTopWidth: StyleSheet.hairlineWidth,
   },
   tabItem: {
     flex: 1,
+    minHeight: 44,
     alignItems: "center",
-    justifyContent: "flex-start",
-    paddingBottom: 6,
-    gap: 4,
+    justifyContent: "center",
+    gap: 3,
+    paddingHorizontal: 4,
   },
-  activeTopLine: {
-    width: 32,
-    height: 3,
-    marginBottom: 6,
-    borderBottomLeftRadius: 2,
-    borderBottomRightRadius: 2,
+  iconWrap: {
+    position: "relative",
+    width: 24,
+    height: 20,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  badge: {
+    position: "absolute",
+    top: -4,
+    right: -14,
+    minWidth: 18,
+    height: 18,
+    paddingHorizontal: 4,
+    borderRadius: 2,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  badgeText: {
+    fontSize: DESIGN_METRICS.minFontSizePx,
+    color: "#ffffff",
+    lineHeight: 16,
+  },
+  dot: {
+    position: "absolute",
+    top: -2,
+    right: -6,
+    width: 6,
+    height: 6,
+    borderRadius: 999,
   },
   label: {
     fontSize: DESIGN_METRICS.minFontSizePx,
-    fontFamily: "ChakraPetch-Medium",
+    lineHeight: 15,
   },
 });

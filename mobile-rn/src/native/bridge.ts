@@ -63,6 +63,7 @@ interface LmcpNativeInterface {
     devicesJson: string,
     activeDeviceId: string
   ): Promise<boolean>;
+  setRoutePreference(pref: string): Promise<boolean>;
   setActiveWorkspaceSession(
     origin: string,
     bearerToken: string,
@@ -82,6 +83,18 @@ interface LmcpNativeInterface {
   setStandaloneNodePaused(paused: boolean): Promise<boolean>;
   setStandaloneNodeTunnelMode(mode: string): Promise<boolean>;
   setStandaloneNodePermission(perm: string): Promise<boolean>;
+  setStandaloneNodeSensitiveGuard(enabled: boolean): Promise<boolean>;
+  setStandaloneNodeShowOverlay(enabled: boolean): Promise<boolean>;
+  setStandaloneNodePasswordGuard(enabled: boolean): Promise<boolean>;
+  setStandaloneNodeCfConfig(hostname: string, token: string): Promise<boolean>;
+  resetStandaloneNodeCfAuth(): Promise<boolean>;
+  rotateStandaloneNodeSecret(): Promise<boolean>;
+  pickAndUploadBotAvatar(
+    origin: string,
+    bearerToken: string,
+    peerToken: string,
+    deviceId: string
+  ): Promise<string>;
   openSystemSetting(target: string): Promise<boolean>;
   getAppVersionInfo(): Promise<string>;
   getAppUpdateStateJson(): Promise<string>;
@@ -128,7 +141,34 @@ export function buildWorkspaceCopyDict(copy: UiCopy): Record<string, string> {
     tab_files: wb.tabFiles,
     tab_git: wb.tabDiff,
     tab_shell: wb.tabShell,
+    tab_browser: s.toolCategories.web,
     tab_subagents: wb.tabSubagents,
+    branches: wb.diffTabBranches,
+    maximize: wb.bExpand,
+    restore: wb.bRestore,
+    openExternal: wb.bExt,
+    closeTab: wb.closeTab,
+    modePreview: wb.modePreview,
+    modeSource: wb.modeSource,
+    modeEdit: wb.modeEdit,
+    editFile: wb.filesEdit,
+    filesDownload: wb.filesDownload,
+    filesDownloadOriginal: wb.filesDownloadOriginal,
+    filesViewOriginal: wb.filesViewOriginal,
+    filesRawLoading: wb.filesRawLoading,
+    filesLoadAbove: wb.filesLoadAbove,
+    filesLoadBelow: wb.filesLoadBelow,
+    filesLoadBelowMore: wb.filesLoadBelowMore,
+    filesJumpPlaceholder: wb.filesJumpPlaceholder,
+    filesJumpGo: wb.filesJumpGo,
+    filesSliceRange: wb.filesSliceRange,
+    filesSliceRangeApprox: wb.filesSliceRangeApprox,
+    csvEmpty: wb.csvEmpty,
+    svgError: wb.svgError,
+    diffClean: wb.diffClean,
+    shellCopy: wb.shellCopy,
+    shellCopied: wb.shellCopied,
+    parentBack: copy.nav.backToList,
     refresh: wb.filesRefresh,
     close: wb.closePopover,
     back: wb.backLabel,
@@ -246,6 +286,9 @@ export const LmcpBridge = {
       ? nativeMod.syncPreferencesMirror(theme, locale, sessionView, notifMode, devicesJson, activeDeviceId)
       : false;
   },
+  async setRoutePreference(pref: string): Promise<boolean> {
+    return nativeMod ? nativeMod.setRoutePreference(pref) : false;
+  },
   setActiveWorkspaceSession(
     origin: string,
     bearerToken: string,
@@ -292,6 +335,44 @@ export const LmcpBridge = {
   },
   async setStandaloneNodePermission(perm: string): Promise<boolean> {
     return nativeMod ? nativeMod.setStandaloneNodePermission(perm) : false;
+  },
+  async setStandaloneNodeSensitiveGuard(enabled: boolean): Promise<boolean> {
+    return nativeMod ? nativeMod.setStandaloneNodeSensitiveGuard(enabled) : false;
+  },
+  async setStandaloneNodeShowOverlay(enabled: boolean): Promise<boolean> {
+    return nativeMod ? nativeMod.setStandaloneNodeShowOverlay(enabled) : false;
+  },
+  async setStandaloneNodePasswordGuard(enabled: boolean): Promise<boolean> {
+    return nativeMod ? nativeMod.setStandaloneNodePasswordGuard(enabled) : false;
+  },
+  async setStandaloneNodeCfConfig(hostname: string, token = ""): Promise<boolean> {
+    return nativeMod ? nativeMod.setStandaloneNodeCfConfig(hostname, token) : false;
+  },
+  async resetStandaloneNodeCfAuth(): Promise<boolean> {
+    return nativeMod ? nativeMod.resetStandaloneNodeCfAuth() : false;
+  },
+  async rotateStandaloneNodeSecret(): Promise<boolean> {
+    return nativeMod ? nativeMod.rotateStandaloneNodeSecret() : false;
+  },
+  async pickAndUploadBotAvatar(params: {
+    origin: string;
+    bearerToken: string;
+    peerToken: string;
+    deviceId: string;
+  }): Promise<{ ok: boolean; url?: string; error?: string }> {
+    if (!nativeMod) return { ok: false, error: "NO_NATIVE_MODULE" };
+    try {
+      return JSON.parse(
+        await nativeMod.pickAndUploadBotAvatar(
+          params.origin,
+          params.bearerToken,
+          params.peerToken,
+          params.deviceId
+        )
+      ) as { ok: boolean; url?: string; error?: string };
+    } catch {
+      return { ok: false, error: "UPLOAD_FAILED" };
+    }
   },
   async openSystemSetting(target: string): Promise<boolean> {
     return nativeMod ? nativeMod.openSystemSetting(target) : false;
@@ -372,6 +453,27 @@ export const LmcpBridge = {
     } catch {
       return { ok: false };
     }
+  },
+  onUploadProgress(
+    cb: (ev: { filePath: string; fileName: string; uploadedBytes: number; totalBytes: number; pct: number }) => void
+  ): () => void {
+    if (!lmcpEventEmitter) return () => {};
+    const sub = lmcpEventEmitter.addListener("lmcpUploadProgress", (raw: unknown) => {
+      try {
+        const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+        if (parsed && typeof parsed === "object") {
+          const rec = parsed as Record<string, unknown>;
+          cb({
+            filePath: String(rec.filePath || ""),
+            fileName: String(rec.fileName || ""),
+            uploadedBytes: Number(rec.uploadedBytes || 0),
+            totalBytes: Number(rec.totalBytes || 0),
+            pct: Number(rec.pct || 0),
+          });
+        }
+      } catch {}
+    });
+    return () => sub.remove();
   },
   async downloadToDownloads(
     url: string,

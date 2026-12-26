@@ -8,12 +8,40 @@ object EndpointPolicy {
     const val EMBEDDED_ORIGIN = "https://$EMBEDDED_ASSET_HOST"
 
     fun isPrivateOrLoopbackHost(rawHost: String?): Boolean {
-        val host = rawHost?.trim()?.lowercase(Locale.US)?.trim('[', ']') ?: return false
+        val host = rawHost?.trim()?.lowercase(Locale.US)?.trim('[', ']')?.trimEnd('.') ?: return false
         if (host.isEmpty()) return false
-        if (host == "localhost" || host == "::1" || host == "0:0:0:0:0:0:0:1") return true
+        if (host == "localhost" || host == "::1" || host == "0:0:0:0:0:0:0:1" || host == "::" || host == "0:0:0:0:0:0:0:0" || host == "0.0.0.0") return true
         if (host.endsWith(".local") || host.endsWith(".lan") || host.endsWith(".localhost")) return true
         if (host.startsWith("fc") || host.startsWith("fd") || host.startsWith("fe8") || host.startsWith("fe9") || host.startsWith("fea") || host.startsWith("feb")) {
             if (host.contains(':')) return true
+        }
+        val mappedPrefix = when {
+            host.startsWith("::ffff:") -> "::ffff:"
+            host.startsWith("0:0:0:0:0:ffff:") -> "0:0:0:0:0:ffff:"
+            else -> ""
+        }
+        if (mappedPrefix.isNotEmpty()) {
+            val tail = host.removePrefix(mappedPrefix)
+            val octets = if (tail.contains('.')) {
+                val p = tail.split('.')
+                if (p.size == 4) p.map { it.toIntOrNull() } else emptyList()
+            } else {
+                val h = tail.split(':')
+                if (h.size == 2) {
+                    val hi = h[0].toIntOrNull(16)
+                    val lo = h[1].toIntOrNull(16)
+                    if (hi != null && lo != null && hi in 0..0xFFFF && lo in 0..0xFFFF) {
+                        listOf((hi shr 8) and 0xFF, hi and 0xFF, (lo shr 8) and 0xFF, lo and 0xFF)
+                    } else emptyList()
+                } else emptyList()
+            }
+            if (octets.size == 4 && octets.all { it != null && it in 0..255 }) {
+                val a = octets[0]!!
+                val b = octets[1]!!
+                if (a == 0 || a == 127 || a == 10 || (a == 192 && b == 168) || (a == 172 && b in 16..31) || (a == 169 && b == 254)) {
+                    return true
+                }
+            }
         }
         val parts = host.split('.')
         if (parts.size != 4) return false
@@ -21,7 +49,7 @@ object EndpointPolicy {
         if (octets.any { it < 0 || it > 255 }) return false
         val a = octets[0]
         val b = octets[1]
-        if (a == 127 || a == 10) return true
+        if (a == 0 || a == 127 || a == 10) return true
         if (a == 192 && b == 168) return true
         if (a == 172 && b in 16..31) return true
         if (a == 169 && b == 254) return true

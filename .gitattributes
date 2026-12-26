@@ -3,3 +3,5 @@
 scripts/cli.sh text eol=lf
 scripts/cli.ps1 text eol=lf
 **/gradlew text eol=lf
+packages/client-core/src/assets/generated-*.ts text eol=lf
+packages/client-core/src/orchestration/generated-*.ts text eol=lf

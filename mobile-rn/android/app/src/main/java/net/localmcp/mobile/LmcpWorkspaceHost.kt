@@ -6,6 +6,7 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.util.Base64
 import android.util.Log
 import android.view.View
 import android.view.ViewGroup
@@ -54,6 +55,18 @@ object LmcpWorkspaceHost {
         "/api/ui/shell/close",
     )
 
+    private val ALLOWED_DOWNLOAD_PATHS: Set<String> = setOf(
+        "/api/ui/workspace/download",
+        "/api/ui/workspace/file-raw",
+    )
+
+    private val ALLOWED_RAW_IMAGE_PATHS: Set<String> = setOf(
+        "/api/ui/workspace/file-raw",
+    )
+
+    private val RASTER_IMAGE_MIME_REGEX = Regex("^image/(?:png|jpeg|jpg|webp|gif|bmp|avif|x-icon)$", RegexOption.IGNORE_CASE)
+    private val ENCODED_UNSAFE_PATH_REGEX = Regex("%(?:2e|2f|5c|00)", RegexOption.IGNORE_CASE)
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioExecutor = Executors.newFixedThreadPool(4)
 
@@ -98,7 +111,7 @@ object LmcpWorkspaceHost {
     }
 
     private fun normalizeHostValue(rawHost: String?): String {
-        return rawHost?.trim()?.lowercase(java.util.Locale.US)?.trim('[', ']').orEmpty()
+        return rawHost?.trim()?.lowercase(java.util.Locale.US)?.trim('[', ']')?.trimEnd('.').orEmpty()
     }
 
     private fun effectivePort(scheme: String, port: Int): Int {
@@ -146,7 +159,111 @@ object LmcpWorkspaceHost {
         return effectivePort(tScheme, target.port) == effectivePort(bScheme, base.port)
     }
 
-    private fun isAllowedWorkspaceApiPath(rawPath: String): Boolean {
+    private fun parseIpv4MappedHost(host: String): IntArray? {
+        val h = normalizeHostValue(host)
+        val prefix = when {
+            h.startsWith("::ffff:") -> "::ffff:"
+            h.startsWith("0:0:0:0:0:ffff:") -> "0:0:0:0:0:ffff:"
+            else -> return null
+        }
+        val tail = h.removePrefix(prefix)
+        if (tail.contains('.')) {
+            val parts = tail.split('.')
+            if (parts.size != 4) return null
+            val octets = parts.map { it.toIntOrNull() ?: return null }
+            if (octets.any { it < 0 || it > 255 }) return null
+            return octets.toIntArray()
+        }
+        val hexParts = tail.split(':')
+        if (hexParts.size != 2) return null
+        val hi = hexParts[0].toIntOrNull(16) ?: return null
+        val lo = hexParts[1].toIntOrNull(16) ?: return null
+        if (hi !in 0..0xFFFF || lo !in 0..0xFFFF) return null
+        return intArrayOf((hi shr 8) and 0xFF, hi and 0xFF, (lo shr 8) and 0xFF, lo and 0xFF)
+    }
+
+    private fun isPrivateOrLoopbackIpv4(octets: IntArray): Boolean {
+        val a = octets[0]
+        val b = octets[1]
+        return a == 0 || a == 127 || a == 10 || (a == 192 && b == 168) || (a == 172 && b in 16..31) || (a == 169 && b == 254)
+    }
+
+    private fun isExtendedPrivateOrLoopbackHost(rawHost: String): Boolean {
+        val h = normalizeHostValue(rawHost)
+        if (h.isEmpty()) return false
+        if (h == "0.0.0.0" || h == "::" || h == "0:0:0:0:0:0:0:0" || h.startsWith("0.")) return true
+        val mapped = parseIpv4MappedHost(h)
+        if (mapped != null && isPrivateOrLoopbackIpv4(mapped)) return true
+        return false
+    }
+
+    private fun isLoopbackHost(host: String): Boolean {
+        val h = normalizeHostValue(host)
+        if (h == "localhost" || h == "127.0.0.1" || h == "0.0.0.0" || h == "::" || h == "0:0:0:0:0:0:0:0" || h == "::1" || h == "0:0:0:0:0:0:0:1" || h.startsWith("127.") || h.startsWith("0.")) {
+            return true
+        }
+        val mapped = parseIpv4MappedHost(h)
+        return mapped != null && (mapped[0] == 127 || mapped[0] == 0)
+    }
+
+    private fun isSafeProxyPathForPreview(rawPath: String): Boolean {
+        if (rawPath.isEmpty()) return false
+        if (rawPath.contains('\r') || rawPath.contains('\n') || rawPath.contains('\u0000') || rawPath.contains('\\')) {
+            return false
+        }
+        if (rawPath.contains("..") || rawPath.contains("//") || ENCODED_UNSAFE_PATH_REGEX.containsMatchIn(rawPath)) {
+            return false
+        }
+        val decodedPath = try {
+            URLDecoder.decode(rawPath.replace("+", "%2B"), StandardCharsets.UTF_8.name())
+        } catch (_: Exception) {
+            return false
+        }
+        if (decodedPath.contains("..") || decodedPath.contains('\\') || decodedPath.contains('\u0000') || decodedPath.contains("//")) {
+            return false
+        }
+        val lower = decodedPath.lowercase(java.util.Locale.US)
+        if (lower == "/api" || lower.startsWith("/api/") ||
+            lower == "/mcp" || lower.startsWith("/mcp/") ||
+            lower == "/remote" || lower.startsWith("/remote/") ||
+            lower == "/__local_admin" || lower.startsWith("/__local_admin/")
+        ) {
+            return false
+        }
+        return lower == "/p" || lower.startsWith("/p/")
+    }
+
+    fun isSafeBrowserPreviewUrl(rawUrl: String?): Boolean {
+        if (rawUrl.isNullOrEmpty() || !isSafeHttpUrlWithConsistentAuthority(rawUrl)) return false
+        val target = try {
+            URL(rawUrl)
+        } catch (_: Exception) {
+            return false
+        }
+        val urlHost = normalizeHostValue(target.host)
+        val isPrivateOrLoopback = EndpointPolicy.isPrivateOrLoopbackHost(urlHost) ||
+            isLoopbackHost(urlHost) ||
+            isExtendedPrivateOrLoopbackHost(urlHost)
+        val origin = trustedOrigin
+        val isSameHostOrLoopback = if (origin.isNotEmpty() && isSafeHttpUrlWithConsistentAuthority(origin)) {
+            val base = try { URL(origin) } catch (_: Exception) { null }
+            if (base != null) {
+                val baseHost = normalizeHostValue(base.host)
+                urlHost == baseHost || (isLoopbackHost(urlHost) && isLoopbackHost(baseHost))
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        if (isPrivateOrLoopback || isSameHostOrLoopback) {
+            if (origin.isEmpty()) return false
+            return isSafeProxyPathForPreview(target.path.orEmpty())
+        }
+        return true
+    }
+
+    private fun isAllowedPathInSet(rawPath: String, allowSet: Set<String>): Boolean {
         if (rawPath.isEmpty()) return false
         if (rawPath.contains('\r') || rawPath.contains('\n') || rawPath.contains('\u0000') || rawPath.contains('\\')) {
             return false
@@ -167,8 +284,17 @@ object LmcpWorkspaceHost {
             return false
         }
         if (rawPathname != decodedPath) return false
-        return ALLOWED_WORKSPACE_PATHS.contains(decodedPath)
+        return allowSet.contains(decodedPath)
     }
+
+    private fun isAllowedWorkspaceApiPath(rawPath: String): Boolean =
+        isAllowedPathInSet(rawPath, ALLOWED_WORKSPACE_PATHS)
+
+    private fun isAllowedDownloadPath(rawPath: String): Boolean =
+        isAllowedPathInSet(rawPath, ALLOWED_DOWNLOAD_PATHS)
+
+    private fun isAllowedRawImagePath(rawPath: String): Boolean =
+        isAllowedPathInSet(rawPath, ALLOWED_RAW_IMAGE_PATHS)
 
     fun prewarm(context: Context, theme: String, copyJson: String) {
         val appCtx = context.applicationContext
@@ -372,6 +498,111 @@ object LmcpWorkspaceHost {
         fun openSubagent(sessionId: String) {
             if (sessionId.isNotBlank()) {
                 eventListener?.invoke("lmcpWorkspaceOpenSubagent", sessionId)
+            }
+        }
+
+        @JavascriptInterface
+        fun toggleMaximize() {
+            eventListener?.invoke("lmcpWorkspaceMaximize", "")
+        }
+
+        @JavascriptInterface
+        fun switchHostTab(tab: String) {
+            val clean = tab.trim().lowercase(java.util.Locale.US)
+            if (clean in setOf("files", "git", "shell", "browser", "subagents")) {
+                eventListener?.invoke("lmcpWorkspaceTab", clean)
+            }
+        }
+
+        @JavascriptInterface
+        fun downloadFile(pathWithQuery: String, fileName: String) {
+            if (pathWithQuery.isBlank() || !isAllowedDownloadPath(pathWithQuery)) return
+            val payload = JSONObject().apply {
+                put("pathWithQuery", pathWithQuery)
+                put("fileName", fileName.ifBlank { "download" })
+            }
+            eventListener?.invoke("lmcpWorkspaceDownload", payload.toString())
+        }
+
+        @JavascriptInterface
+        fun openExternal(rawUrl: String) {
+            if (isSafeHttpUrlWithConsistentAuthority(rawUrl)) {
+                eventListener?.invoke("lmcpWorkspaceOpenExternal", rawUrl)
+            }
+        }
+
+        @JavascriptInterface
+        fun fetchBinaryDataUri(reqId: String, pathWithQuery: String) {
+            if (reqId.isBlank()) return
+            val origin = trustedOrigin
+            if (origin.isBlank()) {
+                replyBridge(reqId, false, 0, "", "ERR_NO_DEVICE")
+                return
+            }
+            if (!isAllowedRawImagePath(pathWithQuery)) {
+                replyBridge(reqId, false, 403, "", "ERR_BLOCKED_PATH")
+                return
+            }
+            val fullUrl = "$origin$pathWithQuery"
+            if (!isSameOriginExact(fullUrl, origin)) {
+                replyBridge(reqId, false, 403, "", "ERR_CROSS_ORIGIN")
+                return
+            }
+            val tok = bearerToken
+            val peerTok = peerToken
+            val devId = targetDeviceId
+
+            ioExecutor.execute {
+                var conn: HttpURLConnection? = null
+                try {
+                    conn = (URL(fullUrl).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = 10_000
+                        readTimeout = 20_000
+                        instanceFollowRedirects = false
+                        setRequestProperty("X-LocalMCP-Client", "mobile-rn")
+                        if (tok.isNotEmpty()) setRequestProperty("Authorization", "Bearer $tok")
+                        if (peerTok.isNotEmpty()) setRequestProperty("x-peer-token", peerTok)
+                        if (devId.isNotEmpty()) setRequestProperty("X-LocalMCP-Device", devId)
+                    }
+                    val status = conn.responseCode
+                    if (status !in 200..299) {
+                        replyBridge(reqId, false, status, "", "ERR_HTTP")
+                        return@execute
+                    }
+                    val mime = (conn.contentType ?: "application/octet-stream").substringBefore(';').trim().lowercase(java.util.Locale.US)
+                    if (!RASTER_IMAGE_MIME_REGEX.matches(mime)) {
+                        replyBridge(reqId, false, 415, "", "ERR_UNSUPPORTED_MEDIA")
+                        return@execute
+                    }
+                    val stream = conn.inputStream
+                    val buf = ByteArray(8192)
+                    val out = ByteArrayOutputStream()
+                    var total = 0
+                    while (true) {
+                        val n = stream.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > MAX_RESPONSE_BYTES) {
+                            stream.close()
+                            replyBridge(reqId, false, 413, "", "ERR_TOO_LARGE")
+                            return@execute
+                        }
+                        out.write(buf, 0, n)
+                    }
+                    stream.close()
+                    val b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+                    val payload = JSONObject().apply {
+                        put("ok", true)
+                        put("mime", mime)
+                        put("dataUri", "data:$mime;base64,$b64")
+                    }
+                    replyBridge(reqId, true, status, payload.toString(), "")
+                } catch (_: Exception) {
+                    replyBridge(reqId, false, 0, "", "ERR_NETWORK")
+                } finally {
+                    conn?.disconnect()
+                }
             }
         }
 

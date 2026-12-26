@@ -142,6 +142,7 @@ export interface SessionSummary {
   readonly sourceDeviceId?: string;
   readonly sourceDeviceName?: string;
   readonly sourceDeviceType?: string;
+  readonly sourceDevicePlatform?: string;
   readonly sourceDeviceIsSelf?: boolean;
   readonly collabNodes?: readonly CollabNode[];
   readonly pendingPermission?: PendingPermission | null;
@@ -236,6 +237,7 @@ export interface BotRecord {
   readonly botId: string;
   readonly name?: string;
   readonly description?: string;
+  readonly purpose?: string;
   readonly avatar?: string;
   readonly source?: string;
   readonly runtimeKind?: "local" | "external" | string;
@@ -243,7 +245,14 @@ export interface BotRecord {
   readonly defaultCwd?: string;
   readonly folderId?: string;
   readonly sortOrder?: number;
+  readonly skills?: readonly string[];
+  readonly guardrails?: Readonly<{
+    readonly notificationsEnabled?: boolean;
+    readonly autoMemoryEnabled?: boolean;
+    readonly [key: string]: unknown;
+  }>;
   readonly status?: string;
+  readonly enabled?: boolean;
   readonly lastActiveAt?: number;
   readonly updatedAt?: number;
   readonly createdAt?: number;
@@ -300,6 +309,7 @@ export interface ProjectGroupSummary {
   readonly sourceDeviceId?: string;
   readonly sourceDeviceName?: string;
   readonly sourceDeviceType?: string;
+  readonly sourceDevicePlatform?: string;
   readonly sourceDeviceIsSelf?: boolean;
 }
 
@@ -332,7 +342,12 @@ export interface EngineCatalogEntry {
   readonly engine: string;
   readonly label?: string;
   readonly available?: boolean;
+  readonly installed?: boolean;
   readonly canLaunch?: boolean;
+  readonly canStopDesktop?: boolean;
+  readonly remoteLaunched?: boolean;
+  readonly acpCapable?: boolean;
+  readonly acpRegistryId?: string;
   readonly defaultModel?: string;
   readonly defaultEffort?: string;
   readonly models?: readonly ModelOption[];

@@ -8,12 +8,15 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.util.Base64
 import android.util.Log
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -67,8 +70,20 @@ class LmcpNativeModule(private val reactContext: ReactApplicationContext) :
 
     private var pendingQrPromise: Promise? = null
     private var pendingPickPromise: Promise? = null
+    private val avatarPickLock = Any()
+    @Volatile
+    private var pendingAvatarPromise: Promise? = null
+    @Volatile
+    private var pendingAvatarUploadParams: AvatarUploadParams? = null
     private var pendingCameraPromise: Promise? = null
     private var pendingCameraFile: File? = null
+
+    private data class AvatarUploadParams(
+        val origin: String,
+        val bearerToken: String,
+        val peerToken: String,
+        val deviceId: String,
+    )
 
     init {
         reactContext.addActivityEventListener(this)
@@ -90,6 +105,13 @@ class LmcpNativeModule(private val reactContext: ReactApplicationContext) :
         pendingQrPromise = null
         pendingPickPromise?.resolve(JSONObject().put("ok", false).put("code", "CANCELLED").toString())
         pendingPickPromise = null
+        val staleAvatarPromise = synchronized(avatarPickLock) {
+            val prev = pendingAvatarPromise
+            pendingAvatarPromise = null
+            pendingAvatarUploadParams = null
+            prev
+        }
+        staleAvatarPromise?.resolve(JSONObject().put("ok", false).put("code", "CANCELLED").toString())
         pendingCameraPromise?.resolve(JSONObject().put("ok", false).put("code", "CANCELLED").toString())
         pendingCameraPromise = null
         pendingCameraFile = null
@@ -274,6 +296,20 @@ class LmcpNativeModule(private val reactContext: ReactApplicationContext) :
     }
 
     @ReactMethod
+    fun setRoutePreference(pref: String, promise: Promise) {
+        val clean = pref.trim().lowercase()
+        val safe = if (clean == "p2p_prefer" || clean == "relay_only") clean else "auto"
+        val ok = runCatching {
+            reactContext.getSharedPreferences(FLUTTER_SHARED_PREFS_XML, Context.MODE_PRIVATE)
+                .edit()
+                .putString("flutter.lmcp_rn_route_pref_v1", safe)
+                .apply()
+            true
+        }.getOrDefault(false)
+        promise.resolve(ok)
+    }
+
+    @ReactMethod
     fun setActiveWorkspaceSession(origin: String, bearerToken: String, peerToken: String, deviceId: String) {
         LmcpWorkspaceHost.setActiveCredentials(origin, bearerToken, peerToken, deviceId)
     }
@@ -346,7 +382,14 @@ class LmcpNativeModule(private val reactContext: ReactApplicationContext) :
                 KeepAliveService.start(reactContext, "", startNode = true, tunnelMode = tunnelMode)
             } else {
                 BridgeService.stopStandaloneNode(reactContext, true)
-                KeepAliveService.stop(reactContext)
+                val activeDev = deviceStore.getActiveDevice()
+                if (activeDev != null) {
+                    val alias = activeDev.alias.trim()
+                    val statusText = if (alias.isNotEmpty()) "LocalMCP · $alias" else "LocalMCP"
+                    KeepAliveService.start(reactContext, statusText, startNode = false)
+                } else {
+                    KeepAliveService.stop(reactContext)
+                }
             }
             true
         }.getOrDefault(false)
@@ -369,6 +412,78 @@ class LmcpNativeModule(private val reactContext: ReactApplicationContext) :
     }
 
     @ReactMethod
+    fun setStandaloneNodeSensitiveGuard(enabled: Boolean, promise: Promise) {
+        promise.resolve(runCatching { BridgeService.setStandaloneNodeSensitiveGuard(reactContext, enabled) }.getOrDefault(false))
+    }
+
+    @ReactMethod
+    fun setStandaloneNodeShowOverlay(enabled: Boolean, promise: Promise) {
+        promise.resolve(runCatching { BridgeService.setStandaloneNodeShowOverlay(reactContext, enabled) }.getOrDefault(false))
+    }
+
+    @ReactMethod
+    fun setStandaloneNodePasswordGuard(enabled: Boolean, promise: Promise) {
+        promise.resolve(runCatching { BridgeService.setStandaloneNodePasswordGuard(reactContext, enabled) }.getOrDefault(false))
+    }
+
+    @ReactMethod
+    fun setStandaloneNodeCfConfig(hostname: String, token: String, promise: Promise) {
+        promise.resolve(runCatching { BridgeService.setStandaloneNodeCfConfig(reactContext, hostname, token) }.getOrDefault(false))
+    }
+
+    @ReactMethod
+    fun resetStandaloneNodeCfAuth(promise: Promise) {
+        promise.resolve(runCatching { BridgeService.resetStandaloneNodeCfAuth(reactContext) }.getOrDefault(false))
+    }
+
+    @ReactMethod
+    fun rotateStandaloneNodeSecret(promise: Promise) {
+        promise.resolve(runCatching { BridgeService.rotateStandaloneNodeSecret(reactContext) }.getOrDefault(false))
+    }
+
+    @ReactMethod
+    fun pickAndUploadBotAvatar(
+        origin: String,
+        bearerToken: String,
+        peerToken: String,
+        deviceId: String,
+        promise: Promise,
+    ) {
+        val activity = reactContext.currentActivity
+        if (activity == null) {
+            promise.resolve(JSONObject().put("ok", false).put("error", "NO_ACTIVITY").toString())
+            return
+        }
+        val cleanOrigin = EndpointPolicy.normalizeOrigin(origin)
+        if (cleanOrigin.isNullOrEmpty()) {
+            promise.resolve(JSONObject().put("ok", false).put("error", "INVALID_ORIGIN").toString())
+            return
+        }
+        val prevAvatarPromise = synchronized(avatarPickLock) {
+            val prev = pendingAvatarPromise
+            pendingAvatarPromise = promise
+            pendingAvatarUploadParams = AvatarUploadParams(cleanOrigin, bearerToken, peerToken, deviceId)
+            prev
+        }
+        prevAvatarPromise?.resolve(JSONObject().put("ok", false).put("code", "CANCELLED").toString())
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "image/*"
+        }
+        runCatching {
+            activity.startActivityForResult(intent, REQ_PICK_AVATAR)
+        }.onFailure { err ->
+            synchronized(avatarPickLock) {
+                if (pendingAvatarPromise === promise) {
+                    pendingAvatarPromise = null
+                    pendingAvatarUploadParams = null
+                }
+            }
+            promise.resolve(JSONObject().put("ok", false).put("error", err.message ?: "PICK_FAILED").toString())
+        }
+    }
+
+    @ReactMethod
     fun openSystemSetting(target: String, promise: Promise) {
         val activity = reactContext.currentActivity ?: reactContext.applicationContext
         val key = target.trim().lowercase()
@@ -387,6 +502,9 @@ class LmcpNativeModule(private val reactContext: ReactApplicationContext) :
                     data = Uri.parse("package:${reactContext.packageName}")
                 }
             }
+            "wireless_adb" -> Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)
+            "shizuku" -> reactContext.packageManager.getLaunchIntentForPackage("moe.shizuku.privileged.api")
+                ?: Intent(Intent.ACTION_VIEW, Uri.parse("https://shizuku.rikka.app/"))
             else -> Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
                 data = Uri.parse("package:${reactContext.packageName}")
             }
@@ -400,6 +518,17 @@ class LmcpNativeModule(private val reactContext: ReactApplicationContext) :
             val fallbackOk = runCatching {
                 activity.startActivity(
                     Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                )
+                true
+            }.getOrDefault(false)
+            promise.resolve(fallbackOk)
+            return
+        }
+        if (!launched && key == "storage" && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val fallbackOk = runCatching {
+                activity.startActivity(
+                    Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                 )
                 true
@@ -642,6 +771,7 @@ class LmcpNativeModule(private val reactContext: ReactApplicationContext) :
                 }
 
                 var chunkIndex = 0
+                var uploadedBytes = 0L
                 val buf = ByteArray(chunkSize)
                 val encUploadId = URLEncoder.encode(uploadId, StandardCharsets.UTF_8.name())
                 FileInputStream(candidate).use { fis ->
@@ -669,6 +799,18 @@ class LmcpNativeModule(private val reactContext: ReactApplicationContext) :
                             promise.resolve(JSONObject().put("ok", false).put("code", "ERR_CHUNK_FAILED").toString())
                             return@execute
                         }
+                        uploadedBytes += offset.toLong()
+                        val pct = ((uploadedBytes * 100L) / fileSize).toInt().coerceIn(0, 100)
+                        emitEvent(
+                            "lmcpUploadProgress",
+                            JSONObject()
+                                .put("filePath", filePath)
+                                .put("fileName", safeName)
+                                .put("uploadedBytes", uploadedBytes)
+                                .put("totalBytes", fileSize)
+                                .put("pct", pct)
+                                .toString(),
+                        )
                         chunkIndex += 1
                     }
                 }
@@ -963,6 +1105,92 @@ class LmcpNativeModule(private val reactContext: ReactApplicationContext) :
                     p.resolve(res.toString())
                 }
             }
+            REQ_PICK_AVATAR -> {
+                val (p, params) = synchronized(avatarPickLock) {
+                    val pair = pendingAvatarPromise to pendingAvatarUploadParams
+                    pendingAvatarPromise = null
+                    pendingAvatarUploadParams = null
+                    pair
+                }
+                val uri = if (resultCode == Activity.RESULT_OK) data?.data else null
+                if (uri == null || p == null || params == null) {
+                    p?.resolve(JSONObject().put("ok", false).put("code", "CANCELLED").toString())
+                    return
+                }
+                ioExecutor.execute {
+                    val uploadRes = encodeAndUploadAvatar(reactContext.applicationContext, uri, params)
+                    p.resolve(uploadRes.toString())
+                }
+            }
+        }
+    }
+
+    private fun encodeAndUploadAvatar(ctx: Context, uri: Uri, params: AvatarUploadParams): JSONObject {
+        var decoded: android.graphics.Bitmap? = null
+        var cropped: android.graphics.Bitmap? = null
+        var scaled: android.graphics.Bitmap? = null
+        return try {
+            val bytes = ctx.contentResolver.openInputStream(uri)?.use { input ->
+                val out = ByteArrayOutputStream()
+                val buf = ByteArray(16 * 1024)
+                var total = 0
+                while (true) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    total += read
+                    if (total > 12 * 1024 * 1024) throw IllegalStateException("AVATAR_SOURCE_TOO_LARGE")
+                    out.write(buf, 0, read)
+                }
+                out.toByteArray()
+            } ?: return JSONObject().put("ok", false).put("error", "READ_FAILED")
+            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, boundsOpts)
+            if (boundsOpts.outWidth <= 0 || boundsOpts.outHeight <= 0) {
+                return JSONObject().put("ok", false).put("error", "INVALID_IMAGE")
+            }
+            var sampleSize = 1
+            while ((boundsOpts.outWidth / (sampleSize * 2)) >= 512 && (boundsOpts.outHeight / (sampleSize * 2)) >= 512) {
+                sampleSize *= 2
+            }
+            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+            decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
+                ?: return JSONObject().put("ok", false).put("error", "INVALID_IMAGE")
+            val maxDim = 256
+            val side = minOf(decoded.width, decoded.height).coerceAtLeast(1)
+            val cropX = ((decoded.width - side) / 2).coerceAtLeast(0)
+            val cropY = ((decoded.height - side) / 2).coerceAtLeast(0)
+            cropped = Bitmap.createBitmap(decoded, cropX, cropY, side, side)
+            scaled = if (side > maxDim) {
+                Bitmap.createScaledBitmap(cropped, maxDim, maxDim, true)
+            } else {
+                cropped
+            }
+            val jpegOut = ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.PNG, 92, jpegOut)
+            var encoded = jpegOut.toByteArray()
+            var mime = "image/png"
+            if (encoded.size > 480 * 1024) {
+                jpegOut.reset()
+                scaled.compress(Bitmap.CompressFormat.JPEG, 86, jpegOut)
+                encoded = jpegOut.toByteArray()
+                mime = "image/jpeg"
+            }
+            val b64 = Base64.encodeToString(encoded, Base64.NO_WRAP)
+            val body = JSONObject().put("dataBase64", b64).put("mimeType", mime).toString()
+            val endpoint = "${params.origin}/api/ui/bots/avatar-upload"
+            val (ok, respText) = postJsonSameOrigin(endpoint, params.origin, params.bearerToken, params.peerToken, params.deviceId, body)
+            val resp = runCatching { JSONObject(respText) }.getOrNull()
+            if (ok && resp?.optBoolean("ok", false) == true) {
+                JSONObject().put("ok", true).put("url", resp.optString("url", "")).put("mimeType", resp.optString("mimeType", mime))
+            } else {
+                JSONObject().put("ok", false).put("error", resp?.optString("error", "UPLOAD_FAILED") ?: "UPLOAD_FAILED")
+            }
+        } catch (err: Throwable) {
+            JSONObject().put("ok", false).put("error", err.message ?: "UPLOAD_FAILED")
+        } finally {
+            if (scaled != null && scaled !== cropped && !scaled.isRecycled) scaled.recycle()
+            if (cropped != null && cropped !== decoded && !cropped.isRecycled) cropped.recycle()
+            if (decoded != null && !decoded.isRecycled) decoded.recycle()
         }
     }
 
@@ -978,6 +1206,7 @@ class LmcpNativeModule(private val reactContext: ReactApplicationContext) :
         private const val REQ_CAPTURE_PHOTO = 4202
         private const val REQ_PICK_FILE = 4203
         private const val REQ_CAMERA_PERM = 4204
+        private const val REQ_PICK_AVATAR = 4205
         private const val MAX_SHARE_FILES = 10
         private const val MAX_UPLOAD_FILE_BYTES = 50L * 1024L * 1024L
         private const val MAX_DOWNLOAD_BYTES = 250L * 1024L * 1024L

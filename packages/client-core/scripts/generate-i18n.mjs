@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -338,3 +339,9 @@ if (CHECK_ONLY) {
     `client-core i18n codegen complete: generated.ts=${changedA ? "updated" : "unchanged"}, copy-bridge.d.ts=${changedB ? "updated" : "unchanged"}`
   );
 }
+
+execFileSync(
+  process.execPath,
+  [path.join(SCRIPT_DIR, "codegen-ui-assets.mjs"), ...(CHECK_ONLY ? ["--check"] : [])],
+  { cwd: REPO_ROOT, stdio: "inherit" }
+);

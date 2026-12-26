@@ -1,9 +1,7 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
-  Modal,
   Pressable,
   RefreshControl,
-  ScrollView,
   StyleSheet,
   Text,
   TextInput,
@@ -16,30 +14,67 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
-  Edit3,
+  Download,
+  EyeOff,
+  Filter,
   Folder,
-  MessageSquare,
+  FolderPlus,
+  GitBranch,
+  HelpCircle,
+  Layers,
   MoreHorizontal,
+  Pause,
   Pin,
+  Play,
+  Plus,
+  QrCode,
+  RefreshCw,
+  RotateCcw,
   Search,
-  SlidersHorizontal,
-  Sparkles,
   X,
 } from "lucide-react-native";
 import {
   DESIGN_METRICS,
+  TEMP_SESSION_PROJECT_KEY,
+  UNGROUPED_PROJECT_KEY,
   orchestrateHomeSessionList,
+  parseUserMessageSkillReferences,
+  type BotFolder,
+  type BotRecord,
   type OrchestratedSessionRow,
-  type RoomSummary,
+  type ProjectGroupSummary,
   type SessionSummary,
   type SharedBotContact,
   type SidebarBotFolderSection,
   type SidebarBotRow,
-  type StatusFilter,
 } from "@localmcp/client-core";
-import { BotAvatarCard } from "../components/BotAvatarCard";
+import { AnchoredPopover } from "../components/AnchoredPopover";
+import { BotAvatar } from "../components/BotAvatar";
+import { BrandMonoText } from "../components/BrandMonoText";
+import { CallerSourceIcon } from "../components/CallerSourceIcon";
+import { DeviceOsIcon } from "../components/DeviceOsIcon";
+import { EngineBrandIcon } from "../components/EngineBrandIcon";
+import { LocalMcpLogo } from "../components/LocalMcpLogo";
+import { RunningSpinnerArc } from "../components/RunningSpinnerArc";
+import {
+  BotCreateSheet,
+  BotFolderSheet,
+  BotImportSheet,
+  BotProfileSheet,
+  BotTemplatesSheet,
+} from "../components/messages/BotSheets";
+import {
+  CreateSessionSheet,
+  FunnelFilterSheet,
+  PendingQuestionsSheet,
+  RenameSessionSheet,
+  SessionActionSheet,
+  ShareIntakePickerSheet,
+  ShareSessionSheet,
+} from "../components/messages/MessagesCoreSheets";
+import { SessionListSkeleton } from "../components/messages/SessionListSkeleton";
 import { LmcpBridge } from "../native/bridge";
-import { useAppStore } from "../state/AppStore";
+import { useAppStore, type BotTemplateItem } from "../state/AppStore";
 
 type FeedItem =
   | { readonly key: string; readonly kind: "pinned_header"; readonly total: number; readonly pending: number; readonly collapsed: boolean }
@@ -47,10 +82,35 @@ type FeedItem =
   | { readonly key: string; readonly kind: "bot_row"; readonly botRow: SidebarBotRow; readonly indented: boolean }
   | { readonly key: string; readonly kind: "section_header"; readonly label: string; readonly count: number }
   | { readonly key: string; readonly kind: "shared_bot"; readonly contact: SharedBotContact }
-  | { readonly key: string; readonly kind: "room"; readonly room: RoomSummary }
-  | { readonly key: string; readonly kind: "project_header"; readonly groupKey: string; readonly title: string; readonly total: number; readonly isOpen: boolean; readonly isPinned: boolean }
+  | {
+      readonly key: string;
+      readonly kind: "project_header";
+      readonly groupKey: string;
+      readonly group: ProjectGroupSummary;
+      readonly title: string;
+      readonly total: number;
+      readonly runningCount: number;
+      readonly waitingCount: number;
+      readonly pinnedCount: number;
+      readonly isOpen: boolean;
+      readonly isPinned: boolean;
+      readonly isCrossDevice: boolean;
+      readonly cwdPath: string;
+    }
   | { readonly key: string; readonly kind: "session"; readonly row: OrchestratedSessionRow }
+  | { readonly key: string; readonly kind: "project_more"; readonly groupKey: string; readonly remaining: number }
   | { readonly key: string; readonly kind: "empty"; readonly label: string };
+
+function formatRelativeCompact(raw: number | string | undefined, nowMs: number, justNow: string): string {
+  const num = typeof raw === "number" ? raw : raw ? Date.parse(raw) : 0;
+  if (!Number.isFinite(num) || num <= 0) return "";
+  const diffMin = Math.floor(Math.max(0, nowMs - num) / 60000);
+  if (diffMin < 1) return justNow;
+  if (diffMin < 60) return `${diffMin}m`;
+  const diffH = Math.floor(diffMin / 60);
+  if (diffH < 24) return `${diffH}h`;
+  return `${Math.floor(diffH / 24)}d`;
+}
 
 export function MessagesScreen() {
   const {
@@ -63,10 +123,19 @@ export function MessagesScreen() {
     rooms,
     pendingQuestions,
     stats,
+    projects,
+    allowedRoots,
+    tempSessionsRoot,
     engines,
+    devices,
+    activeDevice,
+    hostDeviceId,
     sessionView,
     setSessionView,
+    setActiveTab,
     loadingBoot,
+    listRefreshPaused,
+    toggleListRefreshPaused,
     refreshAll,
     searchSessionsServer,
     pinnedBotsCollapsed,
@@ -75,18 +144,40 @@ export function MessagesScreen() {
     toggleBotFolder,
     expandedProjects,
     toggleProjectGroup,
+    setAllProjectGroupsOpen,
     openSession,
+    createNewSession,
     openBotChat,
-    openRoomChat,
     openSharedBotChat,
     renameSession,
     pinSession,
     archiveSession,
+    stopSessionById,
     answerQuestion,
     dismissQuestion,
+    respondSessionPermission,
+    replySessionPendingQuestion,
+    listSessionShares,
+    createSessionShare,
+    refreshSessionShare,
+    revokeSessionShare,
+    createBotFolder,
+    updateBotFolder,
+    deleteBotFolder,
+    fetchBotTemplates,
+    createLocalBot,
+    fetchBotProfile,
+    updateLocalBot,
+    saveBotDocument,
+    deleteBot,
+    fetchBotImportSources,
+    applyBotImport,
     selectedSessionId,
-    activeDevice,
-    connectionState,
+    pendingShareIntake,
+    consumePendingShareIntake,
+    pairDevice,
+    getActiveCredentials,
+    getCredentialsForDevice,
     showToast,
   } = useAppStore();
 
@@ -94,12 +185,27 @@ export function MessagesScreen() {
   const [serverSearchQuery, setServerSearchQuery] = useState("");
   const [serverSearchResults, setServerSearchResults] = useState<readonly SessionSummary[] | null>(null);
   const [runningOnly, setRunningOnly] = useState(false);
-  const [statusFilter, setStatusFilter] = useState<StatusFilter>("");
+  const [deviceFilters, setDeviceFilters] = useState<string[]>([]);
   const [engineFilters, setEngineFilters] = useState<string[]>([]);
+  const [projectFilters, setProjectFilters] = useState<string[]>([]);
   const [showArchived, setShowArchived] = useState(false);
+  const [projectItemWindow, setProjectItemWindow] = useState<Map<string, number>>(() => new Map());
+
+  const [plusMenuOpen, setPlusMenuOpen] = useState(false);
+  const [searchMenuOpen, setSearchMenuOpen] = useState(false);
   const [filterOpen, setFilterOpen] = useState(false);
   const [questionsOpen, setQuestionsOpen] = useState(false);
-  const [answerDrafts, setAnswerDrafts] = useState<Record<string, string>>({});
+
+  const [createOpen, setCreateOpen] = useState(false);
+  const [createInitialCwd, setCreateInitialCwd] = useState("");
+
+  const [templatesOpen, setTemplatesOpen] = useState(false);
+  const [botCreateOpen, setBotCreateOpen] = useState(false);
+  const [botCreateTemplate, setBotCreateTemplate] = useState<BotTemplateItem | null>(null);
+  const [botFolderOpen, setBotFolderOpen] = useState(false);
+  const [editingFolder, setEditingFolder] = useState<BotFolder | null>(null);
+  const [botImportOpen, setBotImportOpen] = useState(false);
+  const [profileBotId, setProfileBotId] = useState("");
 
   const [batchMode, setBatchMode] = useState(false);
   const [selectedBatchIds, setSelectedBatchIds] = useState<Set<string>>(() => new Set());
@@ -107,9 +213,21 @@ export function MessagesScreen() {
 
   const [menuSession, setMenuSession] = useState<SessionSummary | null>(null);
   const [renameTarget, setRenameTarget] = useState<SessionSummary | null>(null);
-  const [renameText, setRenameText] = useState("");
+  const [shareTarget, setShareTarget] = useState<SessionSummary | null>(null);
 
-  // Debounced server-side ?q= search so message body FTS matches are never dropped locally.
+  const [scrollFrozen, setScrollFrozen] = useState(false);
+  const scrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const frozenSessionsRef = useRef<readonly SessionSummary[]>(sessions);
+  if (!scrollFrozen) frozenSessionsRef.current = sessions;
+  const effectiveBaseSessions = scrollFrozen ? frozenSessionsRef.current : sessions;
+
+  const creds = getActiveCredentials();
+  const botAuth = useMemo(
+    () => (creds.origin ? { origin: creds.origin, bearer: creds.bearer, peer: creds.peer, deviceId: creds.deviceId } : null),
+    [creds.origin, creds.bearer, creds.peer, creds.deviceId]
+  );
+
+  // B1: Debounced server-side ?q= search so message body FTS matches are never dropped locally.
   useEffect(() => {
     const clean = searchQuery.trim();
     if (!clean) {
@@ -119,11 +237,10 @@ export function MessagesScreen() {
     }
     let cancelled = false;
     const timer = setTimeout(() => {
-      void searchSessionsServer(clean).then((res) => {
-        if (!cancelled) {
-          setServerSearchQuery(clean);
-          setServerSearchResults(res);
-        }
+      void searchSessionsServer(clean).then((rows) => {
+        if (cancelled) return;
+        setServerSearchQuery(clean);
+        setServerSearchResults(rows);
       });
     }, 260);
     return () => {
@@ -132,78 +249,100 @@ export function MessagesScreen() {
     };
   }, [searchQuery, searchSessionsServer]);
 
-  const effectiveFolders = useMemo(
-    () =>
-      botFolders.map((f) => ({
-        ...f,
-        collapsed: collapsedFolderIds.has(f.id),
-      })),
-    [botFolders, collapsedFolderIds]
-  );
+  useEffect(() => {
+    return () => {
+      if (scrollTimerRef.current) clearTimeout(scrollTimerRef.current);
+    };
+  }, []);
 
   const serverSearchActive = Boolean(
-    searchQuery.trim() && serverSearchResults !== null && serverSearchQuery === searchQuery.trim()
+    searchQuery.trim() && serverSearchQuery === searchQuery.trim() && serverSearchResults !== null
   );
-  const effectiveSessions = serverSearchActive && serverSearchResults ? serverSearchResults : sessions;
+
+  const botsById = useMemo(() => {
+    const map = new Map<string, BotRecord>();
+    for (const b of bots) map.set(b.botId, b);
+    return map;
+  }, [bots]);
+
+  const profileBot = useMemo(
+    () => (profileBotId ? botsById.get(profileBotId) ?? null : null),
+    [profileBotId, botsById]
+  );
 
   const model = useMemo(
     () =>
       orchestrateHomeSessionList({
-        sessions: effectiveSessions,
+        sessions: serverSearchActive && serverSearchResults ? serverSearchResults : effectiveBaseSessions,
         bots,
-        botFolders: effectiveFolders,
+        botFolders,
         pinnedBotsCollapsed,
         sharedBotContacts,
         rooms,
-        roomsEnabled: true,
+        roomsEnabled: false,
         pendingQuestions,
         stats,
+        hostDeviceId,
+        deviceFilters,
+        engineFilters,
+        projectFilters,
+        runningOnly,
         searchQuery,
         serverSearchActive,
-        runningOnly,
-        statusFilter,
-        engineFilters,
+        sessionView,
         showArchived,
         hiddenSessionIds: hiddenIds,
-        sessionView,
         selectedSessionId,
         expandedProjects,
-        projectsDefaultCollapsed: false,
-        visibleProjectGroupLimit: 60,
-        visibleRecentLimit: 250,
+        projectItemWindow,
         isPhoneViewport: true,
         batchMode,
         selectedBatchIds,
       }),
     [
-      effectiveSessions,
+      serverSearchActive,
+      serverSearchResults,
+      effectiveBaseSessions,
       bots,
-      effectiveFolders,
+      botFolders,
       pinnedBotsCollapsed,
       sharedBotContacts,
       rooms,
       pendingQuestions,
       stats,
-      searchQuery,
-      serverSearchActive,
-      runningOnly,
-      statusFilter,
+      hostDeviceId,
+      deviceFilters,
       engineFilters,
+      projectFilters,
+      runningOnly,
+      searchQuery,
+      sessionView,
       showArchived,
       hiddenIds,
-      sessionView,
       selectedSessionId,
       expandedProjects,
+      projectItemWindow,
       batchMode,
       selectedBatchIds,
     ]
   );
 
+  const localizeGroupTitle = (g: ProjectGroupSummary): string => {
+    if (g.isTempSessions || g.key === TEMP_SESSION_PROJECT_KEY || g.rawPath === TEMP_SESSION_PROJECT_KEY) {
+      return copy.workbench.tempSessionsProject;
+    }
+    if (g.isUngrouped || g.key === UNGROUPED_PROJECT_KEY || g.rawPath === UNGROUPED_PROJECT_KEY) {
+      return copy.workbench.ungroupedProject;
+    }
+    return g.name || g.key;
+  };
+
+  const nowMs = Date.now();
   const feedItems = useMemo<FeedItem[]>(() => {
-    const out: FeedItem[] = [];
-    // Orca-style collapsible Pinned Bots section pinned to the very top of Messages home.
-    if (model.pinnedBotsSection.visible) {
-      out.push({
+    const items: FeedItem[] = [];
+
+    if (!showArchived && model.pinnedBotsSection.visible) {
+      items.push({
         key: "pinned_bots_header",
         kind: "pinned_header",
         total: model.pinnedBotsSection.totalBotCount,
@@ -212,121 +351,115 @@ export function MessagesScreen() {
       });
       if (!model.pinnedBotsSection.collapsed) {
         for (const folder of model.pinnedBotsSection.folders) {
-          out.push({
-            key: `bfolder_${folder.id}`,
-            kind: "bot_folder",
-            folder,
-          });
-          if (!folder.collapsed) {
+          const isCollapsed = collapsedFolderIds.has(folder.id);
+          items.push({ key: `bf_${folder.id}`, kind: "bot_folder", folder: { ...folder, collapsed: isCollapsed } });
+          if (!isCollapsed) {
             for (const botRow of folder.bots) {
-              out.push({
-                key: `bot_${botRow.botId}`,
-                kind: "bot_row",
-                botRow,
-                indented: true,
-              });
+              items.push({ key: `br_${botRow.botId}`, kind: "bot_row", botRow, indented: true });
             }
           }
         }
         for (const botRow of model.pinnedBotsSection.unfiledBots) {
-          out.push({
-            key: `bot_unfiled_${botRow.botId}`,
-            kind: "bot_row",
-            botRow,
-            indented: false,
-          });
+          items.push({ key: `br_${botRow.botId}`, kind: "bot_row", botRow, indented: false });
         }
       }
     }
 
-    if (model.sharedBotsSection.visible && model.sharedBotsSection.contacts.length > 0) {
-      out.push({
-        key: "shared_bots_header",
+    if (!showArchived && model.sharedBotsSection.visible) {
+      items.push({
+        key: "shared_bots_hdr",
         kind: "section_header",
         label: copy.workbench.rooms.contactsSharedBotsTag,
         count: model.sharedBotsSection.contacts.length,
       });
       for (const contact of model.sharedBotsSection.contacts) {
-        out.push({
-          key: `sbot_${contact.contactId || contact.remoteBotId || contact.name || ""}`,
-          kind: "shared_bot",
-          contact,
-        });
-      }
-    }
-
-    if (model.roomsSection.visible && model.roomsSection.rooms.length > 0) {
-      out.push({
-        key: "rooms_header",
-        kind: "section_header",
-        label: copy.workbench.rooms.roomsSectionTag,
-        count: model.roomsSection.rooms.length,
-      });
-      for (const room of model.roomsSection.rooms) {
-        out.push({ key: `room_${room.id}`, kind: "room", room });
-      }
-    }
-
-    if (model.globalPinnedSection) {
-      const gp = model.globalPinnedSection;
-      out.push({
-        key: `proj_${gp.key}`,
-        kind: "project_header",
-        groupKey: gp.key,
-        title: copy.session.pinnedSection,
-        total: gp.effectiveTotal,
-        isOpen: gp.isOpen,
-        isPinned: true,
-      });
-      if (gp.isOpen) {
-        for (const row of gp.items) {
-          out.push({ key: `gp_${row.id}`, kind: "session", row });
-        }
+        items.push({ key: `sb_${contact.contactId}`, kind: "shared_bot", contact });
       }
     }
 
     if (model.mode === "archived") {
-      for (const row of model.archivedItems) {
-        out.push({ key: `arch_${row.id}`, kind: "session", row });
+      if (model.archivedItems.length === 0) {
+        items.push({ key: "empty_arch", kind: "empty", label: copy.session.archivedEmpty });
+      } else {
+        for (const row of model.archivedItems) items.push({ key: `arch_${row.id}`, kind: "session", row });
       }
     } else if (model.mode === "projects") {
-      for (const section of model.projectSections) {
-        const title = section.isPinnedSection
-          ? copy.session.pinnedSection
-          : section.group.name || section.key;
-        out.push({
-          key: `proj_${section.key}`,
+      if (model.globalPinnedSection) {
+        const gp = model.globalPinnedSection;
+        items.push({
+          key: "grp_global_pin",
           kind: "project_header",
-          groupKey: section.key,
-          title,
-          total: section.effectiveTotal,
-          isOpen: section.isOpen,
-          isPinned: section.isPinnedSection,
+          groupKey: gp.key,
+          group: gp.group,
+          title: copy.session.pinnedSection,
+          total: gp.effectiveTotal,
+          runningCount: gp.runningCount,
+          waitingCount: gp.waitingCount,
+          pinnedCount: gp.projectPinnedCount,
+          isOpen: gp.isOpen,
+          isPinned: true,
+          isCrossDevice: false,
+          cwdPath: "",
         });
-        if (section.isOpen) {
-          for (const row of section.items) {
-            out.push({ key: `ses_${row.id}`, kind: "session", row });
+        if (gp.isOpen) {
+          for (const row of gp.items) items.push({ key: `gp_${row.id}`, kind: "session", row });
+        }
+      }
+      for (const sec of model.projectSections) {
+        const srcDev = sec.group.sourceDeviceId || "";
+        const isCross = Boolean(srcDev && hostDeviceId && srcDev !== hostDeviceId && !sec.group.sourceDeviceIsSelf);
+        items.push({
+          key: `grp_${sec.key}`,
+          kind: "project_header",
+          groupKey: sec.key,
+          group: sec.group,
+          title: localizeGroupTitle(sec.group),
+          total: sec.effectiveTotal,
+          runningCount: sec.runningCount,
+          waitingCount: sec.waitingCount,
+          pinnedCount: sec.projectPinnedCount,
+          isOpen: sec.isOpen,
+          isPinned: false,
+          isCrossDevice: isCross,
+          cwdPath: sec.group.path || sec.group.rawPath || "",
+        });
+        if (sec.isOpen) {
+          for (const row of sec.items) items.push({ key: `p_${sec.key}_${row.id}`, kind: "session", row });
+          if (sec.remainingCount > 0) {
+            items.push({
+              key: `more_${sec.key}`,
+              kind: "project_more",
+              groupKey: sec.key,
+              remaining: sec.remainingCount,
+            });
           }
         }
       }
+      if (items.length === 0) {
+        items.push({
+          key: "empty_proj",
+          kind: "empty",
+          label: model.hasActiveFilter ? copy.session.noMatchTitle : copy.session.emptyTitle,
+        });
+      }
     } else {
-      for (const row of model.recentItems) {
-        out.push({ key: `rec_${row.id}`, kind: "session", row });
+      if (model.recentItems.length === 0) {
+        items.push({
+          key: "empty_rec",
+          kind: "empty",
+          label: model.hasActiveFilter ? copy.session.noMatchTitle : copy.session.emptyTitle,
+        });
+      } else {
+        for (const row of model.recentItems) items.push({ key: `rec_${row.id}`, kind: "session", row });
       }
     }
 
-    if (out.length === 0) {
-      out.push({
-        key: "empty",
-        kind: "empty",
-        label: searchQuery ? copy.session.noMatchTitle : copy.session.emptyTitle,
-      });
-    }
-    return out;
-  }, [model, copy.session, copy.workbench.rooms, searchQuery]);
+    return items;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [model, showArchived, collapsedFolderIds, hostDeviceId, copy]);
 
   const visibleSessionIds = useMemo(
-    () => feedItems.filter((i): i is Extract<FeedItem, { kind: "session" }> => i.kind === "session").map((i) => i.row.id),
+    () => feedItems.filter((it): it is Extract<FeedItem, { kind: "session" }> => it.kind === "session").map((it) => it.row.id),
     [feedItems]
   );
 
@@ -339,94 +472,165 @@ export function MessagesScreen() {
     });
   };
 
-  const statusColor = (st?: string) => {
-    if (st === "running") return tokens.statusRunning;
-    if (st === "waiting") return tokens.statusWaiting;
-    if (st === "error") return tokens.statusError;
-    return tokens.textSecondary;
+  const toggleInArray = (setter: React.Dispatch<React.SetStateAction<string[]>>, value: string) => {
+    setter((prev) => (prev.includes(value) ? prev.filter((x) => x !== value) : [...prev, value]));
   };
+
+  const openQuickCreate = (cwd = "") => {
+    setCreateInitialCwd(cwd);
+    setCreateOpen(true);
+  };
+
+  const handleScanQr = () => {
+    void LmcpBridge.startQrScan().then((raw) => {
+      if (!raw) return;
+      void pairDevice(raw).then((res) => {
+        if (!res.ok && res.error) showToast(res.error, "error");
+      });
+    });
+  };
+
+  const allProjectKeys = useMemo(() => model.projectSections.map((s) => s.key), [model.projectSections]);
+  const filterActiveCount = deviceFilters.length + engineFilters.length + projectFilters.length + (runningOnly ? 1 : 0);
 
   const renderItem = ({ item }: { item: FeedItem }) => {
     if (item.kind === "pinned_header") {
       return (
-        <Pressable
-          onPress={togglePinnedBots}
-          style={[
-            styles.orcaHeader,
-            { backgroundColor: tokens.bgPanel, borderColor: tokens.accentBorder },
-          ]}
-        >
-          {item.collapsed ? (
-            <ChevronRight size={15} color={tokens.accentText} strokeWidth={2} />
-          ) : (
-            <ChevronDown size={15} color={tokens.accentText} strokeWidth={2} />
-          )}
-          <Sparkles size={14} color={tokens.accentText} strokeWidth={1.75} />
-          <Text style={[styles.orcaHeaderTitle, { color: tokens.textPrimary }]} numberOfLines={1}>
-            {copy.workbench.rooms.pinnedBotsTag}
-          </Text>
-          <View style={[styles.badge, { backgroundColor: tokens.accentSoftBg, borderColor: tokens.accentBorder }]}>
-            <Text style={[styles.badgeText, { color: tokens.accentText }]}>{String(item.total)}</Text>
+        <View style={[styles.orcaHeader, { borderBottomColor: tokens.border }]}>
+          <Pressable onPress={togglePinnedBots} style={styles.orcaHeaderLeft}>
+            {item.collapsed ? (
+              <ChevronRight size={14} color={tokens.textSecondary} />
+            ) : (
+              <ChevronDown size={14} color={tokens.textSecondary} />
+            )}
+            <Text style={[styles.sectionHeaderText, { color: tokens.textSecondary }]}>
+              {copy.workbench.rooms.pinnedBotsTag}
+            </Text>
+            <BrandMonoText weight="medium" style={[styles.countChipText, { color: tokens.textSecondary }]}>
+              {String(item.total)}
+            </BrandMonoText>
+            {item.pending > 0 ? (
+              <View style={[styles.pendingMiniDot, { backgroundColor: tokens.statusWaiting }]} />
+            ) : null}
+          </Pressable>
+          <View style={styles.orcaActions}>
+            <Pressable
+              onPress={() => {
+                setEditingFolder(null);
+                setBotFolderOpen(true);
+              }}
+              hitSlop={6}
+              accessibilityLabel={copy.workbench.rooms.botFolderNew}
+              style={styles.iconActionBtn}
+            >
+              <FolderPlus size={15} color={tokens.textSecondary} strokeWidth={1.75} />
+            </Pressable>
+            <Pressable
+              onPress={() => setBotImportOpen(true)}
+              hitSlop={6}
+              accessibilityLabel={copy.workbench.rooms.botImportBtn}
+              style={styles.iconActionBtn}
+            >
+              <Download size={15} color={tokens.textSecondary} strokeWidth={1.75} />
+            </Pressable>
+            <Pressable
+              onPress={() => {
+                setBotCreateTemplate(null);
+                setBotCreateOpen(true);
+              }}
+              hitSlop={6}
+              accessibilityLabel={copy.workbench.rooms.botCreate}
+              style={styles.iconActionBtn}
+            >
+              <Plus size={16} color={tokens.accentText} strokeWidth={2} />
+            </Pressable>
           </View>
-          {item.pending > 0 ? (
-            <View style={[styles.badge, { backgroundColor: tokens.statusWaiting, borderColor: tokens.statusWaiting }]}>
-              <Text style={[styles.badgeText, { color: tokens.accentForeground }]}>{String(item.pending)}</Text>
-            </View>
-          ) : null}
-        </Pressable>
+        </View>
       );
     }
 
     if (item.kind === "bot_folder") {
       return (
-        <Pressable
-          onPress={() => toggleBotFolder(item.folder.id)}
-          style={[styles.folderRow, { borderColor: tokens.border, backgroundColor: tokens.bgSecondary }]}
-        >
-          {item.folder.collapsed ? (
-            <ChevronRight size={14} color={tokens.textSecondary} strokeWidth={1.75} />
-          ) : (
-            <ChevronDown size={14} color={tokens.textSecondary} strokeWidth={1.75} />
-          )}
-          <Folder size={14} color={tokens.accentText} strokeWidth={1.75} />
-          <Text style={[styles.folderName, { color: tokens.textPrimary }]} numberOfLines={1}>
-            {item.folder.name}
-          </Text>
-          <Text style={[styles.metaText, { color: tokens.textSecondary }]}>
-            {String(item.folder.totalCount)}
-          </Text>
-          {item.folder.collapsedPendingCount > 0 ? (
-            <View style={[styles.pendingDot, { backgroundColor: tokens.statusWaiting }]} />
-          ) : null}
-        </Pressable>
+        <View style={styles.folderRow}>
+          <Pressable onPress={() => toggleBotFolder(item.folder.id)} style={styles.folderMain}>
+            {item.folder.collapsed ? (
+              <ChevronRight size={13} color={tokens.textSecondary} />
+            ) : (
+              <ChevronDown size={13} color={tokens.textSecondary} />
+            )}
+            <Folder size={13} color={tokens.textSecondary} />
+            <Text style={[styles.folderText, { color: tokens.textSecondary }]} numberOfLines={1}>
+              {item.folder.name}
+            </Text>
+            <BrandMonoText weight="medium" style={[styles.countChipText, { color: tokens.textSecondary }]}>
+              {String(item.folder.totalCount)}
+            </BrandMonoText>
+          </Pressable>
+          <Pressable
+            onPress={() => {
+              setEditingFolder(item.folder.folder);
+              setBotFolderOpen(true);
+            }}
+            hitSlop={6}
+            style={styles.iconActionBtn}
+          >
+            <MoreHorizontal size={14} color={tokens.textSecondary} />
+          </Pressable>
+        </View>
       );
     }
 
     if (item.kind === "bot_row") {
-      const { botRow } = item;
+      const { botRow, indented } = item;
+      const relTime = formatRelativeCompact(botRow.lastActiveAt, nowMs, copy.time.justNow);
       return (
         <Pressable
           onPress={() => void openBotChat(botRow.bot)}
           style={[
             styles.botRow,
-            {
-              marginLeft: item.indented ? 14 : 0,
-              backgroundColor: botRow.selected ? tokens.accentSoftBg : tokens.bgPanel,
-              borderColor: botRow.selected ? tokens.accentBorder : tokens.border,
-            },
+            indented ? styles.indented : null,
+            botRow.selected ? { backgroundColor: tokens.bgSecondary } : null,
           ]}
         >
-          <BotAvatarCard name={botRow.name} botId={botRow.botId} state={botRow.state} size={32} tokens={tokens} />
+          {botRow.selected ? <View style={[styles.selectedRail, { backgroundColor: tokens.accent }]} /> : null}
+          <Pressable
+            onPress={(e) => {
+              e.stopPropagation();
+              setProfileBotId(botRow.bot.botId);
+            }}
+            accessibilityLabel={copy.workbench.rooms.botProfileTitle}
+            hitSlop={4}
+          >
+            <BotAvatar
+              avatar={botRow.bot.avatar}
+              seedName={botRow.name}
+              state={botRow.state}
+              size={24}
+              tokens={tokens}
+              auth={botAuth}
+            />
+          </Pressable>
           <View style={styles.rowBody}>
-            <Text style={[styles.rowTitle, { color: tokens.textPrimary }]} numberOfLines={1}>
-              {botRow.name}
-            </Text>
-            <Text style={[styles.metaText, { color: tokens.textSecondary }]} numberOfLines={1}>
-              {botRow.engine}
-            </Text>
+            <View style={styles.rowTopLine}>
+              <Pin size={12} color={tokens.accentText} />
+              <Text style={[styles.rowTitle, { color: tokens.textPrimary }]} numberOfLines={1}>
+                {botRow.name}
+              </Text>
+              <EngineBrandIcon engine={botRow.engine} size={13} monoColor={tokens.textSecondary} />
+              <Text style={[styles.subtleTag, { color: tokens.textSecondary }]} numberOfLines={1}>
+                {(copy.engines as Record<string, string>)[botRow.engine] || botRow.engine}
+              </Text>
+            </View>
           </View>
-          {botRow.isPending ? (
-            <View style={[styles.pendingDot, { backgroundColor: tokens.statusWaiting }]} />
+          {botRow.isPending ? <View style={[styles.pendingMiniDot, { backgroundColor: tokens.statusWaiting }]} /> : null}
+          {relTime ? (
+            !/[^\x00-\x7F]/.test(relTime) ? (
+              <BrandMonoText weight="medium" style={[styles.timeText, { color: tokens.textSecondary }]}>
+                {relTime}
+              </BrandMonoText>
+            ) : (
+              <Text style={[styles.timeText, { color: tokens.textSecondary }]}>{relTime}</Text>
+            )
           ) : null}
         </Pressable>
       );
@@ -434,51 +638,36 @@ export function MessagesScreen() {
 
     if (item.kind === "section_header") {
       return (
-        <View style={styles.sectionHeader}>
-          <Text style={[styles.sectionLabel, { color: tokens.textSecondary }]} numberOfLines={1}>
-            {item.label}
-          </Text>
-          <Text style={[styles.metaText, { color: tokens.textSecondary }]}>{String(item.count)}</Text>
+        <View style={[styles.orcaHeader, { borderBottomColor: tokens.border }]}>
+          <Text style={[styles.sectionHeaderText, { color: tokens.textSecondary }]}>{item.label}</Text>
+          <BrandMonoText weight="medium" style={[styles.countChipText, { color: tokens.textSecondary }]}>
+            {String(item.count)}
+          </BrandMonoText>
         </View>
       );
     }
 
     if (item.kind === "shared_bot") {
-      const name = item.contact.name || item.contact.remoteBotId || item.contact.contactId || "";
       return (
         <Pressable
           onPress={() => void openSharedBotChat(item.contact)}
-          style={[styles.sessionRow, { backgroundColor: tokens.bgPanel, borderColor: tokens.border }]}
+          style={styles.botRow}
         >
-          <BotAvatarCard name={name} botId={item.contact.contactId || name} size={30} tokens={tokens} />
+          <BotAvatar
+            avatar={item.contact.avatar}
+            seedName={item.contact.name || item.contact.contactId}
+            size={24}
+            showStateDot={false}
+            tokens={tokens}
+            auth={botAuth}
+          />
           <View style={styles.rowBody}>
             <Text style={[styles.rowTitle, { color: tokens.textPrimary }]} numberOfLines={1}>
-              {name}
+              {item.contact.name || item.contact.remoteBotId}
             </Text>
             <Text style={[styles.metaText, { color: tokens.textSecondary }]} numberOfLines={1}>
-              {copy.workbench.rooms.sharedBotBadge}
+              {item.contact.sourceHost || item.contact.endpointOrigin || ""}
             </Text>
-          </View>
-        </Pressable>
-      );
-    }
-
-    if (item.kind === "room") {
-      return (
-        <Pressable
-          onPress={() => void openRoomChat(item.room)}
-          style={[styles.sessionRow, { backgroundColor: tokens.bgPanel, borderColor: tokens.border }]}
-        >
-          <MessageSquare size={16} color={tokens.accentText} strokeWidth={1.75} />
-          <View style={styles.rowBody}>
-            <Text style={[styles.rowTitle, { color: tokens.textPrimary }]} numberOfLines={1}>
-              {item.room.title || item.room.id}
-            </Text>
-            {item.room.lastMessage?.summary ? (
-              <Text style={[styles.metaText, { color: tokens.textSecondary }]} numberOfLines={1}>
-                {item.room.lastMessage.summary}
-              </Text>
-            ) : null}
           </View>
         </Pressable>
       );
@@ -486,24 +675,93 @@ export function MessagesScreen() {
 
     if (item.kind === "project_header") {
       return (
+        <View style={[styles.projectHeader, { borderTopColor: tokens.border }]}>
+          <Pressable
+            onPress={() => {
+              if (!item.isPinned) toggleProjectGroup(item.groupKey);
+            }}
+            style={styles.projectHeaderMain}
+          >
+            {item.isPinned ? (
+              <Pin size={13} color={tokens.accentText} />
+            ) : item.isOpen ? (
+              <ChevronDown size={14} color={tokens.textSecondary} />
+            ) : (
+              <ChevronRight size={14} color={tokens.textSecondary} />
+            )}
+            {!item.isPinned ? <Folder size={13} color={tokens.textSecondary} /> : null}
+            <Text
+              style={[styles.projectTitle, { color: item.isPinned ? tokens.accentText : tokens.textPrimary }]}
+              numberOfLines={1}
+            >
+              {item.title}
+            </Text>
+            {item.isCrossDevice ? (
+              <DeviceOsIcon
+                device={
+                  item.group.sourceDevicePlatform ||
+                  item.group.sourceDeviceName ||
+                  item.group.sourceDeviceId ||
+                  item.group.sourceDeviceType
+                }
+                size={13}
+                color={tokens.textSecondary}
+              />
+            ) : null}
+            {item.runningCount > 0 ? (
+              <View style={styles.dotCount}>
+                <View style={[styles.miniDot, { backgroundColor: tokens.statusRunning }]} />
+                <BrandMonoText weight="semibold" style={[styles.dotCountText, { color: tokens.statusRunning }]}>
+                  {String(item.runningCount)}
+                </BrandMonoText>
+              </View>
+            ) : null}
+            {item.waitingCount > 0 ? (
+              <View style={styles.dotCount}>
+                <View style={[styles.miniDot, { backgroundColor: tokens.statusWaiting }]} />
+                <BrandMonoText weight="semibold" style={[styles.dotCountText, { color: tokens.statusWaiting }]}>
+                  {String(item.waitingCount)}
+                </BrandMonoText>
+              </View>
+            ) : null}
+            {item.pinnedCount > 0 && !item.isPinned ? (
+              <Pin size={12} color={tokens.accentText} />
+            ) : null}
+          </Pressable>
+          <View style={styles.projectHeaderRight}>
+            {!item.isPinned ? (
+              <Pressable
+                onPress={() => openQuickCreate(item.cwdPath)}
+                hitSlop={6}
+                accessibilityLabel={copy.workbench.newInProject}
+                style={styles.iconActionBtn}
+              >
+                <Plus size={15} color={tokens.textSecondary} strokeWidth={1.85} />
+              </Pressable>
+            ) : null}
+            <BrandMonoText weight="medium" style={[styles.countChipText, { color: tokens.textSecondary }]}>
+              {String(item.total)}
+            </BrandMonoText>
+          </View>
+        </View>
+      );
+    }
+
+    if (item.kind === "project_more") {
+      return (
         <Pressable
-          onPress={() => toggleProjectGroup(item.groupKey)}
-          style={[styles.projectHeader, { backgroundColor: tokens.bgSecondary, borderColor: tokens.border }]}
+          onPress={() => {
+            setProjectItemWindow((prev) => {
+              const next = new Map(prev);
+              next.set(item.groupKey, (next.get(item.groupKey) || 20) + 25);
+              return next;
+            });
+          }}
+          style={styles.moreRow}
         >
-          {item.isOpen ? (
-            <ChevronDown size={14} color={tokens.textSecondary} strokeWidth={1.75} />
-          ) : (
-            <ChevronRight size={14} color={tokens.textSecondary} strokeWidth={1.75} />
-          )}
-          {item.isPinned ? (
-            <Pin size={13} color={tokens.accentText} strokeWidth={1.75} />
-          ) : (
-            <Folder size={13} color={tokens.textSecondary} strokeWidth={1.75} />
-          )}
-          <Text style={[styles.projectTitle, { color: tokens.textPrimary }]} numberOfLines={1}>
-            {item.title}
+          <Text style={[styles.moreText, { color: tokens.accentText }]}>
+            {copy.workbench.remainingCount.replace("{n}", String(item.remaining))}
           </Text>
-          <Text style={[styles.metaText, { color: tokens.textSecondary }]}>{String(item.total)}</Text>
         </Pressable>
       );
     }
@@ -516,474 +774,638 @@ export function MessagesScreen() {
       );
     }
 
-    const s = item.row.session;
-    const isChecked = selectedBatchIds.has(item.row.id);
+    const { row } = item;
+    const s = row.session;
+    const isRunning = s.status === "running";
+    const isWaiting = s.status === "waiting" || row.hasPendingQuestion;
+    const isError = s.status === "error";
+    const linkedBot = row.linkedBotId ? botsById.get(row.linkedBotId) : null;
+    const relTime = formatRelativeCompact(s.updatedAt, nowMs, copy.time.justNow);
+    const engineLabel = (copy.engines as Record<string, string>)[s.engine] || s.engine;
+    const isCrossDevice = Boolean(s.sourceDeviceId && hostDeviceId && s.sourceDeviceId !== hostDeviceId && !s.sourceDeviceIsSelf);
+    const rawPreview = String(s.matchSnippet || s.preview || "");
+    const cleanPreview = rawPreview ? parseUserMessageSkillReferences(rawPreview).cleanText.replace(/\s+/g, " ").trim() : "";
+    const callerSource = (s as unknown as Record<string, unknown>).callerSource || (s as unknown as Record<string, unknown>).source;
+    const collabCount = Array.isArray(s.collabNodes) ? s.collabNodes.length : 0;
+
     return (
       <Pressable
-        onPress={() => (batchMode ? toggleBatchItem(item.row.id) : void openSession(item.row.id))}
+        onPress={() => {
+          if (batchMode) toggleBatchItem(row.id);
+          else void openSession(row.id, row.deviceId || s.sourceDeviceId);
+        }}
         onLongPress={() => {
           if (!batchMode) setMenuSession(s);
         }}
         style={[
           styles.sessionRow,
-          {
-            backgroundColor: item.row.selected || isChecked ? tokens.accentSoftBg : tokens.bgPanel,
-            borderColor: item.row.selected || isChecked ? tokens.accentBorder : tokens.border,
-          },
+          row.selected || row.checked ? { backgroundColor: tokens.bgSecondary } : null,
         ]}
       >
+        {row.selected ? <View style={[styles.selectedRail, { backgroundColor: tokens.accent }]} /> : null}
         {batchMode ? (
           <View
             style={[
-              styles.checkBox,
+              styles.checkbox,
               {
-                borderColor: isChecked ? tokens.accentBorder : tokens.border,
-                backgroundColor: isChecked ? tokens.accent : tokens.bgApp,
+                borderColor: row.checked ? tokens.accent : tokens.border,
+                backgroundColor: row.checked ? tokens.accent : "transparent",
               },
             ]}
           >
-            {isChecked ? <Check size={12} color={tokens.accentForeground} strokeWidth={2.5} /> : null}
+            {row.checked ? <Check size={12} color={tokens.accentForeground} strokeWidth={2.5} /> : null}
           </View>
         ) : (
-          <View style={[styles.statusBar, { backgroundColor: statusColor(s.status) }]} />
+          <View style={styles.leadIconWrap}>
+            {linkedBot ? (
+              <BotAvatar
+                avatar={linkedBot.avatar}
+                seedName={linkedBot.name || linkedBot.botId}
+                size={18}
+                showStateDot={false}
+                tokens={tokens}
+                auth={botAuth}
+              />
+            ) : (
+              <EngineBrandIcon engine={s.engine} size={18} monoColor={tokens.textSecondary} />
+            )}
+            {isRunning ? (
+              <View style={styles.spinnerBadge}>
+                <RunningSpinnerArc size={11} color={tokens.accent} />
+              </View>
+            ) : null}
+          </View>
         )}
+
         <View style={styles.rowBody}>
-          <View style={styles.rowTitleLine}>
+          <View style={styles.rowTopLine}>
+            {row.pinScope ? <Pin size={12} color={tokens.accentText} /> : null}
             <Text style={[styles.rowTitle, { color: tokens.textPrimary }]} numberOfLines={1}>
               {s.title || copy.session.untitled}
             </Text>
-            {item.row.pinScope ? <Pin size={12} color={tokens.accentText} strokeWidth={2} /> : null}
+            {(s.queuedCount || 0) > 0 ? (
+              <BrandMonoText weight="bold" style={[styles.queueBadge, { color: tokens.accentText }]}>
+                {`+${s.queuedCount}`}
+              </BrandMonoText>
+            ) : null}
+            {isWaiting ? (
+              <HelpCircle size={13} color={tokens.statusWaiting} strokeWidth={2} />
+            ) : null}
+            {isError ? <View style={[styles.pendingMiniDot, { backgroundColor: tokens.statusError }]} /> : null}
+            {relTime ? (
+              !/[^\x00-\x7F]/.test(relTime) ? (
+                <BrandMonoText weight="medium" style={[styles.timeText, { color: tokens.textSecondary }]}>
+                  {relTime}
+                </BrandMonoText>
+              ) : (
+                <Text style={[styles.timeText, { color: tokens.textSecondary }]}>{relTime}</Text>
+              )
+            ) : null}
+            {!batchMode ? (
+              <Pressable
+                onPress={(e) => {
+                  e.stopPropagation();
+                  setMenuSession(s);
+                }}
+                hitSlop={8}
+                accessibilityLabel={copy.session.moreActions}
+                style={styles.rowMoreBtn}
+              >
+                <MoreHorizontal size={15} color={tokens.textSecondary} />
+              </Pressable>
+            ) : null}
           </View>
-          <Text style={[styles.metaText, { color: tokens.textSecondary }]} numberOfLines={1}>
-            {`${s.engine || ""} · ${s.matchSnippet || s.preview || ""}`}
-          </Text>
+
+          <View style={styles.rowMetaLine}>
+            <Text style={[styles.metaEngine, { color: tokens.textSecondary }]} numberOfLines={1}>
+              {engineLabel}
+            </Text>
+            {isCrossDevice ? (
+              <View style={styles.inlineMetaChip}>
+                <DeviceOsIcon
+                  device={s.sourceDevicePlatform || s.sourceDeviceName || s.sourceDeviceId || s.sourceDeviceType}
+                  size={12}
+                  color={tokens.textSecondary}
+                />
+                <Text style={[styles.metaText, { color: tokens.textSecondary }]} numberOfLines={1}>
+                  {s.sourceDeviceName || ""}
+                </Text>
+              </View>
+            ) : null}
+            {s.worktreeName ? (
+              <View style={styles.inlineMetaChip}>
+                <GitBranch size={12} color={tokens.textSecondary} />
+                <BrandMonoText weight="medium" style={[styles.metaText, { color: tokens.textSecondary }]} numberOfLines={1}>
+                  {s.worktreeName}
+                </BrandMonoText>
+              </View>
+            ) : null}
+            {callerSource ? <CallerSourceIcon source={callerSource} size={13} color={tokens.textSecondary} /> : null}
+            {collabCount > 0 ? (
+              <BrandMonoText weight="semibold" style={[styles.collabBadge, { color: tokens.accentText }]}>
+                {`\u21B3 ${collabCount}`}
+              </BrandMonoText>
+            ) : null}
+            {cleanPreview ? (
+              <Text style={[styles.metaPreview, { color: tokens.textSecondary }]} numberOfLines={1}>
+                {`\u00B7 ${cleanPreview}`}
+              </Text>
+            ) : null}
+          </View>
         </View>
-        {!batchMode ? (
-          <Pressable
-            onPress={() => setMenuSession(s)}
-            style={styles.moreBtn}
-            accessibilityLabel={copy.workbench.closePopover}
-          >
-            <MoreHorizontal size={16} color={tokens.textSecondary} strokeWidth={1.75} />
-          </Pressable>
-        ) : null}
       </Pressable>
     );
   };
 
   return (
     <View style={[styles.root, { backgroundColor: tokens.bgApp }]}>
-      <View style={[styles.topHeader, { backgroundColor: tokens.bgPanel, borderBottomColor: tokens.border }]}>
-        <View style={styles.headerTitleRow}>
-          <Text style={[styles.headerTitle, { color: tokens.textPrimary }]} numberOfLines={1}>
-            {copy.workbench.rooms.tabMessages}
-          </Text>
-          <View style={styles.headerRight}>
+      {/* B3: 1:1 topbar with Logo + BrandMonoText on left, gold + quick-add on right */}
+      <View style={[styles.topbar, { backgroundColor: tokens.bgPanel, borderBottomColor: tokens.border }]}>
+        <View style={styles.brandRow}>
+          <LocalMcpLogo size={22} />
+          <BrandMonoText weight="bold" style={[styles.brandText, { color: tokens.textPrimary }]}>
+            LocalMCP
+          </BrandMonoText>
+        </View>
+        <View style={styles.topbarRight}>
+          {batchMode ? (
             <Pressable
               onPress={() => {
-                if (batchMode) {
-                  setBatchMode(false);
-                  setSelectedBatchIds(new Set());
-                } else {
-                  setBatchMode(true);
-                }
+                setBatchMode(false);
+                setSelectedBatchIds(new Set());
               }}
-              style={[styles.smallBtn, { borderColor: batchMode ? tokens.accentBorder : tokens.border, backgroundColor: tokens.bgSecondary }]}
+              style={styles.textBtn}
             >
-              <Text style={[styles.chipText, { color: batchMode ? tokens.accentText : tokens.textSecondary }]}>
-                {batchMode ? copy.session.batchDone : copy.session.batchSelect}
-              </Text>
+              <Text style={[styles.actionLink, { color: tokens.accentText }]}>{copy.session.batchDone}</Text>
             </Pressable>
-            <View style={[styles.connPill, { borderColor: tokens.border, backgroundColor: tokens.bgSecondary }]}>
-              <View
-                style={[
-                  styles.connDot,
-                  {
-                    backgroundColor:
-                      connectionState === "online"
-                        ? tokens.statusRunning
-                        : connectionState === "error"
-                          ? tokens.statusError
-                          : tokens.statusWaiting,
-                  },
-                ]}
-              />
-              <Text style={[styles.connText, { color: tokens.textSecondary }]} numberOfLines={1}>
-                {activeDevice?.alias || copy.connection.idle}
-              </Text>
-            </View>
-          </View>
-        </View>
-        <View style={styles.searchRow}>
-          <View style={[styles.searchBox, { backgroundColor: tokens.bgApp, borderColor: tokens.border }]}>
-            <Search size={14} color={tokens.textSecondary} strokeWidth={1.75} />
-            <TextInput
-              value={searchQuery}
-              onChangeText={setSearchQuery}
-              placeholder={copy.nav.searchPlaceholder}
-              placeholderTextColor={tokens.textSecondary}
-              style={[styles.searchInput, { color: tokens.textPrimary }]}
-            />
-            {searchQuery ? (
-              <Pressable onPress={() => setSearchQuery("")}>
-                <X size={14} color={tokens.textSecondary} strokeWidth={1.75} />
-              </Pressable>
-            ) : null}
-          </View>
-          <Pressable
-            onPress={() => setFilterOpen(true)}
-            style={[
-              styles.iconChipBtn,
-              {
-                borderColor: model.hasActiveFilter || showArchived ? tokens.accentBorder : tokens.border,
-                backgroundColor: model.hasActiveFilter || showArchived ? tokens.accentSoftBg : tokens.bgSecondary,
-              },
-            ]}
-          >
-            <SlidersHorizontal
-              size={15}
-              color={model.hasActiveFilter || showArchived ? tokens.accentText : tokens.textSecondary}
-              strokeWidth={1.75}
-            />
-          </Pressable>
-          <Pressable
-            onPress={() => setSessionView(sessionView === "projects" ? "recent" : "projects")}
-            style={[styles.chipBtn, { borderColor: tokens.border, backgroundColor: tokens.bgSecondary }]}
-          >
-            <Text style={[styles.chipText, { color: tokens.textPrimary }]}>
-              {sessionView === "projects" ? copy.workbench.viewByProject : copy.workbench.viewByRecent}
-            </Text>
-          </Pressable>
+          ) : (
+            <Pressable
+              onPress={() => setPlusMenuOpen(true)}
+              hitSlop={8}
+              accessibilityLabel={copy.workbench.rooms.quickAddTitle}
+              style={styles.goldPlusBtn}
+            >
+              <Plus size={21} color={tokens.accentText} strokeWidth={2.2} />
+            </Pressable>
+          )}
         </View>
       </View>
 
-      {batchMode ? (
-        <View style={[styles.batchBar, { backgroundColor: tokens.bgSecondary, borderBottomColor: tokens.border }]}>
-          <Text style={[styles.chipText, { color: tokens.textPrimary }]}>
-            {copy.session.batchSelectedCount.replace("{count}", String(selectedBatchIds.size))}
-          </Text>
-          <Pressable
-            onPress={() => setSelectedBatchIds(new Set(visibleSessionIds))}
-            style={[styles.smallBtn, { borderColor: tokens.border, backgroundColor: tokens.bgPanel }]}
-          >
-            <Text style={[styles.chipText, { color: tokens.textPrimary }]}>{copy.session.batchSelectAll}</Text>
-          </Pressable>
-          <Pressable
-            onPress={() => {
-              const ids = [...selectedBatchIds];
-              if (ids.length === 0) return;
-              void LmcpBridge.copyToClipboard(ids.join("\n"));
-              showToast(copy.session.batchCopiedToast.replace("{count}", String(ids.length)));
-            }}
-            style={[styles.smallBtn, { borderColor: tokens.border, backgroundColor: tokens.bgPanel }]}
-          >
-            <Text style={[styles.chipText, { color: tokens.textPrimary }]}>{copy.session.batchCopyLinks}</Text>
-          </Pressable>
-          <Pressable
-            onPress={() => {
-              const next = new Set(hiddenIds);
-              selectedBatchIds.forEach((id) => next.add(id));
-              setHiddenIds(next);
-              setSelectedBatchIds(new Set());
-              showToast(copy.session.batchHiddenToast.replace("{count}", String(selectedBatchIds.size)));
-            }}
-            style={[styles.smallBtn, { borderColor: tokens.border, backgroundColor: tokens.bgPanel }]}
-          >
-            <Text style={[styles.chipText, { color: tokens.statusError }]}>{copy.session.batchHide}</Text>
-          </Pressable>
+      {/* B1/B4: Compact search row + borderless funnel filter & overflow icons */}
+      <View style={[styles.searchRow, { backgroundColor: tokens.bgPanel, borderBottomColor: tokens.border }]}>
+        <View style={[styles.searchBox, { backgroundColor: tokens.bgSecondary }]}>
+          <Search size={15} color={tokens.textSecondary} />
+          <TextInput
+            value={searchQuery}
+            onChangeText={setSearchQuery}
+            placeholder={copy.nav.searchPlaceholder}
+            placeholderTextColor={tokens.textSecondary}
+            style={[styles.searchInput, { color: tokens.textPrimary }]}
+          />
+          {searchQuery ? (
+            <Pressable onPress={() => setSearchQuery("")} hitSlop={8} accessibilityLabel={copy.nav.clearSearch}>
+              <X size={15} color={tokens.textSecondary} />
+            </Pressable>
+          ) : null}
         </View>
-      ) : null}
-
-      {hiddenIds.size > 0 && !batchMode ? (
         <Pressable
-          onPress={() => {
-            setHiddenIds(new Set());
-            showToast(copy.session.batchRestoredToast);
-          }}
-          style={[styles.waitingBanner, { backgroundColor: tokens.bgSecondary, borderBottomColor: tokens.border }]}
+          onPress={() => setFilterOpen(true)}
+          hitSlop={6}
+          accessibilityLabel={copy.workbench.filterToggleLabel}
+          style={styles.searchIconBtn}
         >
-          <Text style={[styles.waitingText, { color: tokens.accentText }]}>
-            {copy.session.batchUnhideAll.replace("{count}", String(hiddenIds.size))}
-          </Text>
+          <Filter
+            size={18}
+            color={filterActiveCount > 0 ? tokens.accentText : tokens.textSecondary}
+            strokeWidth={1.85}
+          />
+          {deviceFilters.length > 0 ? (
+            <View style={[styles.filterBadge, { backgroundColor: tokens.accent }]}>
+              <BrandMonoText weight="bold" style={[styles.filterBadgeText, { color: tokens.accentForeground }]}>
+                {String(deviceFilters.length)}
+              </BrandMonoText>
+            </View>
+          ) : filterActiveCount > 0 ? (
+            <View style={[styles.filterDot, { backgroundColor: tokens.accent }]} />
+          ) : null}
         </Pressable>
-      ) : null}
+        <Pressable
+          onPress={() => setSearchMenuOpen(true)}
+          hitSlop={6}
+          accessibilityLabel={copy.workbench.moreMenuLabel}
+          style={styles.searchIconBtn}
+        >
+          <MoreHorizontal size={19} color={tokens.textSecondary} strokeWidth={1.85} />
+        </Pressable>
+      </View>
 
+      {/* B2: Pinned waiting/question banner */}
       {model.waitingBanner.visible ? (
         <Pressable
           onPress={() => setQuestionsOpen(true)}
           style={[styles.waitingBanner, { backgroundColor: tokens.accentSoftBg, borderBottomColor: tokens.accentBorder }]}
         >
-          <Text style={[styles.waitingText, { color: tokens.accentText }]}>
-            {`${copy.status.waiting}: ${model.waitingBanner.count}`}
+          <View style={[styles.miniDot, { backgroundColor: tokens.statusWaiting }]} />
+          <Text style={[styles.waitingText, { color: tokens.textPrimary }]} numberOfLines={1}>
+            {`${copy.session.waitingUserInput} · ${model.waitingBanner.count}`}
           </Text>
+          <ChevronRight size={15} color={tokens.accentText} />
         </Pressable>
       ) : null}
 
-      <FlashList
-        data={feedItems}
-        keyExtractor={(it) => it.key}
-        renderItem={renderItem}
-        getItemType={(it) => it.kind}
-        contentContainerStyle={styles.listContent}
-        refreshControl={
-          <RefreshControl
-            refreshing={loadingBoot}
-            onRefresh={() => void refreshAll(true)}
-            tintColor={tokens.accentBorder}
-            colors={[tokens.accentBorder]}
-          />
-        }
+      {/* Archived mode banner */}
+      {showArchived ? (
+        <Pressable
+          onPress={() => setShowArchived(false)}
+          style={[styles.waitingBanner, { backgroundColor: tokens.bgSecondary, borderBottomColor: tokens.border }]}
+        >
+          <Archive size={14} color={tokens.accentText} />
+          <Text style={[styles.waitingText, { color: tokens.textPrimary }]}>{copy.session.archivedHeader}</Text>
+          <Text style={[styles.actionLink, { color: tokens.accentText }]}>{copy.session.archivedBack}</Text>
+        </Pressable>
+      ) : null}
+
+      {/* B11: Skeleton during initial boot */}
+      {loadingBoot && sessions.length === 0 ? (
+        <SessionListSkeleton tokens={tokens} />
+      ) : (
+        <FlashList
+          data={feedItems}
+          keyExtractor={(it) => it.key}
+          renderItem={renderItem}
+          onScrollBeginDrag={() => {
+            if (scrollTimerRef.current) clearTimeout(scrollTimerRef.current);
+            setScrollFrozen(true);
+          }}
+          onScrollEndDrag={() => {
+            if (scrollTimerRef.current) clearTimeout(scrollTimerRef.current);
+            scrollTimerRef.current = setTimeout(() => setScrollFrozen(false), 320);
+          }}
+          onMomentumScrollEnd={() => {
+            if (scrollTimerRef.current) clearTimeout(scrollTimerRef.current);
+            scrollTimerRef.current = setTimeout(() => setScrollFrozen(false), 180);
+          }}
+          refreshControl={
+            <RefreshControl
+              refreshing={loadingBoot}
+              onRefresh={() => void refreshAll(true)}
+              tintColor={tokens.accent}
+              colors={[tokens.accent]}
+            />
+          }
+          contentContainerStyle={styles.listContent}
+        />
+      )}
+
+      {/* B9: Batch management bottom bar */}
+      {batchMode ? (
+        <View style={[styles.batchBar, { backgroundColor: tokens.bgPanel, borderTopColor: tokens.border }]}>
+          <Text style={[styles.batchCount, { color: tokens.textPrimary }]}>
+            {copy.session.batchSelectedCount.replace("{count}", String(selectedBatchIds.size))}
+          </Text>
+          <View style={styles.batchActions}>
+            <Pressable
+              onPress={() => setSelectedBatchIds(new Set(visibleSessionIds))}
+              style={styles.batchBtn}
+            >
+              <Text style={[styles.actionLink, { color: tokens.accentText }]}>{copy.session.batchSelectAll}</Text>
+            </Pressable>
+            <Pressable onPress={() => setSelectedBatchIds(new Set())} style={styles.batchBtn}>
+              <Text style={[styles.actionLink, { color: tokens.textSecondary }]}>{copy.session.batchClearSel}</Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={copy.session.batchCopyLinks}
+              disabled={selectedBatchIds.size === 0}
+              onPress={() => {
+                const lines = [...selectedBatchIds].map((id) =>
+                  creds.origin ? `${creds.origin.replace(/\/+$/, "")}/remote/chat?session=${encodeURIComponent(id)}` : id
+                );
+                void LmcpBridge.copyToClipboard(lines.join("\n"));
+                showToast(
+                  copy.session.batchCopiedToast.replace("{count}", String(selectedBatchIds.size)),
+                  "ok"
+                );
+              }}
+              style={styles.batchIconBtn}
+            >
+              <Copy size={16} color={selectedBatchIds.size > 0 ? tokens.textPrimary : tokens.textSecondary} />
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={copy.session.batchHide}
+              disabled={selectedBatchIds.size === 0}
+              onPress={() => {
+                setHiddenIds((prev) => new Set([...prev, ...selectedBatchIds]));
+                setSelectedBatchIds(new Set());
+                setBatchMode(false);
+                showToast(
+                  copy.session.batchHiddenToast.replace("{count}", String(selectedBatchIds.size)),
+                  "ok"
+                );
+              }}
+              style={styles.batchIconBtn}
+            >
+              <EyeOff size={16} color={selectedBatchIds.size > 0 ? tokens.statusWaiting : tokens.textSecondary} />
+            </Pressable>
+          </View>
+        </View>
+      ) : null}
+
+      {/* B3: Topbar + AnchoredPopover */}
+      <AnchoredPopover
+        visible={plusMenuOpen}
+        onClose={() => setPlusMenuOpen(false)}
+        tokens={tokens}
+        anchor={{ top: 48, right: 10, minWidth: 208 }}
+      >
+        <Pressable
+          onPress={() => {
+            setPlusMenuOpen(false);
+            openQuickCreate("");
+          }}
+          style={styles.popRow}
+        >
+          <Plus size={15} color={tokens.accentText} />
+          <Text style={[styles.popText, { color: tokens.textPrimary }]}>{copy.workbench.rooms.quickNewDirect}</Text>
+        </Pressable>
+        <Pressable
+          onPress={() => {
+            setPlusMenuOpen(false);
+            handleScanQr();
+          }}
+          style={styles.popRow}
+        >
+          <QrCode size={15} color={tokens.textPrimary} />
+          <Text style={[styles.popText, { color: tokens.textPrimary }]}>{copy.workbench.rooms.quickScanDevice}</Text>
+        </Pressable>
+        <View style={[styles.popDivider, { backgroundColor: tokens.border }]} />
+        <Pressable
+          onPress={() => {
+            setPlusMenuOpen(false);
+            setTemplatesOpen(true);
+          }}
+          style={styles.popRow}
+        >
+          <Layers size={15} color={tokens.textPrimary} />
+          <Text style={[styles.popText, { color: tokens.textPrimary }]}>{copy.workbench.rooms.templatesTitle}</Text>
+        </Pressable>
+        <Pressable
+          onPress={() => {
+            setPlusMenuOpen(false);
+            setBatchMode(true);
+          }}
+          style={styles.popRow}
+        >
+          <Check size={15} color={tokens.textPrimary} />
+          <Text style={[styles.popText, { color: tokens.textPrimary }]}>{copy.workbench.rooms.quickBatchManage}</Text>
+        </Pressable>
+      </AnchoredPopover>
+
+      {/* B4: Search row ... AnchoredPopover */}
+      <AnchoredPopover
+        visible={searchMenuOpen}
+        onClose={() => setSearchMenuOpen(false)}
+        tokens={tokens}
+        anchor={{ top: 96, right: 10, minWidth: 208 }}
+      >
+        <Pressable
+          onPress={() => {
+            setSearchMenuOpen(false);
+            void refreshAll(true);
+          }}
+          style={styles.popRow}
+        >
+          <RefreshCw size={15} color={tokens.textPrimary} />
+          <Text style={[styles.popText, { color: tokens.textPrimary }]}>{copy.nav.refresh}</Text>
+        </Pressable>
+        <Pressable
+          onPress={() => {
+            setSearchMenuOpen(false);
+            toggleListRefreshPaused();
+          }}
+          style={styles.popRow}
+        >
+          {listRefreshPaused ? <Play size={15} color={tokens.accentText} /> : <Pause size={15} color={tokens.textPrimary} />}
+          <Text style={[styles.popText, { color: tokens.textPrimary }]}>
+            {listRefreshPaused ? copy.session.resumeRefresh : copy.session.pauseRefresh}
+          </Text>
+        </Pressable>
+        <Pressable
+          onPress={() => {
+            setSearchMenuOpen(false);
+            setTemplatesOpen(true);
+          }}
+          style={styles.popRow}
+        >
+          <Layers size={15} color={tokens.textPrimary} />
+          <Text style={[styles.popText, { color: tokens.textPrimary }]}>{copy.workbench.rooms.templatesTitle}</Text>
+        </Pressable>
+        <Pressable
+          onPress={() => {
+            setSearchMenuOpen(false);
+            setBatchMode(true);
+          }}
+          style={styles.popRow}
+        >
+          <Check size={15} color={tokens.textPrimary} />
+          <Text style={[styles.popText, { color: tokens.textPrimary }]}>{copy.session.batchSelect}</Text>
+        </Pressable>
+        {hiddenIds.size > 0 ? (
+          <Pressable
+            onPress={() => {
+              setSearchMenuOpen(false);
+              setHiddenIds(new Set());
+              showToast(copy.session.batchRestoredToast, "ok");
+            }}
+            style={styles.popRow}
+          >
+            <RotateCcw size={15} color={tokens.accentText} />
+            <Text style={[styles.popText, { color: tokens.textPrimary }]}>{copy.session.batchUnhideAll}</Text>
+          </Pressable>
+        ) : null}
+      </AnchoredPopover>
+
+      {/* Sheets */}
+      <CreateSessionSheet
+        visible={createOpen}
+        onClose={() => setCreateOpen(false)}
+        initialCwd={createInitialCwd}
+        tokens={tokens}
+        copy={copy}
+        engines={engines}
+        projects={projects}
+        allowedRoots={allowedRoots}
+        tempSessionsRoot={tempSessionsRoot}
+        onCreate={createNewSession}
+        showToast={showToast}
       />
 
-      {/* Filter drawer modal */}
-      <Modal visible={filterOpen} animationType="fade" transparent onRequestClose={() => setFilterOpen(false)}>
-        <View style={styles.modalBackdrop}>
-          <View style={[styles.modalCard, { backgroundColor: tokens.bgPanel, borderColor: tokens.border }]}>
-            <View style={styles.modalHeader}>
-              <Text style={[styles.modalTitle, { color: tokens.textPrimary }]}>{copy.workbench.engineFilterLabel}</Text>
-              <Pressable onPress={() => setFilterOpen(false)}><X size={18} color={tokens.textPrimary} /></Pressable>
-            </View>
-            <View style={styles.chipWrap}>
-              <Pressable
-                onPress={() => setRunningOnly((v) => !v)}
-                style={[styles.filterChip, { borderColor: runningOnly ? tokens.accentBorder : tokens.border, backgroundColor: runningOnly ? tokens.accentSoftBg : tokens.bgApp }]}
-              >
-                <Text style={[styles.chipText, { color: runningOnly ? tokens.accentText : tokens.textPrimary }]}>
-                  {copy.nav.runningOnly}
-                </Text>
-              </Pressable>
-              {(["", "waiting", "running", "error"] as const).map((st) => {
-                const active = statusFilter === st;
-                const label = st === "" ? copy.workbench.rooms.botTemplateAll : st === "waiting" ? copy.status.waiting : st === "running" ? copy.status.running : copy.status.error;
-                return (
-                  <Pressable
-                    key={st === "" ? "all" : st}
-                    onPress={() => setStatusFilter(st)}
-                    style={[styles.filterChip, { borderColor: active ? tokens.accentBorder : tokens.border, backgroundColor: active ? tokens.accentSoftBg : tokens.bgApp }]}
-                  >
-                    <Text style={[styles.chipText, { color: active ? tokens.accentText : tokens.textPrimary }]}>{label}</Text>
-                  </Pressable>
-                );
-              })}
-              <Pressable
-                onPress={() => setShowArchived((v) => !v)}
-                style={[styles.filterChip, { borderColor: showArchived ? tokens.accentBorder : tokens.border, backgroundColor: showArchived ? tokens.accentSoftBg : tokens.bgApp }]}
-              >
-                <Text style={[styles.chipText, { color: showArchived ? tokens.accentText : tokens.textPrimary }]}>
-                  {copy.session.archive}
-                </Text>
-              </Pressable>
-            </View>
-            {engines.length > 0 ? (
-              <View style={styles.chipWrap}>
-                {engines.slice(0, 12).map((eng) => {
-                  const active = engineFilters.includes(eng.engine);
-                  return (
-                    <Pressable
-                      key={eng.engine}
-                      onPress={() =>
-                        setEngineFilters((prev) =>
-                          prev.includes(eng.engine) ? prev.filter((x) => x !== eng.engine) : [...prev, eng.engine]
-                        )
-                      }
-                      style={[styles.filterChip, { borderColor: active ? tokens.accentBorder : tokens.border, backgroundColor: active ? tokens.accentSoftBg : tokens.bgApp }]}
-                    >
-                      <Text style={[styles.chipText, { color: active ? tokens.accentText : tokens.textPrimary }]}>
-                        {eng.label || eng.engine}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
-            ) : null}
-            <View style={styles.modalActions}>
-              <Pressable
-                onPress={() => {
-                  setRunningOnly(false);
-                  setStatusFilter("");
-                  setEngineFilters([]);
-                  setShowArchived(false);
-                }}
-                style={[styles.actionBtn, { borderColor: tokens.border, backgroundColor: tokens.bgSecondary }]}
-              >
-                <Text style={[styles.chipText, { color: tokens.textPrimary }]}>{copy.session.clearFilter}</Text>
-              </Pressable>
-              <Pressable
-                onPress={() => setFilterOpen(false)}
-                style={[styles.actionBtn, { borderColor: tokens.accent, backgroundColor: tokens.accent }]}
-              >
-                <Text style={[styles.chipText, { color: tokens.accentForeground }]}>{copy.session.batchDone}</Text>
-              </Pressable>
-            </View>
-          </View>
-        </View>
-      </Modal>
+      <FunnelFilterSheet
+        visible={filterOpen}
+        onClose={() => setFilterOpen(false)}
+        tokens={tokens}
+        copy={copy}
+        devices={devices}
+        activeDeviceId={activeDevice?.deviceId || hostDeviceId}
+        deviceFilters={deviceFilters}
+        onToggleDevice={(id) => toggleInArray(setDeviceFilters, id)}
+        onClearDevices={() => setDeviceFilters([])}
+        onAddDevice={() => setActiveTab("connect")}
+        engineIds={model.engineFilterIds}
+        engineCounts={stats?.engineCounts || {}}
+        engineFilters={engineFilters}
+        onToggleEngine={(id) => toggleInArray(setEngineFilters, id)}
+        onClearEngines={() => setEngineFilters([])}
+        projectGroups={stats?.projectGroups || []}
+        projectFilters={projectFilters}
+        onToggleProject={(k) => toggleInArray(setProjectFilters, k)}
+        onClearProjects={() => setProjectFilters([])}
+        runningOnly={runningOnly}
+        onToggleRunningOnly={setRunningOnly}
+        sessionView={sessionView}
+        onChangeView={setSessionView}
+        showArchived={showArchived}
+        onToggleArchived={setShowArchived}
+        archivedCount={model.archivedCount}
+        onCollapseAll={() => setAllProjectGroupsOpen(false, allProjectKeys)}
+        onExpandAll={() => setAllProjectGroupsOpen(true, allProjectKeys)}
+      />
 
-      {/* Pending Questions approval modal */}
-      <Modal visible={questionsOpen} animationType="fade" transparent onRequestClose={() => setQuestionsOpen(false)}>
-        <View style={styles.modalBackdrop}>
-          <View style={[styles.modalCard, { backgroundColor: tokens.bgPanel, borderColor: tokens.border, maxHeight: "75%" }]}>
-            <View style={styles.modalHeader}>
-              <Text style={[styles.modalTitle, { color: tokens.textPrimary }]}>
-                {`${copy.status.waiting} (${pendingQuestions.length})`}
-              </Text>
-              <Pressable onPress={() => setQuestionsOpen(false)}><X size={18} color={tokens.textPrimary} /></Pressable>
-            </View>
-            <ScrollView contentContainerStyle={{ gap: 8 }}>
-              {pendingQuestions.length === 0 ? (
-                <Text style={[styles.metaText, { color: tokens.textSecondary }]}>{copy.session.emptyTitle}</Text>
-              ) : (
-                pendingQuestions.map((q, idx) => {
-                  const qid = String(q.id || idx);
-                  return (
-                    <View key={qid} style={[styles.qCard, { borderColor: tokens.border, backgroundColor: tokens.bgApp }]}>
-                      <Text style={[styles.rowTitle, { color: tokens.textPrimary }]}>
-                        {String(q.question || q.sessionKey || "")}
-                      </Text>
-                      <TextInput
-                        value={answerDrafts[qid] || ""}
-                        onChangeText={(v) => setAnswerDrafts((prev) => ({ ...prev, [qid]: v }))}
-                        placeholder={copy.session.waitingUserInput}
-                        placeholderTextColor={tokens.textSecondary}
-                        style={[styles.modalInput, { borderColor: tokens.border, backgroundColor: tokens.bgPanel, color: tokens.textPrimary }]}
-                      />
-                      <View style={styles.modalActions}>
-                        {q.sessionKey ? (
-                          <Pressable
-                            onPress={() => {
-                              setQuestionsOpen(false);
-                              void openSession(String(q.sessionKey));
-                            }}
-                            style={[styles.actionBtn, { borderColor: tokens.border, backgroundColor: tokens.bgSecondary }]}
-                          >
-                            <Text style={[styles.chipText, { color: tokens.textPrimary }]}>
-                              {copy.session.bgTasks.openSubagent}
-                            </Text>
-                          </Pressable>
-                        ) : null}
-                        <Pressable
-                          onPress={() => void dismissQuestion(qid)}
-                          style={[styles.actionBtn, { borderColor: tokens.border, backgroundColor: tokens.bgSecondary }]}
-                        >
-                          <Text style={[styles.chipText, { color: tokens.statusError }]}>
-                            {copy.workbench.dismissFailedBtn}
-                          </Text>
-                        </Pressable>
-                        <Pressable
-                          onPress={() => {
-                            const ans = (answerDrafts[qid] || "").trim();
-                            if (!ans) return;
-                            void answerQuestion(qid, ans).then((ok) => {
-                              if (ok) setAnswerDrafts((prev) => ({ ...prev, [qid]: "" }));
-                            });
-                          }}
-                          style={[styles.actionBtn, { borderColor: tokens.accent, backgroundColor: tokens.accent }]}
-                        >
-                          <Text style={[styles.chipText, { color: tokens.accentForeground }]}>
-                            {copy.session.send}
-                          </Text>
-                        </Pressable>
-                      </View>
-                    </View>
-                  );
-                })
-              )}
-            </ScrollView>
-          </View>
-        </View>
-      </Modal>
+      <PendingQuestionsSheet
+        visible={questionsOpen}
+        onClose={() => setQuestionsOpen(false)}
+        tokens={tokens}
+        copy={copy}
+        pendingQuestions={pendingQuestions}
+        waitingSessions={model.waitingBanner.sessions}
+        onAnswer={answerQuestion}
+        onDismiss={dismissQuestion}
+        onRespondPermission={respondSessionPermission}
+        onReplySessionQuestion={replySessionPendingQuestion}
+        onOpenSession={(sid, did) => void openSession(sid, did)}
+      />
 
-      {/* Session row overflow menu */}
-      <Modal visible={Boolean(menuSession)} animationType="fade" transparent onRequestClose={() => setMenuSession(null)}>
-        <Pressable style={styles.modalBackdrop} onPress={() => setMenuSession(null)}>
-          <View style={[styles.modalCard, { backgroundColor: tokens.bgPanel, borderColor: tokens.border }]}>
-            <Text style={[styles.modalTitle, { color: tokens.textPrimary }]} numberOfLines={1}>
-              {menuSession?.title || copy.session.untitled}
-            </Text>
-            <Pressable
-              onPress={() => {
-                if (!menuSession) return;
-                setRenameTarget(menuSession);
-                setRenameText(menuSession.title || "");
-                setMenuSession(null);
-              }}
-              style={[styles.menuRow, { borderColor: tokens.border }]}
-            >
-              <Edit3 size={15} color={tokens.textPrimary} />
-              <Text style={[styles.menuText, { color: tokens.textPrimary }]}>{copy.session.rename}</Text>
-            </Pressable>
-            <Pressable
-              onPress={() => {
-                if (!menuSession) return;
-                void pinSession(menuSession.id, menuSession.pinScope ? "" : "global");
-                setMenuSession(null);
-              }}
-              style={[styles.menuRow, { borderColor: tokens.border }]}
-            >
-              <Pin size={15} color={tokens.accentText} />
-              <Text style={[styles.menuText, { color: tokens.textPrimary }]}>
-                {menuSession?.pinScope ? copy.session.unpin : copy.session.pinGlobal}
-              </Text>
-            </Pressable>
-            <Pressable
-              onPress={() => {
-                if (!menuSession) return;
-                void archiveSession(menuSession.id, !menuSession.archived);
-                setMenuSession(null);
-              }}
-              style={[styles.menuRow, { borderColor: tokens.border }]}
-            >
-              <Archive size={15} color={tokens.textPrimary} />
-              <Text style={[styles.menuText, { color: tokens.textPrimary }]}>
-                {menuSession?.archived ? copy.session.unarchive : copy.session.archive}
-              </Text>
-            </Pressable>
-            <Pressable
-              onPress={() => {
-                if (!menuSession) return;
-                void LmcpBridge.copyToClipboard(menuSession.id);
-                showToast(copy.session.sessionIdCopied);
-                setMenuSession(null);
-              }}
-              style={[styles.menuRow, { borderColor: tokens.border }]}
-            >
-              <Copy size={15} color={tokens.textPrimary} />
-              <Text style={[styles.menuText, { color: tokens.textPrimary }]}>{copy.session.copySessionId}</Text>
-            </Pressable>
-          </View>
-        </Pressable>
-      </Modal>
+      <SessionActionSheet
+        visible={Boolean(menuSession)}
+        onClose={() => setMenuSession(null)}
+        session={menuSession}
+        origin={creds.origin}
+        tokens={tokens}
+        copy={copy}
+        onPin={(sid, scope) => void pinSession(sid, scope, menuSession?.sourceDeviceId)}
+        onRename={(s) => setRenameTarget(s)}
+        onShare={(s) => setShareTarget(s)}
+        onStop={(sid) => void stopSessionById(sid, menuSession?.sourceDeviceId)}
+        onArchive={(sid, archived) => void archiveSession(sid, archived, menuSession?.sourceDeviceId)}
+        showToast={showToast}
+      />
 
-      {/* Rename session modal */}
-      <Modal visible={Boolean(renameTarget)} animationType="fade" transparent onRequestClose={() => setRenameTarget(null)}>
-        <View style={styles.modalBackdrop}>
-          <View style={[styles.modalCard, { backgroundColor: tokens.bgPanel, borderColor: tokens.border }]}>
-            <Text style={[styles.modalTitle, { color: tokens.textPrimary }]}>{copy.session.rename}</Text>
-            <TextInput
-              value={renameText}
-              onChangeText={setRenameText}
-              style={[styles.modalInput, { borderColor: tokens.border, backgroundColor: tokens.bgApp, color: tokens.textPrimary }]}
-            />
-            <View style={styles.modalActions}>
-              <Pressable
-                onPress={() => setRenameTarget(null)}
-                style={[styles.actionBtn, { borderColor: tokens.border, backgroundColor: tokens.bgSecondary }]}
-              >
-                <Text style={[styles.chipText, { color: tokens.textPrimary }]}>{copy.workbench.filesCancel}</Text>
-              </Pressable>
-              <Pressable
-                onPress={() => {
-                  if (!renameTarget) return;
-                  void renameSession(renameTarget.id, renameText).then(() => setRenameTarget(null));
-                }}
-                style={[styles.actionBtn, { borderColor: tokens.accent, backgroundColor: tokens.accent }]}
-              >
-                <Text style={[styles.chipText, { color: tokens.accentForeground }]}>{copy.workbench.filesSave}</Text>
-              </Pressable>
-            </View>
-          </View>
-        </View>
-      </Modal>
+      <RenameSessionSheet
+        visible={Boolean(renameTarget)}
+        onClose={() => setRenameTarget(null)}
+        session={renameTarget}
+        tokens={tokens}
+        copy={copy}
+        onRename={(sid, title) => renameSession(sid, title, renameTarget?.sourceDeviceId)}
+      />
+
+      <ShareSessionSheet
+        visible={Boolean(shareTarget)}
+        onClose={() => setShareTarget(null)}
+        session={shareTarget}
+        origin={(shareTarget ? getCredentialsForDevice(shareTarget.sourceDeviceId) : creds).origin}
+        auth={shareTarget ? getCredentialsForDevice(shareTarget.sourceDeviceId) : botAuth}
+        tokens={tokens}
+        copy={copy}
+        listShares={listSessionShares}
+        createShare={createSessionShare}
+        refreshShare={refreshSessionShare}
+        revokeShare={revokeSessionShare}
+        showToast={showToast}
+      />
+
+      <BotTemplatesSheet
+        visible={templatesOpen}
+        onClose={() => setTemplatesOpen(false)}
+        tokens={tokens}
+        copy={copy}
+        fetchTemplates={fetchBotTemplates}
+        onSelectTemplate={(tpl) => {
+          setTemplatesOpen(false);
+          setBotCreateTemplate(tpl);
+          setBotCreateOpen(true);
+        }}
+      />
+
+      <BotCreateSheet
+        visible={botCreateOpen}
+        onClose={() => setBotCreateOpen(false)}
+        tokens={tokens}
+        copy={copy}
+        engines={engines}
+        folders={botFolders}
+        initialTemplate={botCreateTemplate}
+        onCreate={createLocalBot}
+        showToast={showToast}
+      />
+
+      <BotFolderSheet
+        visible={botFolderOpen}
+        onClose={() => setBotFolderOpen(false)}
+        tokens={tokens}
+        copy={copy}
+        editingFolder={editingFolder}
+        onCreate={createBotFolder}
+        onUpdate={updateBotFolder}
+        onDelete={deleteBotFolder}
+      />
+
+      <BotImportSheet
+        visible={botImportOpen}
+        onClose={() => setBotImportOpen(false)}
+        tokens={tokens}
+        copy={copy}
+        fetchSources={fetchBotImportSources}
+        applyImport={applyBotImport}
+        showToast={showToast}
+      />
+
+      <BotProfileSheet
+        visible={Boolean(profileBot)}
+        onClose={() => setProfileBotId("")}
+        bot={profileBot}
+        auth={botAuth}
+        tokens={tokens}
+        copy={copy}
+        folders={botFolders}
+        fetchProfile={fetchBotProfile}
+        onUpdate={updateLocalBot}
+        onSaveDocument={saveBotDocument}
+        onDelete={deleteBot}
+        onOpenChat={(b) => void openBotChat(b)}
+        showToast={showToast}
+      />
+
+      {/* B12: Auto-open share intake target picker when on home */}
+      <ShareIntakePickerSheet
+        intake={!selectedSessionId && !createOpen ? pendingShareIntake : null}
+        onDismiss={() => void consumePendingShareIntake()}
+        tokens={tokens}
+        copy={copy}
+        sessions={sessions}
+        bots={bots}
+        auth={botAuth}
+        onPickNewSession={() => {
+          openQuickCreate("");
+        }}
+        onPickSession={(s) => {
+          void openSession(s.id, s.sourceDeviceId);
+        }}
+        onPickBot={(b) => {
+          void openBotChat(b);
+        }}
+      />
     </View>
   );
 }
@@ -992,317 +1414,366 @@ const styles = StyleSheet.create({
   root: {
     flex: 1,
   },
-  topHeader: {
-    paddingHorizontal: 10,
-    paddingTop: 10,
-    paddingBottom: 8,
-    gap: 8,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-  },
-  headerTitleRow: {
+  topbar: {
+    height: 46,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
+    paddingHorizontal: 12,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  brandRow: {
+    flexDirection: "row",
+    alignItems: "center",
     gap: 8,
   },
-  headerRight: {
+  brandText: {
+    fontSize: 16,
+    letterSpacing: 0.4,
+  },
+  topbarRight: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 6,
   },
-  headerTitle: {
-    fontSize: 18,
-    fontFamily: "ChakraPetch-Bold",
-  },
-  connPill: {
-    flexDirection: "row",
+  goldPlusBtn: {
+    width: 34,
+    height: 34,
     alignItems: "center",
-    gap: 5,
+    justifyContent: "center",
+  },
+  textBtn: {
     paddingHorizontal: 8,
-    height: 26,
-    borderRadius: 3,
-    borderWidth: 1,
-    maxWidth: 150,
-  },
-  connDot: {
-    width: 7,
-    height: 7,
-    borderRadius: 2,
-  },
-  connText: {
-    fontSize: DESIGN_METRICS.minFontSizePx,
-    fontFamily: "ChakraPetch-Medium",
+    paddingVertical: 6,
   },
   searchRow: {
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
-  },
-  searchBox: {
-    flex: 1,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    height: 34,
-    paddingHorizontal: 8,
-    borderWidth: 1,
-    borderRadius: 3,
-  },
-  searchInput: {
-    flex: 1,
-    padding: 0,
-    fontSize: DESIGN_METRICS.minFontSizePx,
-  },
-  iconChipBtn: {
-    width: 34,
-    height: 34,
-    borderWidth: 1,
-    borderRadius: 3,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  chipBtn: {
-    height: 34,
-    paddingHorizontal: 8,
-    borderWidth: 1,
-    borderRadius: 3,
-    justifyContent: "center",
-  },
-  smallBtn: {
-    height: 26,
-    paddingHorizontal: 7,
-    borderWidth: 1,
-    borderRadius: 3,
-    justifyContent: "center",
-  },
-  chipText: {
-    fontSize: DESIGN_METRICS.minFontSizePx,
-    fontFamily: "ChakraPetch-Medium",
-  },
-  batchBar: {
-    flexDirection: "row",
-    alignItems: "center",
-    flexWrap: "wrap",
-    gap: 6,
     paddingHorizontal: 10,
     paddingVertical: 7,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
+  searchBox: {
+    flex: 1,
+    height: 34,
+    borderRadius: 3,
+    paddingHorizontal: 9,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  searchInput: {
+    flex: 1,
+    fontSize: DESIGN_METRICS.minFontSizePx,
+    padding: 0,
+  },
+  searchIconBtn: {
+    width: 32,
+    height: 34,
+    alignItems: "center",
+    justifyContent: "center",
+    position: "relative",
+  },
+  filterDot: {
+    position: "absolute",
+    top: 6,
+    right: 5,
+    width: 6,
+    height: 6,
+    borderRadius: 999,
+  },
+  filterBadge: {
+    position: "absolute",
+    top: 2,
+    right: 0,
+    minWidth: 16,
+    height: 16,
+    paddingHorizontal: 3,
+    borderRadius: 999,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  filterBadgeText: {
+    fontSize: DESIGN_METRICS.minFontSizePx,
+    lineHeight: 15,
+  },
   waitingBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
     paddingHorizontal: 12,
-    paddingVertical: 7,
-    borderBottomWidth: 1,
+    paddingVertical: 8,
+    borderBottomWidth: StyleSheet.hairlineWidth,
   },
   waitingText: {
+    flex: 1,
     fontSize: DESIGN_METRICS.minFontSizePx,
-    fontFamily: "ChakraPetch-SemiBold",
+    fontWeight: "600",
   },
   listContent: {
-    paddingHorizontal: 10,
-    paddingVertical: 8,
+    paddingBottom: 16,
   },
   orcaHeader: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 6,
+    justifyContent: "space-between",
     paddingHorizontal: 10,
-    minHeight: 38,
-    borderWidth: 1,
-    borderRadius: 3,
-    marginBottom: 4,
+    paddingVertical: 7,
+    borderBottomWidth: StyleSheet.hairlineWidth,
   },
-  orcaHeaderTitle: {
+  orcaHeaderLeft: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
     flex: 1,
-    fontSize: DESIGN_METRICS.minFontSizePx,
-    fontFamily: "ChakraPetch-Bold",
+    minWidth: 0,
   },
-  badge: {
-    paddingHorizontal: 6,
-    height: 20,
-    borderRadius: 3,
-    borderWidth: 1,
+  orcaActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 2,
+  },
+  iconActionBtn: {
+    width: 28,
+    height: 26,
+    alignItems: "center",
     justifyContent: "center",
   },
-  badgeText: {
+  sectionHeaderText: {
     fontSize: DESIGN_METRICS.minFontSizePx,
-    fontFamily: "ChakraPetch-Bold",
-    lineHeight: 16,
+    fontWeight: "600",
+    letterSpacing: 0.3,
+  },
+  countChipText: {
+    fontSize: DESIGN_METRICS.minFontSizePx,
   },
   folderRow: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 6,
-    paddingHorizontal: 10,
-    minHeight: 36,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderRadius: 3,
-    marginBottom: 4,
+    paddingLeft: 18,
+    paddingRight: 8,
+    paddingVertical: 5,
   },
-  folderName: {
+  folderMain: {
     flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    minWidth: 0,
+  },
+  folderText: {
     fontSize: DESIGN_METRICS.minFontSizePx,
-    fontFamily: "ChakraPetch-SemiBold",
+    fontWeight: "500",
+    flexShrink: 1,
   },
   botRow: {
+    position: "relative",
     flexDirection: "row",
     alignItems: "center",
-    gap: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-    borderWidth: 1,
-    borderRadius: 3,
-    marginBottom: 4,
+    gap: 9,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
   },
-  pendingDot: {
-    width: 8,
-    height: 8,
-    borderRadius: 2,
+  indented: {
+    paddingLeft: 28,
   },
-  sectionHeader: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    paddingHorizontal: 2,
-    paddingTop: 10,
-    paddingBottom: 4,
-  },
-  sectionLabel: {
-    fontSize: DESIGN_METRICS.minFontSizePx,
-    fontFamily: "ChakraPetch-Bold",
+  selectedRail: {
+    position: "absolute",
+    left: 0,
+    top: 6,
+    bottom: 6,
+    width: 2,
+    borderRadius: 1,
   },
   projectHeader: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 6,
+    justifyContent: "space-between",
     paddingHorizontal: 10,
-    minHeight: 36,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderRadius: 3,
-    marginTop: 6,
-    marginBottom: 4,
+    paddingTop: 9,
+    paddingBottom: 5,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  projectHeaderMain: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    minWidth: 0,
+  },
+  projectHeaderRight: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
   },
   projectTitle: {
-    flex: 1,
     fontSize: DESIGN_METRICS.minFontSizePx,
-    fontFamily: "ChakraPetch-SemiBold",
+    fontWeight: "600",
+    flexShrink: 1,
+  },
+  dotCount: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 3,
+  },
+  miniDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 999,
+  },
+  dotCountText: {
+    fontSize: DESIGN_METRICS.minFontSizePx,
+  },
+  pendingMiniDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 999,
   },
   sessionRow: {
+    position: "relative",
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
     paddingHorizontal: 10,
-    paddingVertical: 9,
-    borderWidth: 1,
+    paddingVertical: 7,
+    marginHorizontal: 4,
     borderRadius: 3,
-    marginBottom: 4,
   },
-  statusBar: {
-    width: 3,
-    height: 28,
-    borderRadius: 1,
-  },
-  checkBox: {
+  checkbox: {
     width: 18,
     height: 18,
+    borderWidth: 1.5,
     borderRadius: 3,
-    borderWidth: 1,
     alignItems: "center",
     justifyContent: "center",
+  },
+  leadIconWrap: {
+    width: 22,
+    height: 22,
+    alignItems: "center",
+    justifyContent: "center",
+    position: "relative",
+  },
+  spinnerBadge: {
+    position: "absolute",
+    right: -3,
+    bottom: -2,
   },
   rowBody: {
     flex: 1,
     minWidth: 0,
     gap: 2,
   },
-  rowTitleLine: {
+  rowTopLine: {
     flexDirection: "row",
     alignItems: "center",
     gap: 5,
+    minWidth: 0,
   },
   rowTitle: {
     flex: 1,
+    minWidth: 0,
     fontSize: 14,
-    fontFamily: "ChakraPetch-SemiBold",
+    fontWeight: "600",
+  },
+  subtleTag: {
+    fontSize: DESIGN_METRICS.minFontSizePx,
+  },
+  queueBadge: {
+    fontSize: DESIGN_METRICS.minFontSizePx,
+  },
+  timeText: {
+    fontSize: DESIGN_METRICS.minFontSizePx,
+  },
+  rowMoreBtn: {
+    paddingLeft: 2,
+    paddingVertical: 2,
+  },
+  rowMetaLine: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    minWidth: 0,
+  },
+  metaEngine: {
+    fontSize: DESIGN_METRICS.minFontSizePx,
+    flexShrink: 0,
+  },
+  inlineMetaChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 2,
+    flexShrink: 0,
   },
   metaText: {
     fontSize: DESIGN_METRICS.minFontSizePx,
   },
-  moreBtn: {
-    width: 28,
-    height: 28,
-    alignItems: "center",
-    justifyContent: "center",
+  collabBadge: {
+    fontSize: DESIGN_METRICS.minFontSizePx,
+    flexShrink: 0,
+  },
+  metaPreview: {
+    flex: 1,
+    minWidth: 0,
+    fontSize: DESIGN_METRICS.minFontSizePx,
+  },
+  moreRow: {
+    paddingHorizontal: 38,
+    paddingVertical: 8,
+  },
+  moreText: {
+    fontSize: DESIGN_METRICS.minFontSizePx,
+    fontWeight: "600",
   },
   emptyBox: {
-    paddingVertical: 36,
+    paddingHorizontal: 16,
+    paddingVertical: 28,
     alignItems: "center",
   },
-  modalBackdrop: {
-    flex: 1,
-    backgroundColor: "rgba(0,0,0,0.65)",
-    justifyContent: "center",
-    padding: 16,
+  actionLink: {
+    fontSize: DESIGN_METRICS.minFontSizePx,
+    fontWeight: "600",
   },
-  modalCard: {
-    borderWidth: 1,
-    borderRadius: 3,
-    padding: 14,
-    gap: 10,
-  },
-  modalHeader: {
+  batchBar: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderTopWidth: StyleSheet.hairlineWidth,
   },
-  modalTitle: {
-    fontSize: 15,
-    fontFamily: "ChakraPetch-Bold",
+  batchCount: {
+    fontSize: DESIGN_METRICS.minFontSizePx,
+    fontWeight: "600",
   },
-  chipWrap: {
+  batchActions: {
     flexDirection: "row",
-    flexWrap: "wrap",
-    gap: 6,
+    alignItems: "center",
+    gap: 10,
   },
-  filterChip: {
-    paddingHorizontal: 9,
-    paddingVertical: 6,
-    borderWidth: 1,
-    borderRadius: 3,
+  batchBtn: {
+    paddingHorizontal: 4,
+    paddingVertical: 4,
   },
-  modalActions: {
-    flexDirection: "row",
-    gap: 8,
-  },
-  actionBtn: {
-    flex: 1,
-    height: 36,
-    borderWidth: 1,
-    borderRadius: 3,
+  batchIconBtn: {
+    width: 30,
+    height: 30,
     alignItems: "center",
     justifyContent: "center",
   },
-  qCard: {
-    borderWidth: 1,
-    borderRadius: 3,
-    padding: 10,
-    gap: 8,
-  },
-  modalInput: {
-    height: 38,
-    borderWidth: 1,
-    borderRadius: 3,
-    paddingHorizontal: 10,
-    fontSize: DESIGN_METRICS.minFontSizePx,
-  },
-  menuRow: {
+  popRow: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 8,
+    gap: 10,
+    paddingHorizontal: 12,
     paddingVertical: 10,
-    borderBottomWidth: StyleSheet.hairlineWidth,
   },
-  menuText: {
+  popText: {
     fontSize: 14,
-    fontFamily: "ChakraPetch-Medium",
+    fontWeight: "500",
+  },
+  popDivider: {
+    height: StyleSheet.hairlineWidth,
+    marginVertical: 3,
   },
 });

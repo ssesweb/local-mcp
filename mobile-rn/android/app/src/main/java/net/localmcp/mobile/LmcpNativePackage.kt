@@ -14,6 +14,7 @@ class LmcpNativePackage : ReactPackage {
         return listOf(
             LmcpWorkspaceViewManager(),
             LmcpVideoViewManager(),
+            LmcpBrowserPreviewViewManager(),
         )
     }
 }

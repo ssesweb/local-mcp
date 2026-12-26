@@ -47,6 +47,12 @@
       "types": "./dist/runtime/transport.d.ts",
       "import": "./dist/runtime/transport.js",
       "default": "./dist/runtime/transport.js"
+    },
+    "./assets": {
+      "react-native": "./src/assets/generated-engine-icons.ts",
+      "types": "./dist/assets/generated-engine-icons.d.ts",
+      "import": "./dist/assets/generated-engine-icons.js",
+      "default": "./dist/assets/generated-engine-icons.js"
     }
   },
   "types": "./dist/index.d.ts",

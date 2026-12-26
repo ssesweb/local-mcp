@@ -120,6 +120,7 @@
   "scripts/tests/mobile-notifications.test.js",
   "scripts/tests/mobile-optimistic-weak-net.test.js",
   "scripts/tests/mobile-rn-contract.test.js",
+  "scripts/tests/mobile-rn-ui-parity-gate.test.js",
   "scripts/tests/mobile-selection-drop-draft.test.js",
   "scripts/tests/mobile-share-intake.test.js",
   "scripts/tests/mobile-unslop-nav-skills.test.js",

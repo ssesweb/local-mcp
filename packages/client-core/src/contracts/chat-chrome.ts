@@ -728,22 +728,21 @@ export function resolveChatComposerState(input: ChatComposerInput): ChatComposer
   };
 }
 
+import {
+  matchInlineAtTrigger as matchInlineAtTriggerCore,
+  matchInlineSlashTrigger as matchInlineSlashTriggerCore,
+} from "../orchestration/generated-user-message-collapse.js";
+
 export function matchInlineSlashTrigger(textBeforeCaret: string): InlineTriggerMatch | null {
-  const m = String(textBeforeCaret || "").match(/(?:^|\s)\/([a-zA-Z0-9._:-]*)$/);
-  if (!m) return null;
-  const full = m[0];
-  const slashOffset = full.lastIndexOf("/");
-  const triggerIndex = (m.index ?? 0) + slashOffset;
-  return { triggerChar: "/", triggerIndex, query: m[1] ?? "" };
+  const hit = matchInlineSlashTriggerCore(textBeforeCaret);
+  if (!hit) return null;
+  return { triggerChar: "/", triggerIndex: hit.slashIndex, query: hit.query };
 }
 
 export function matchInlineAtTrigger(textBeforeCaret: string): InlineTriggerMatch | null {
-  const m = String(textBeforeCaret || "").match(/(?:^|\s)@([^\s@]*)$/);
-  if (!m) return null;
-  const full = m[0];
-  const atOffset = full.lastIndexOf("@");
-  const triggerIndex = (m.index ?? 0) + atOffset;
-  return { triggerChar: "@", triggerIndex, query: m[1] ?? "" };
+  const hit = matchInlineAtTriggerCore(textBeforeCaret);
+  if (!hit) return null;
+  return { triggerChar: "@", triggerIndex: hit.atIndex, query: hit.query };
 }
 
 export function rankLocalSkills(

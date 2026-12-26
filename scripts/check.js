@@ -457,6 +457,53 @@ for (const platform of ["win32", "darwin", "linux"]) {
       }
     }
   }
+
+  // React Native Mobile UI Floor Gate: fontSize >= 13 and non-circular borderRadius <= 3 (allow 999/9999).
+  const walkRnFiles = (dir, exts, out = []) => {
+    if (!existsSync(dir)) return out;
+    for (const ent of readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        walkRnFiles(full, exts, out);
+      } else if (exts.some((ext) => ent.name.toLowerCase().endsWith(ext)) && !ent.name.endsWith(".d.ts")) {
+        out.push(full);
+      }
+    }
+    return out;
+  };
+  const rnTsFiles = walkRnFiles(path.resolve("mobile-rn/src"), [".ts", ".tsx"]);
+  for (const full of rnTsFiles) {
+    const rel = path.relative(process.cwd(), full).replace(/\\/g, "/");
+    const src = readFileSync(full, "utf8");
+    const badFont = src.match(/\bfontSize\s*:\s*(?:[0-9]|1[0-2])(?:\.[0-9]+)?\b/);
+    if (badFont) {
+      throw new Error(`RN UI Floor Gate failed: found fontSize < 13 (${badFont[0]}) in ${rel}`);
+    }
+    for (const m of src.matchAll(/\bborder(?:TopLeft|TopRight|BottomLeft|BottomRight|TopStart|TopEnd|BottomStart|BottomEnd)?Radius\s*:\s*([0-9]+(?:\.[0-9]+)?)\b/g)) {
+      const rad = Number(m[1]);
+      if (rad > 3 && rad !== 999 && rad !== 9999) {
+        throw new Error(`RN UI Floor Gate failed: found borderRadius > 3 (${m[0]}) in ${rel}`);
+      }
+    }
+  }
+  const rnWsFiles = walkRnFiles(
+    path.resolve("mobile-rn/android/app/src/main/assets/workspace"),
+    [".css", ".html", ".js"]
+  );
+  for (const full of rnWsFiles) {
+    const rel = path.relative(process.cwd(), full).replace(/\\/g, "/");
+    const src = readFileSync(full, "utf8");
+    const badCssFont = src.match(/font-size\s*:\s*(?:[0-9]|1[0-2])(?:\.[0-9]+)?px/i);
+    if (badCssFont) {
+      throw new Error(`RN Workspace UI Floor Gate failed: found font-size < 13px (${badCssFont[0]}) in ${rel}`);
+    }
+    for (const m of src.matchAll(/border-radius\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*px/gi)) {
+      const rad = Number(m[1]);
+      if (rad > 3 && rad !== 999 && rad !== 9999) {
+        throw new Error(`RN Workspace UI Floor Gate failed: found border-radius > 3px (${m[0]}) in ${rel}`);
+      }
+    }
+  }
 }
 
 // Release Bundle Completeness & Static Desktop Require-Graph Gate:

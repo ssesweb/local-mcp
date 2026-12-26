@@ -579,8 +579,8 @@ export function orchestrateHomeSessionList(input: HomeListInput): HomeListModel 
     contacts: filteredShared,
   };
 
-  // 3. Rooms section
-  const roomsAllowed = Boolean(input.roomsEnabled || listScope === "groups");
+  // 3. Rooms section (strictly hidden unless roomsEnabled is explicitly true)
+  const roomsAllowed = Boolean(input.roomsEnabled === true);
   const filteredRooms =
     roomsAllowed && !hostExcludedByDeviceFilter && listScope !== "direct" && !showArchived
       ? (input.rooms ?? []).filter((r) => {
