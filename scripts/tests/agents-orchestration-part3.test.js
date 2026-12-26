@@ -2525,3 +2525,71 @@ test("agent_dispatch with project/cwd binds Antigravity workspace across helium-
   assert.equal(cliCalls.length, 1);
   assert.equal(cliCalls[0][1], "new-conversation");
 });
+
+test("Antigravity dispatch falls back to agy CLI when CUA has only another project window", async () => {
+  const projectB = path.join(os.tmpdir(), `antigravity-project-b-${randomUUID()}`);
+  const cuaCalls = [];
+  const cliCalls = [];
+  const adapter = createAntigravityAdapter({
+    findLsExe: () => "",
+    findAgyCli: () => "agy-mock",
+    findActiveHub: () => null,
+    env: {},
+    cuaClient: {
+      async callTool(name, args) {
+        cuaCalls.push({ name, args });
+        return { structuredContent: { windows: [{ window_id: 12, pid: 34, app_name: "Antigravity", title: "Antigravity — project-a" }] } };
+      },
+    },
+    spawnCli: (opts) => {
+      cliCalls.push(opts);
+      return { pid: 34567 };
+    },
+    checkQuarantine: () => false,
+  });
+
+  const dispatched = await adapter.dispatch({
+    prompt: "work in project B",
+    cwd: projectB,
+    strictProjectWindow: true,
+    taskId: "antigravity-project-b",
+    store: {},
+  });
+
+  assert.equal(dispatched.transport, "agy_cli");
+  assert.equal(cliCalls.length, 1);
+  assert.equal(cliCalls[0].cwd, projectB);
+  assert.ok(cuaCalls.some((call) => call.name === "list_windows"));
+});
+
+test("Antigravity official ACP mode does not fall back to a desktop CUA window", async () => {
+  let cuaCalls = 0;
+  const cliCalls = [];
+  const adapter = createAntigravityAdapter({
+    findLsExe: () => "",
+    findAgyCli: () => "agy-mock",
+    findActiveHub: () => null,
+    env: { LOCALMCP_AGY_OFFICIAL_ACP_ONLY: "1" },
+    cuaClient: {
+      async callTool() {
+        cuaCalls += 1;
+        return { structuredContent: { windows: [{ window_id: 12, pid: 34, app_name: "Antigravity", title: "Antigravity" }] } };
+      },
+    },
+    spawnCli: (opts) => {
+      cliCalls.push(opts);
+      return { pid: 34568 };
+    },
+    checkQuarantine: () => false,
+  });
+
+  const dispatched = await adapter.dispatch({
+    prompt: "official ACP task",
+    taskId: "antigravity-official-acp",
+    store: {},
+  });
+
+  assert.equal(dispatched.transport, "agy_cli");
+  assert.equal(cliCalls.length, 1);
+  assert.equal(cuaCalls, 0);
+});

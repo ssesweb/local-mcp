@@ -20785,16 +20785,17 @@ async function loadRoomDetailById(roomId, { silent = false } = {}) {
   const cleanId = String(roomId || "").trim();
   const deviceAtStart = activeUiDeviceId();
   if (!cleanId) return null;
+  const detailLoadFailed = wbCopy().detailLoadFailed || UI_COPY.session.detailLoadFailed;
   let res = null;
   try {
     res = await apiFetch(`/api/ui/rooms/${encodeURIComponent(cleanId)}`);
   } catch {
-    if (!silent) pushToast("Room load failed", true);
+    if (!silent) pushToast(detailLoadFailed, true);
     return null;
   }
   if (activeUiDeviceId() !== deviceAtStart) return null;
   if (!res.ok) {
-    if (!silent) pushToast(res.data?.error || "Room load failed", true);
+    if (!silent) pushToast(res.data?.error || detailLoadFailed, true);
     return null;
   }
   const detailObj = {

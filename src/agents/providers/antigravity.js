@@ -937,19 +937,23 @@ export function createAntigravityAdapter({
 
       // Keep a live desktop conversation in its native UI context. Falling back
       // to agy CLI here starts a separate process without the desktop MCP setup.
-      if (!headless) {
+      if (!headless && !isOfficialAcpOnly()) {
         await winState.refresh();
         if (winState.get().detected) {
-          const cuaRes = await pushViaCua({
-            engine: "antigravity",
-            message: prompt,
-            title,
-            cwd: cwd || "",
-            strictProjectWindow: shouldScopeWorkspace,
-            newSession: true,
-            cuaClient,
-          });
-          return formatCuaDispatchResult(cuaRes);
+          try {
+            const cuaRes = await pushViaCua({
+              engine: "antigravity",
+              message: prompt,
+              title,
+              cwd: cwd || "",
+              strictProjectWindow: shouldScopeWorkspace,
+              newSession: true,
+              cuaClient,
+            });
+            return formatCuaDispatchResult(cuaRes);
+          } catch (err) {
+            if (err?.code !== "CUA_PROJECT_WINDOW_NOT_FOUND" || !agyCli || !taskId || !store) throw err;
+          }
         }
       }
 

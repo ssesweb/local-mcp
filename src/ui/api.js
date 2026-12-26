@@ -883,6 +883,8 @@ export function createUiRouter({
       ? PUBLIC_DIST_DIR
       : "";
   const staticAssets = createUiStaticAssets({ publicDir, publicDistDir: resolvedDistDir, uiDir });
+  const isWorkbenchRoomsEnabled = () => config.state?.workbenchRoomsEnabled === true;
+  const areRoomsEnabled = () => ROOMS_FEATURE_ENABLED || isWorkbenchRoomsEnabled();
   const attachmentStore = createAttachmentStore({
     homeDir,
     attachmentsDir,
@@ -895,14 +897,6 @@ export function createUiRouter({
       for (const w of sessionCtl.getKnownWorkspaces?.() || []) {
         const clean = String(w || "").trim();
         if (clean) dirs.add(path.resolve(clean));
-      }
-      if (ROOMS_FEATURE_ENABLED || config.state.workbenchRoomsEnabled) {
-        try {
-          for (const rm of roomService?.listRooms?.() || []) {
-            const clean = String(rm?.cwd || "").trim();
-            if (clean) dirs.add(path.resolve(clean));
-          }
-        } catch {}
       }
       return Array.from(dirs);
     },
@@ -946,13 +940,18 @@ export function createUiRouter({
     try { return Boolean(await loadSessionForShare(sessionId)); } catch { return false; }
   }
 
-  async function resolveUploadWorkspaceDir({ sessionId = "", clientCwd = "" } = {}) {
+  async function resolveUploadWorkspaceDir({ sessionId = "", clientCwd = "", isOwner = false, peerAuth = null, peerContext = null } = {}) {
     const cleanSessionId = String(sessionId || "").trim();
     const cleanClientCwd = String(clientCwd || "").trim();
     let session = null;
     let roomCwd = "";
     let isValidRoomUpload = false;
-    if ((ROOMS_FEATURE_ENABLED || config.state.workbenchRoomsEnabled) && cleanSessionId.startsWith("room:")) {
+    if (areRoomsEnabled() && cleanSessionId.startsWith("room:")) {
+      if (!isOwner || peerAuth || peerContext) {
+        const err = new Error("Only the owner can upload attachments to local workbench groups.");
+        err.statusCode = 403;
+        throw err;
+      }
       const roomId = cleanSessionId.slice(5).trim();
       if (roomId) {
         try {
@@ -2478,8 +2477,7 @@ export function createUiRouter({
       pingPeer,
     });
 
-  const workbenchRoomsEnabled = config.state.workbenchRoomsEnabled === true;
-  const roomsEnabled = ROOMS_FEATURE_ENABLED || workbenchRoomsEnabled;
+  const roomsEnabled = areRoomsEnabled();
   const roomService =
     providedRoomService ||
     createRoomService({
@@ -2497,7 +2495,7 @@ export function createUiRouter({
       getExternalBotAdapter: () => getExternalBotAdapter(),
       getExternalAuthority,
       getSharedBotContactsService: () => getSharedBotContactsService(),
-      onEvent: (ev) => broadcastLiveEvent(workbenchRoomsEnabled && ev.type?.startsWith("room_")
+      onEvent: (ev) => broadcastLiveEvent(!ROOMS_FEATURE_ENABLED && ev.type?.startsWith("room_")
         ? { ...ev, ownerOnly: true } : ev),
       restoreLocalTasks: roomsEnabled,
       enableScheduleTimer: roomsEnabled && enableRoomScheduleTimer,
@@ -4211,7 +4209,7 @@ export function createUiRouter({
       return true;
     }
     const isPeerReadonly = Boolean(peerAuth && peerAuth.permission === "readonly");
-    const workbenchRooms = workbenchRoomsEnabled && isOwner && !peerAuth && !peerContext;
+    const workbenchRooms = isWorkbenchRoomsEnabled() && isOwner && !peerAuth && !peerContext;
     const effectiveCapabilities = isPeerReadonly
       ? {
           ...config.getCapabilities(),
@@ -4418,13 +4416,13 @@ export function createUiRouter({
       return true;
     }
 
-    if (!roomsEnabled && pathname.startsWith("/api/ui/rooms")) {
+    if (!areRoomsEnabled() && pathname.startsWith("/api/ui/rooms")) {
       sendJson(res, 404, { ok: false, error: "Not Found" }, SECURITY_HEADERS);
       return true;
     }
 
     if (
-      ((roomsEnabled && (ROOMS_FEATURE_ENABLED || workbenchRooms)) && pathname.startsWith("/api/ui/rooms")) ||
+      ((ROOMS_FEATURE_ENABLED || workbenchRooms) && pathname.startsWith("/api/ui/rooms")) ||
       pathname.startsWith("/api/ui/bot-templates") ||
       pathname.startsWith("/api/ui/questions") ||
       pathname.startsWith("/api/ui/policy")
@@ -4532,7 +4530,7 @@ export function createUiRouter({
       }
       const uiVersion = staticAssets.getVersion();
       const quota = sessionCtl.getQuotaCached?.() || null;
-      const rooms = roomsEnabled && (ROOMS_FEATURE_ENABLED || workbenchRooms) ? roomService.listRooms() : [];
+      const rooms = ROOMS_FEATURE_ENABLED || workbenchRooms ? roomService.listRooms() : [];
       const pendingQuestions = roomService.listPendingQuestions({ limit: 40 });
       const pendingQuestionCount = roomService.countPendingQuestions();
       const globalPolicy = roomService.getGlobalPolicy();
@@ -5276,7 +5274,7 @@ export function createUiRouter({
             sendJson(res, 400, { ok: false, error: "Missing attachment content" }, SECURITY_HEADERS);
             return true;
           }
-          const workspaceDir = await resolveUploadWorkspaceDir({ sessionId, clientCwd });
+          const workspaceDir = await resolveUploadWorkspaceDir({ sessionId, clientCwd, isOwner, peerAuth, peerContext });
           saved = await attachmentStore.saveAttachment({
             sessionId,
             workspaceDir,
@@ -5285,7 +5283,7 @@ export function createUiRouter({
             buffer: Buffer.from(b64, "base64"),
           });
         } else {
-          const workspaceDir = await resolveUploadWorkspaceDir({ sessionId, clientCwd });
+          const workspaceDir = await resolveUploadWorkspaceDir({ sessionId, clientCwd, isOwner, peerAuth, peerContext });
           const contentLength = Number(req.headers["content-length"] || 0);
           saved = await attachmentStore.saveAttachmentStream({
             sessionId,
@@ -5324,7 +5322,7 @@ export function createUiRouter({
         const body = await readJsonBody(req, 64 * 1024);
         const sessionId = String(body.sessionId || url.searchParams.get("sessionId") || "").trim();
         const clientCwd = String(body.cwd || url.searchParams.get("cwd") || "").trim();
-        const workspaceDir = await resolveUploadWorkspaceDir({ sessionId, clientCwd });
+        const workspaceDir = await resolveUploadWorkspaceDir({ sessionId, clientCwd, isOwner, peerAuth, peerContext });
         const initRes = await attachmentStore.initChunkUpload({
           sessionId,
           workspaceDir,
@@ -5385,7 +5383,9 @@ export function createUiRouter({
         const uploadId = String(body.uploadId || "").trim();
         const sessionId = String(body.sessionId || "").trim();
         const clientCwd = String(body.cwd || "").trim();
-        const workspaceDir = clientCwd ? await resolveUploadWorkspaceDir({ sessionId, clientCwd }) : "";
+        const workspaceDir = sessionId || clientCwd
+          ? await resolveUploadWorkspaceDir({ sessionId, clientCwd, isOwner, peerAuth, peerContext })
+          : "";
         const saved = await attachmentStore.completeChunkUpload({
           uploadId,
           sessionId,

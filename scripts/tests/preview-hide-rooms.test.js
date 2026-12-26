@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -445,16 +445,19 @@ test("local workbench groups remain private to the owner when enabled", async (t
   const dir = mkdtempSync(path.join(os.tmpdir(), "lmcp-owner-rooms-"));
   const config = createRuntimeConfig({ cwd: dir, env: {
     LOCALMCP_RUNTIME_DIR: dir, SECRET_KEY: "private-room-fixture", LOCAL_CONTROL_ROOTS: dir,
+    ALLOW_AGENTS: "1",
     LOCALMCP_WORKBENCH_ROOMS_ENABLED: "1",
   } });
   const router = createUiRouter({
     config, auth: createAuthService({ config }), audit: createAuditLogger({ auditDir: config.state.auditDir }),
     homeDir: dir, dbPath: path.join(dir, "ui.sqlite"), agentHub: {}, enableRoomScheduleTimer: false,
   });
-  const room = router.roomService.createRoom({ title: "Owner group" }).room;
+  const roomCwd = path.join(dir, "owner-room-workspace");
+  mkdirSync(roomCwd, { recursive: true });
+  const room = router.roomService.createRoom({ title: "Owner group", cwd: roomCwd }).room;
   const server = http.createServer((req, res) => {
     const permission = req.headers["x-test-peer"];
-    const peerContext = { deviceId: "fixture-peer", permission, localRecord: { contactType: "device" } };
+    const peerContext = permission ? { deviceId: "fixture-peer", permission, localRecord: { contactType: "device" } } : null;
     void router.handle(req, res, new URL(req.url, "http://localhost"), { peerContext })
       .catch(() => res.writeHead(500).end());
   });
@@ -472,4 +475,32 @@ test("local workbench groups remain private to the owner when enabled", async (t
     assert.equal(create.status, permission === "readonly" ? 403 : 404);
   }
   assert.equal(router.roomService.listRooms().length, 1);
+
+  const uploadUrl = `http://127.0.0.1:${server.address().port}/api/ui/attachments/upload`;
+  const roomUpload = {
+    sessionId: `room:${room.id}`,
+    name: "room-note.txt",
+    mimeType: "text/plain",
+    dataBase64: Buffer.from("owner room attachment").toString("base64"),
+  };
+  const peerUpload = await fetch(uploadUrl, {
+    method: "POST",
+    headers: { "x-test-peer": "full", "content-type": "application/json" },
+    body: JSON.stringify(roomUpload),
+  });
+  assert.equal(peerUpload.status, 403);
+
+  const ownerUpload = await fetch(uploadUrl, {
+    method: "POST",
+    headers: { "x-secret-key": "private-room-fixture", "content-type": "application/json" },
+    body: JSON.stringify(roomUpload),
+  });
+  assert.equal(ownerUpload.status, 200);
+  const ownerUploadResult = await ownerUpload.json();
+  assert.equal(ownerUploadResult.attachment.workspaceDir, realpathSync(roomCwd));
+  const ownerHeaders = { "x-secret-key": "private-room-fixture" };
+  config.state.workbenchRoomsEnabled = false;
+  assert.equal((await fetch(base, { headers: ownerHeaders })).status, 404);
+  config.state.workbenchRoomsEnabled = true;
+  assert.equal((await fetch(base, { headers: ownerHeaders })).status, 200);
 });

@@ -83,6 +83,7 @@ function fixture(t) {
         if (state.readError) return out({ id: msg.id, error: state.readError });
         return ok({ thread: state.other.find((item) => item.id === msg.params.threadId) ?? thread() });
       case "thread/resume":
+        if (state.alreadyLoaded) return out({ id: msg.id, error: { code: -32000, message: "thread already loaded" } });
         if (msg.params.threadId !== threadId) return ok({ thread: { id: msg.params.threadId, status: { type: "idle" } } });
         return ok({ thread: thread() });
       case "thread/start":
@@ -176,12 +177,12 @@ test("explicit Codex Full Auto keeps no-approval and full-access settings", asyn
   assert.deepEqual(turnStart.sandboxPolicy, { type: "dangerFullAccess" });
 });
 
-test("host write and shell restrictions clamp an explicit Codex Full Auto request", async (t) => {
+test("host write restriction clamps explicit Codex Full Auto at thread and turn scope", async (t) => {
   const { pool, home, calls, approval, responses } = fixture(t);
   await pool.runTurn({
     bin: "fake", cwd: home, taskId: "host-restricted", prompt: "try restricted actions",
     approvalPolicy: "never",
-    config: { state: { allowWrites: false, allowShell: false } },
+    config: { state: { allowWrites: false, allowShell: true } },
   });
 
   const threadStart = calls("thread/start")[0].params;
@@ -189,13 +190,33 @@ test("host write and shell restrictions clamp an explicit Codex Full Auto reques
   assert.equal(threadStart.approvalPolicy, "on-request");
   assert.equal(threadStart.sandbox, "read-only");
   assert.equal(turnStart.approvalPolicy, "on-request");
-  assert.equal(turnStart.sandboxPolicy, undefined);
+  assert.deepEqual(turnStart.sandboxPolicy, { type: "readOnly" });
 
   approval("turn-1", "item/fileChange/requestApproval", 9001);
-  approval("turn-1", "item/commandExecution/requestApproval", 9002);
   await flush();
   assert.equal(responses.find((msg) => msg.id === 9001)?.result?.decision, "decline");
-  assert.equal(responses.find((msg) => msg.id === 9002)?.result?.decision, "decline");
+});
+
+test("runtime read-only mode clamps explicit Codex Full Auto on already-loaded turns and approvals", async (t) => {
+  const { pool, home, threadId, state, calls, approval, responses } = fixture(t);
+  state.alreadyLoaded = true;
+  await pool.runTurn({
+    bin: "fake", cwd: home, threadId, taskId: "read-only-resume", prompt: "try restricted actions",
+    approvalPolicy: "never",
+    config: { state: { allowWrites: true, allowShell: true }, isReadOnlyMode: () => true },
+  });
+
+  const resume = calls("thread/resume")[0].params;
+  const turnStart = calls("turn/start")[0].params;
+  assert.equal(resume.approvalPolicy, "on-request");
+  assert.equal(resume.sandbox, "read-only");
+  assert.equal(turnStart.approvalPolicy, "on-request");
+  assert.deepEqual(turnStart.sandboxPolicy, { type: "readOnly" });
+  approval("turn-1", "item/fileChange/requestApproval", 9011);
+  approval("turn-1", "item/commandExecution/requestApproval", 9012);
+  await flush();
+  assert.equal(responses.find((msg) => msg.id === 9011)?.result?.decision, "decline");
+  assert.equal(responses.find((msg) => msg.id === 9012)?.result?.decision, "decline");
 });
 
 test("a completed turn releases the correct writer exactly once", async (t) => {

@@ -813,10 +813,11 @@ export function createCodexAppServerPool({
     if (!isFileChange && !isCommand && !isUserInput) {
       return Promise.resolve({});
     }
-    if (isFileChange && run?.config?.state?.allowWrites === false) {
+    const configReadOnly = run?.config?.isReadOnlyMode?.() === true;
+    if (isFileChange && (configReadOnly || run?.config?.state?.allowWrites === false)) {
       return Promise.resolve({ decision: "decline" });
     }
-    if (isCommand && run?.config?.state?.allowShell === false) {
+    if (isCommand && (configReadOnly || run?.config?.state?.allowShell === false)) {
       return Promise.resolve({ decision: "decline" });
     }
 
@@ -1212,16 +1213,17 @@ export function createCodexAppServerPool({
 
     const requestedApprovalPolicy = resolveCodexApprovalPolicy(approvalPolicy);
     const hostState = config?.state;
-    const hostBlocksWrites = hostState?.allowWrites === false;
-    const hostBlocksShell = hostState?.allowShell === false;
+    const configReadOnly = config?.isReadOnlyMode?.() === true;
+    const hostBlocksWrites = hostState?.allowWrites === false || configReadOnly;
+    const hostBlocksShell = hostState?.allowShell === false || configReadOnly;
     let cleanApprovalPolicy = requestedApprovalPolicy;
     let effectiveSandbox = String(sandbox || "").trim();
     if (requestedApprovalPolicy === "never" && !effectiveSandbox && !hostBlocksWrites && !hostBlocksShell) {
       effectiveSandbox = "danger-full-access";
     }
     if (hostBlocksWrites) effectiveSandbox = "read-only";
-    if (hostBlocksShell) cleanApprovalPolicy = "on-request";
-    const applyApprovalPolicy = Boolean(requestedApprovalPolicy || hostBlocksShell);
+    if (hostBlocksWrites || hostBlocksShell) cleanApprovalPolicy = "on-request";
+    const applyApprovalPolicy = Boolean(requestedApprovalPolicy || hostBlocksWrites || hostBlocksShell);
     const applySandbox = Boolean(effectiveSandbox);
     const defaultApprovalPolicy = ENGINE_PERMISSION_SPECS.codex.defaultMode;
     let resolvedThreadId = cleanThreadId;
@@ -1235,7 +1237,7 @@ export function createCodexAppServerPool({
           cwd: cleanCwd,
           callerId: botId ? `bot:${botId}` : "codex:rpc",
           botContext,
-          modeId: cleanApprovalPolicy,
+          modeId: cleanApprovalPolicy || defaultApprovalPolicy,
           runtimeBaseDir: store?.baseDir || "",
           homeDir,
           prefix: "codex-mcp",
@@ -1485,9 +1487,11 @@ export function createCodexAppServerPool({
         ...(effectiveModel ? { model: effectiveModel } : {}),
         ...(cleanEffort ? { effort: cleanEffort } : {}),
         ...(applyApprovalPolicy ? { approvalPolicy: cleanApprovalPolicy || defaultApprovalPolicy } : {}),
-        ...(effectiveSandbox === "danger-full-access" ? {
-          sandboxPolicy: { type: "dangerFullAccess" },
-        } : {}),
+        ...(effectiveSandbox === "danger-full-access"
+          ? { sandboxPolicy: { type: "dangerFullAccess" } }
+          : effectiveSandbox === "read-only"
+            ? { sandboxPolicy: { type: "readOnly" } }
+            : {}),
         cwd: cleanCwd,
       });
       if (!run.turnId && turnRes?.turn?.id) {
