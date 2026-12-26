@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
-import { mkdir, writeFile, utimes } from "node:fs/promises";
+import { mkdir, readFile, writeFile, utimes } from "node:fs/promises";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { createAgentHub, markTaskResultUnverified } from "../../src/agents/hub.js";
@@ -115,6 +115,22 @@ test("an old failed task clears its own stale running overlay and preserves a ne
   const calibrate = existing => resolveSessionTaskCalibration({}, () => {}, [failed], null, existing, now).effStatus;
   assert.equal(calibrate(running), "ready");
   assert.equal(calibrate(newer), "running");
+});
+
+test("a stale failed Codex task clears its matching running session overlay", async t => {
+  const f = await statusFixture(t);
+  const task = f.create("old failed turn");
+  f.live.set(threadId, { taskId: task.taskId, running: true });
+  assert.equal(f.row()?.status, "running");
+
+  f.hub.store.updateTask(task.taskId, { status: "failed", result: { summary: "failed" } });
+  const metadataPath = path.join(f.hub.store._taskDir(task.taskId), "meta.json");
+  const metadata = JSON.parse(await readFile(metadataPath, "utf8"));
+  metadata.lastUpdatedAt = new Date(Date.now() - 300_001).toISOString();
+  await writeFile(metadataPath, JSON.stringify(metadata), "utf8");
+
+  const row = f.row();
+  assert.equal(row?.status, "ready");
 });
 
 test("Direct session completion releases every registered alias only after the last active turn", async t => {
@@ -395,7 +411,7 @@ test("Codex notify preserves slash-leading text and omitted wait cursors", async
 test("an unconfirmed queue removal is not retried after a transient history read error", async t => {
   const f = await fixture(t, { failReadsAfterQueueDelete: true });
   const sent = await f.hub.notifyOrInbox({ action: "send", to_agent: `codex:${threadId}`, message: "check removal receipt" });
-  f.hub.store.updateTask(sent.task.taskId, { desktopQueuedAt: Date.now() - 100_000 });
+  f.hub.store.updateTask(sent.task.taskId, { desktopQueuedAt: Date.now() - 100_000, ttlMs: 60_000 });
   const uncertain = await f.hub._refreshTask(sent.task.taskId);
   assert.equal(uncertain.status, "working");
   assert.equal(uncertain.desktopQueueRemovalUnconfirmed, true);
@@ -404,6 +420,12 @@ test("an unconfirmed queue removal is not retried after a transient history read
 
   f.allowReads();
   await f.hub._refreshTask(sent.task.taskId);
+  assert.equal(f.requests.filter(r => r.method === "thread/queue/delete").length, 1);
+
+  f.advance(60_001);
+  const expired = await f.hub._refreshTask(sent.task.taskId);
+  assert.equal(expired.status, "failed");
+  assert.match(expired.statusMessage, /check the original thread before retrying/i);
   assert.equal(f.requests.filter(r => r.method === "thread/queue/delete").length, 1);
 });
 

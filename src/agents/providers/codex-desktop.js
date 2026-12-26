@@ -436,12 +436,12 @@ export function createDesktopDispatch({
     // completion is still valid after a reload or a stale UI verification marker.
     const settled = terminalReceipt(task, turn);
     if (settled) return settled;
-    if (!turn && task.desktopQueueRemovalUnconfirmed) {
-      return { statusMessage: "Queue removal outcome is unknown; do not resend this message yet." };
-    }
     if (!turn && task.ttlMs && now() + 2000 >= Date.parse(task.createdAt) + task.ttlMs) {
       untrack(task);
       return failure("Desktop tracking timed out. Check the original thread before retrying.");
+    }
+    if (!turn && task.desktopQueueRemovalUnconfirmed) {
+      return { statusMessage: "Queue removal outcome is unknown; do not resend this message yet." };
     }
     if (!turn && queuePaused(task.sessionId)) {
       if (task.desktopQueuePauseReason === "previous_turn_interrupted") return null;
