@@ -15,7 +15,7 @@ import { FAVICON_ROUTE_PATHS, handleFaviconRequest } from "./core/favicon.js";
 import { renderNotFoundPageHtml } from "./core/not-found-page.js";
 import { createPortProxy } from "./core/port-proxy.js";
 import { createReplyTicketHttpHandler, createReplyTicketStore } from "./core/reply-ticket-store.js";
-import { corsHeaders, extractMcpSessionId, handleClassicStatelessRpc, handleModernRpc, readRpcBody, sendJson } from "./core/protocol.js";
+import { corsHeaders, extractMcpSessionId, handleClassicStatelessRpc, handleModernRpc, readJsonBody, readRpcBody, sendJson } from "./core/protocol.js";
 import { consumePendingReloadNotification, flushUiEngagementForMcp } from "./core/updater-client.js";
 import { createPeerTransportManager } from "./peers/transport.js";
 import { createPeerMcpGateway } from "./peers/mcp-gateway.js";
@@ -597,10 +597,21 @@ async function handleLocalAdmin(req, res, url) {
 
   if (req.method === "POST" && url.pathname === "/__local_admin/reload") {
     applyHttpServerTimeouts(httpServer);
+    let reloadBody = {};
+    try {
+      reloadBody = await readJsonBody(req, 4096);
+    } catch {
+      reloadBody = {};
+    }
     const hasNotificationListeners = mcpSseClients.size > 0;
     const prevToolsHash = hasNotificationListeners ? registry.computeToolsHash({ kind: "secret-key" }) : "";
     const prevInstructions = hasNotificationListeners ? registry.getInstructions() : "";
     const reloaded = config.reload({ force: true }) || authReloaded;
+    const relaxOverrideChanged =
+      reloadBody && typeof reloadBody.relaxToolAnnotations === "boolean"
+        ? Boolean(config.setRelaxToolAnnotations?.(reloadBody.relaxToolAnnotations))
+        : false;
+    const effectiveReloaded = reloaded || relaxOverrideChanged;
     invalidateDiscoveryCache();
     registry.invalidateRegistryCaches();
     const nextToolsHash = hasNotificationListeners ? registry.computeToolsHash({ kind: "secret-key" }) : "";
@@ -609,6 +620,7 @@ async function handleLocalAdmin(req, res, url) {
     if (
       hasNotificationListeners &&
       (authReloaded ||
+        relaxOverrideChanged ||
         nextToolsHash !== prevToolsHash ||
         nextInstructions !== prevInstructions ||
         url.searchParams.get("notify") === "1")
@@ -617,7 +629,8 @@ async function handleLocalAdmin(req, res, url) {
     }
     sendJson(res, 200, {
       ok: true,
-      reloaded,
+      reloaded: effectiveReloaded,
+      relaxToolAnnotations: Boolean(config.state.relaxToolAnnotations),
       notifiedToolsChanged,
       name: config.state.serverName,
       port: config.state.port,

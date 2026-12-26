@@ -194,6 +194,10 @@ function normalizeDefaultShell(value) {
   return VALID_DEFAULT_SHELLS.has(clean) ? clean : "auto";
 }
 
+function parseEnvFlag(value) {
+  return /^(?:1|true|yes|on)$/i.test(String(value ?? "").trim());
+}
+
 const VALID_URL_MASK_MODES = new Set(["full", "prefix", "secret"]);
 const URL_FULL_MASK = "••••••••••••••••••••••••";
 
@@ -4756,6 +4760,11 @@ class RuntimeManager extends EventEmitter {
       rotateKeyEachSession: false,
       allowPublicShare: seed.ALLOW_PUBLIC_SHARE !== undefined ? seed.ALLOW_PUBLIC_SHARE === "1" : true,
       antigravityOfficialAcpOnly: seed.LOCALMCP_AGY_OFFICIAL_ACP_ONLY === "1",
+      relaxToolAnnotations: parseEnvFlag(
+        seed.LOCALMCP_RELAX_TOOL_ANNOTATIONS !== undefined
+          ? seed.LOCALMCP_RELAX_TOOL_ANNOTATIONS
+          : process.env.LOCALMCP_RELAX_TOOL_ANNOTATIONS
+      ),
       persistedSecretKey: seed.SECRET_KEY?.trim() || this.generateShortSecret(),
       launchCount: 0,
       everConnected: false,
@@ -4862,6 +4871,10 @@ class RuntimeManager extends EventEmitter {
           windowBounds: normalizeWindowBounds(saved.windowBounds),
           preferredLocalPort: normalizePreferredLocalPort(saved.preferredLocalPort),
           autoConnect: Boolean(saved.autoConnect),
+          relaxToolAnnotations:
+            saved.relaxToolAnnotations !== undefined
+              ? Boolean(saved.relaxToolAnnotations)
+              : defaults.relaxToolAnnotations,
           autoCopyOnConnect: loadedAutoCopy,
           autoCopyOnConnectExplicit: hasSavedExplicit,
           updatePolicy: loadedPolicy,
@@ -5150,6 +5163,7 @@ class RuntimeManager extends EventEmitter {
       "rotateKeyEachSession",
       "allowPublicShare",
       "antigravityOfficialAcpOnly",
+      "relaxToolAnnotations",
       "communityPromptDismissed",
       "starPromptDismissed",
       "starPromptStarred",
@@ -5454,6 +5468,9 @@ class RuntimeManager extends EventEmitter {
     if (rest.antigravityOfficialAcpOnly !== undefined) {
       rest.antigravityOfficialAcpOnly = Boolean(rest.antigravityOfficialAcpOnly);
     }
+    if (rest.relaxToolAnnotations !== undefined) {
+      rest.relaxToolAnnotations = Boolean(rest.relaxToolAnnotations);
+    }
     if (rest.allowLanAccess !== undefined) {
       rest.allowLanAccess = Boolean(rest.allowLanAccess);
     }
@@ -5549,7 +5566,8 @@ class RuntimeManager extends EventEmitter {
         partial.guideSourceMode !== undefined ||
         partial.guideSourceFile !== undefined ||
         partial.allowPublicShare !== undefined ||
-        partial.antigravityOfficialAcpOnly !== undefined) &&
+        partial.antigravityOfficialAcpOnly !== undefined ||
+        partial.relaxToolAnnotations !== undefined) &&
       (isSessionLive || isIdleWbLive)
     ) {
       void this._triggerActiveBackendReload();
@@ -5881,6 +5899,9 @@ class RuntimeManager extends EventEmitter {
     this.phaseDetail = "";
     this.connectedAt = new Date().toISOString();
     this.ensureBackendSse(candidate.port, candidate.secret);
+    if (this.settings.relaxToolAnnotations) {
+      void this.notifyBackendReload(candidate.port, candidate.secret).catch(() => {});
+    }
     this.writeAppLog(
       "info",
       `Attached to running headless tunnel on ${candidate.publicOrigin} (pid=${candidate.pid}, port=${candidate.port}, provider=${this.activeProvider})`
@@ -6387,6 +6408,7 @@ class RuntimeManager extends EventEmitter {
         rotateKeyEachSession: Boolean(this.settings.rotateKeyEachSession),
         allowPublicShare: this.settings.allowPublicShare !== false,
         antigravityOfficialAcpOnly: Boolean(this.settings.antigravityOfficialAcpOnly),
+        relaxToolAnnotations: Boolean(this.settings.relaxToolAnnotations),
         onboardingDismissed: Boolean(this.settings.onboardingDismissed),
         copySecurityAcked: Boolean(this.settings.copySecurityAcked),
         trayLightweightNotified: Boolean(this.settings.trayLightweightNotified),
@@ -6595,6 +6617,7 @@ class RuntimeManager extends EventEmitter {
       `SENSITIVE_PATH_GUARD=${p.SENSITIVE_PATH_GUARD !== false ? "1" : "0"}`,
       `ALLOW_PUBLIC_SHARE=${this.settings.allowPublicShare !== false ? "1" : "0"}`,
       `LOCALMCP_AGY_OFFICIAL_ACP_ONLY=${this.settings.antigravityOfficialAcpOnly ? "1" : "0"}`,
+      `LOCALMCP_RELAX_TOOL_ANNOTATIONS=${this.settings.relaxToolAnnotations ? "1" : "0"}`,
       ...(this.binDir ? [`LOCAL_MCP_BIN_DIR=${this.binDir}`] : []),
       "",
     ];
@@ -7025,7 +7048,13 @@ class RuntimeManager extends EventEmitter {
     try {
       const res = await fetch(`http://127.0.0.1:${port}/__local_admin/reload`, {
         method: "POST",
-        headers: { "x-secret-key": secret },
+        headers: {
+          "x-secret-key": secret,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          relaxToolAnnotations: Boolean(this.settings.relaxToolAnnotations),
+        }),
         signal: AbortSignal.timeout(2000),
       });
       return res.ok;
@@ -7119,6 +7148,7 @@ class RuntimeManager extends EventEmitter {
       SENSITIVE_PATH_GUARD: this.settings.permissions.SENSITIVE_PATH_GUARD !== false ? "1" : "0",
       ALLOW_PUBLIC_SHARE: this.settings.allowPublicShare !== false ? "1" : "0",
       LOCALMCP_AGY_OFFICIAL_ACP_ONLY: this.settings.antigravityOfficialAcpOnly ? "1" : "0",
+      LOCALMCP_RELAX_TOOL_ANNOTATIONS: this.settings.relaxToolAnnotations ? "1" : "0",
       ...(this.settings.turnUrls ? { LOCAL_MCP_TURN_URLS: String(this.settings.turnUrls).trim() } : {}),
       ...(this.settings.turnUsername ? { LOCAL_MCP_TURN_USERNAME: String(this.settings.turnUsername).trim() } : {}),
       ...(this.settings.turnCredential ? { LOCAL_MCP_TURN_CREDENTIAL: String(this.settings.turnCredential).trim() } : {}),
@@ -12182,6 +12212,7 @@ class RuntimeManager extends EventEmitter {
           SENSITIVE_PATH_GUARD: this.settings.permissions.SENSITIVE_PATH_GUARD !== false ? "1" : "0",
           ALLOW_PUBLIC_SHARE: this.settings.allowPublicShare !== false ? "1" : "0",
           LOCALMCP_AGY_OFFICIAL_ACP_ONLY: this.settings.antigravityOfficialAcpOnly ? "1" : "0",
+          LOCALMCP_RELAX_TOOL_ANNOTATIONS: this.settings.relaxToolAnnotations ? "1" : "0",
           FORCE_COLOR: "0",
           ...(useElectronAsNode ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
         };
@@ -12720,7 +12751,13 @@ class RuntimeManager extends EventEmitter {
       try {
         const res = await fetch(`http://127.0.0.1:${port}/__local_admin/reload`, {
           method: "POST",
-          headers: { "x-secret-key": secret },
+          headers: {
+            "x-secret-key": secret,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            relaxToolAnnotations: Boolean(this.settings.relaxToolAnnotations),
+          }),
           signal: AbortSignal.timeout(5000),
         });
         return res.ok;
