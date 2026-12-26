@@ -353,7 +353,7 @@ jobs:
   build-android:
     needs: [prepare, build-ui]
     if: ${{ needs.prepare.outputs.run_android == 'true' }}
-    name: Build & Verify Android Preview APK (React Native)
+    name: Build & Verify Android Preview APK (Unified UI)
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -365,30 +365,30 @@ jobs:
         with:
           node-version: "24"
           cache: npm
-          cache-dependency-path: |
-            package-lock.json
-            mobile-rn/package-lock.json
+          cache-dependency-path: package-lock.json
 
-      - name: Build client-core, verify 9-locale i18n, typecheck & contract tests
+      - name: Build client-core, typecheck & test unified-ui, and sync Android web assets
         run: |
           set -euo pipefail
           npm ci --ignore-scripts --prefer-offline --no-audit --no-fund
           npm run client-core:build
-          npm --prefix mobile-rn ci --prefer-offline --no-audit --no-fund
-          node mobile-rn/scripts/check-rn-i18n.mjs
-          npm --prefix mobile-rn run typecheck
-          node --test scripts/tests/client-core.test.js scripts/tests/mobile-rn-contract.test.js
+          npm --prefix packages/unified-ui run typecheck
+          npm --prefix packages/unified-ui test
+          node scripts/sync-android-assets.mjs --ui unified
+          node --test scripts/tests/client-core.test.js scripts/tests/preview-release-pipeline.test.js scripts/tests/mobile-rn-contract.test.js
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Setup JDK 21
+      - name: Setup JDK 17
         uses: actions/setup-java@v6
         with:
           distribution: temurin
-          java-version: "21"
+          java-version: "17"
 
-      - name: Setup Gradle cache
+      - name: Setup Gradle 8.10.2
         uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: "8.10.2"
 
       - name: Setup Go 1.27 for Android standalone node sidecars
         uses: actions/setup-go@v6
@@ -414,10 +414,9 @@ jobs:
         run: |
           set -euo pipefail
           yes | "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
-          chmod +x mobile-rn/android/gradlew
-          cd mobile-rn/android
+          cd android
           if env -u ANDROID_KEYSTORE_PATH -u ANDROID_KEYSTORE_PASSWORD -u ANDROID_KEY_ALIAS -u ANDROID_KEY_PASSWORD \
-            ./gradlew :app:verifyReleaseSigningConfig --no-daemon; then
+            gradle :app:verifyReleaseSigningConfig --no-daemon; then
             echo "Fail-closed signing check failed: verifyReleaseSigningConfig succeeded without ANDROID_KEYSTORE_PATH!" >&2
             exit 1
           fi
@@ -434,8 +433,8 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
-          if ! [[ "${ANDROID_VER_CODE}" =~ ^[0-9]+$ ]] || [ "${ANDROID_VER_CODE}" -lt 605034 ]; then
-            echo "Invalid or regressed Android versionCode '${ANDROID_VER_CODE}': must be integer >= 605034 for seamless preview upgrade." >&2
+          if ! [[ "${ANDROID_VER_CODE}" =~ ^[0-9]+$ ]] || [ "${ANDROID_VER_CODE}" -lt 605036 ]; then
+            echo "Invalid or regressed Android versionCode '${ANDROID_VER_CODE}': must be integer >= 605036 for seamless preview upgrade." >&2
             exit 1
           fi
           KEYSTORE_FILE="${RUNNER_TEMP}/localmcp-release.jks"
@@ -468,34 +467,32 @@ jobs:
             exit 1
           fi
 
-      - name: Build React Native Release APK (arm64-v8a)
-        working-directory: mobile-rn/android
+      - name: Run unit tests & assemble Android Release APK (arm64-v8a)
+        working-directory: android
         env:
           ANDROID_VERSION_NAME: ${{ needs.prepare.outputs.preview_version }}
           ANDROID_VERSION_CODE: ${{ needs.prepare.outputs.android_version_code }}
           ANDROID_UPDATE_CHANNEL: preview
-        run: |
-          chmod +x ./gradlew
-          ./gradlew :app:assembleRelease -PreactNativeArchitectures=arm64-v8a --no-daemon --stacktrace
+        run: gradle testReleaseUnitTest assembleRelease --no-daemon --build-cache --stacktrace
 
-      - name: Verify APK size (< 100MB), 4 Go sidecars, RN bundle & workspace assets, signature & SHA-256
+      - name: Verify APK size (< 80MB), 4 Go sidecars, unified-ui & connect.html assets, signature & SHA-256
         env:
           SIGNING_MODE: ${{ steps.signing.outputs.signing_mode }}
           LOCALMCP_UPDATE_MIRRORS: ${{ vars.LOCALMCP_UPDATE_MIRRORS }}
         run: |
           set -euo pipefail
           mkdir -p release-out
-          RAW_APK="mobile-rn/android/app/build/outputs/apk/release/app-release.apk"
+          RAW_APK="android/app/build/outputs/apk/release/app-release.apk"
           if [ ! -f "${RAW_APK}" ]; then
             echo "Release APK not found at ${RAW_APK}" >&2
-            ls -la mobile-rn/android/app/build/outputs/apk/release/ || true
+            ls -la android/app/build/outputs/apk/release/ || true
             exit 1
           fi
           OUT_APK="release-out/LocalMCP-android-preview.apk"
           cp "${RAW_APK}" "${OUT_APK}"
 
           SIZE_BYTES=$(stat -c%s "${OUT_APK}")
-          MAX_BYTES=$((100 * 1024 * 1024))
+          MAX_BYTES=$((80 * 1024 * 1024))
           SIZE_MB=$(awk "BEGIN { printf \"%.2f\", ${SIZE_BYTES} / 1048576 }")
           SHA256=$(sha256sum "${OUT_APK}" | awk '{print $1}')
 
@@ -503,24 +500,28 @@ jobs:
           echo "APK SHA-256: ${SHA256}"
 
           if [ "${SIZE_BYTES}" -ge "${MAX_BYTES}" ]; then
-            echo "APK size gate failed: ${SIZE_BYTES} bytes >= ${MAX_BYTES} bytes (100 MB)" >&2
+            echo "APK size gate failed: ${SIZE_BYTES} bytes >= ${MAX_BYTES} bytes (80 MB)" >&2
             exit 1
           fi
 
           APK_ENTRIES=$(unzip -l "${OUT_APK}")
+          if printf '%s\n' "${APK_ENTRIES}" | grep -q "lib/x86_64/"; then
+            echo "Unexpected x86_64 native library bundled in release APK (must be arm64-v8a only)" >&2
+            exit 1
+          fi
           for SO in liblocalmcp-node.so libtsfunnel.so libcloudflared.so libfrpc.so; do
             if ! printf '%s\n' "${APK_ENTRIES}" | grep -q "lib/arm64-v8a/${SO}$"; then
               echo "Missing required arm64-v8a Go sidecar inside APK: lib/arm64-v8a/${SO}" >&2
               exit 1
             fi
           done
-          for ASSET in assets/index.android.bundle assets/workspace/workspace-drawer.html; do
+          for ASSET in assets/web/index.html assets/web/connect.html assets/web/assets/theme-init.js assets/web/assets/icon.svg; do
             if ! printf '%s\n' "${APK_ENTRIES}" | grep -q "${ASSET}$"; then
-              echo "Missing required React Native asset inside APK: ${ASSET}" >&2
+              echo "Missing required unified-ui web asset inside APK: ${ASSET}" >&2
               exit 1
             fi
           done
-          echo "Verified all 4 Go sidecars, index.android.bundle, and offline workspace assets are bundled."
+          echo "Verified all 4 arm64-v8a Go sidecars, 0 x86_64 libs, and required unified-ui web assets are bundled."
 
           APKSIGNER=$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)
           if [ -z "${APKSIGNER}" ]; then
@@ -557,11 +558,11 @@ jobs:
           cat release-out/android-version.json
 
           {
-            echo "### LocalMCP Android Preview APK (React Native Fabric arm64-v8a)"
+            echo "### LocalMCP Android Preview APK (Unified UI arm64-v8a)"
             echo ""
             echo "- **Version**: \`${{ needs.prepare.outputs.preview_version }}\` (\`versionCode=${{ needs.prepare.outputs.android_version_code }}\`)"
             echo "- **Artifact**: \`LocalMCP-android-preview.apk\` + \`android-version.json\`"
-            echo "- **Size**: \`${SIZE_MB} MB\` (\`${SIZE_BYTES}\` bytes, gate \`< 100 MB\`)"
+            echo "- **Size**: \`${SIZE_MB} MB\` (\`${SIZE_BYTES}\` bytes, gate \`< 80 MB\`)"
             echo "- **Sidecars**: \`liblocalmcp-node.so\`, \`libtsfunnel.so\`, \`libcloudflared.so\`, \`libfrpc.so\`"
             echo "- **Signing**: \`${{ steps.signing.outputs.signing_mode }}\`"
             echo "- **SHA-256**: \`${SHA256}\`"

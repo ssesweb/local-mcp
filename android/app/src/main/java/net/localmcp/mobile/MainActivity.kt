@@ -289,7 +289,7 @@ class MainActivity : ComponentActivity(), MobileBridge.HostActions {
         cleanupStaleShareBatches()
 
         val isSystemDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
-        val initialBgColor = Color.parseColor(if (isSystemDark) "#111110" else "#F5F4F1")
+        val initialBgColor = Color.parseColor(if (isSystemDark) "#151515" else "#FFFFFF")
         window.decorView.setBackgroundColor(initialBgColor)
         WindowInsetsControllerCompat(window, window.decorView).apply {
             isAppearanceLightStatusBars = !isSystemDark
@@ -498,7 +498,8 @@ class MainActivity : ComponentActivity(), MobileBridge.HostActions {
         val webAssetsHandler = WebViewAssetLoader.PathHandler { rawPath ->
             val clean = rawPath.trimStart('/')
             val assetRelPath = when {
-                clean.isEmpty() || clean == "index.html" || clean == "remote/chat" || clean.startsWith("remote/chat/") ->
+                clean.isEmpty() || clean == "index.html" || clean == "remote/chat" ||
+                    (clean.startsWith("remote/chat/") && !clean.contains("assets/")) ->
                     "web/index.html"
                 clean == "connect.html" ->
                     "web/connect.html"
@@ -830,6 +831,7 @@ class MainActivity : ComponentActivity(), MobileBridge.HostActions {
         val out = LinkedHashSet<String>()
         for (dev in deviceStore.listDevices()) {
             if (dev.origin.isNotBlank()) out.add(dev.origin)
+            if (dev.lastWorkingOrigin.isNotBlank()) out.add(dev.lastWorkingOrigin)
             if (dev.publicUrl.isNotBlank()) out.add(dev.publicUrl)
             for (cand in dev.lanCandidates) {
                 if (cand.isNotBlank()) out.add(cand)
@@ -927,47 +929,212 @@ class MainActivity : ComponentActivity(), MobileBridge.HostActions {
         enqueueSystemDownload(cleanUrl, fileName, resolvedMime, userAgent)
     }
 
+    private fun isConsistentSafeHttpUrl(rawUrl: String): Boolean {
+        if (rawUrl.isEmpty() || rawUrl.any { it.code <= 0x1F || it.code == 0x7F }) return false
+        if (!EndpointPolicy.isAllowedNetworkUrl(rawUrl)) return false
+        return try {
+            val uri = java.net.URI(rawUrl)
+            val parsed = java.net.URL(rawUrl)
+            val s1 = uri.scheme?.lowercase(Locale.US).orEmpty()
+            val s2 = parsed.protocol?.lowercase(Locale.US).orEmpty()
+            if ((s1 != "http" && s1 != "https") || s1 != s2) return false
+            if (!uri.rawUserInfo.isNullOrEmpty() || !parsed.userInfo.isNullOrEmpty()) return false
+            val h1 = uri.host?.lowercase(Locale.US)?.trim('[', ']').orEmpty()
+            val h2 = parsed.host?.lowercase(Locale.US)?.trim('[', ']').orEmpty()
+            if (h1.isEmpty() || h1 != h2) return false
+            val p1 = if (uri.port > 0) uri.port else if (s1 == "https") 443 else 80
+            val p2 = if (parsed.port > 0) parsed.port else if (s2 == "https") 443 else 80
+            p1 == p2
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun downloadTrustedStreamNoRedirect(
+        url: String,
+        initialSafeName: String,
+        initialMime: String,
+        userAgent: String?,
+        matchedDevice: DeviceRecord?
+    ) {
+        val downloadSeq = System.currentTimeMillis()
+        runOnUiThread {
+            if (!isDestroyed && !isFinishing) {
+                Toast.makeText(this, getString(R.string.download_started, initialSafeName), Toast.LENGTH_SHORT).show()
+            }
+        }
+        Thread {
+            var conn: java.net.HttpURLConnection? = null
+            var pendingMediaUri: Uri? = null
+            var legacyTarget: File? = null
+            var finalName = initialSafeName
+            var finalMime = initialMime
+            try {
+                conn = (java.net.URL(url).openConnection() as java.net.HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 15_000
+                    readTimeout = 60_000
+                    // Never follow 3xx redirects so Authorization / x-peer-token / Cookie cannot leak cross-origin.
+                    instanceFollowRedirects = false
+                    setRequestProperty("X-LocalMCP-Client", "mobile-android")
+                    if (!userAgent.isNullOrBlank()) {
+                        setRequestProperty("User-Agent", userAgent)
+                    }
+                    val cookie = CookieManager.getInstance().getCookie(url)
+                    if (!cookie.isNullOrBlank()) {
+                        setRequestProperty("Cookie", cookie)
+                    }
+                    if (matchedDevice != null) {
+                        if (matchedDevice.token.isNotBlank()) {
+                            setRequestProperty("Authorization", "Bearer ${matchedDevice.token}")
+                        }
+                        if (matchedDevice.peerToken.isNotBlank()) {
+                            setRequestProperty("x-peer-token", matchedDevice.peerToken)
+                        }
+                    }
+                }
+                val code = conn.responseCode
+                if (code !in 200..299) {
+                    throw IllegalStateException("HTTP_$code")
+                }
+                val cd = conn.getHeaderField("Content-Disposition")
+                val serverType = conn.contentType?.substringBefore(';')?.trim()
+                if (!cd.isNullOrBlank()) {
+                    val cdName = WebViewMediaPolicy.extractFileNameFromContentDisposition(cd)
+                    if (!cdName.isNullOrBlank()) {
+                        finalName = WebViewMediaPolicy.sanitizeFileName(cdName)
+                    }
+                }
+                finalMime = WebViewMediaPolicy.normalizeDownloadMimeType(url, cd, serverType ?: initialMime, finalName)
+
+                val buf = ByteArray(16 * 1024)
+                var totalBytes = 0L
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, finalName)
+                        put(MediaStore.Downloads.MIME_TYPE, finalMime)
+                        put(MediaStore.Downloads.IS_PENDING, 1)
+                    }
+                    val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        ?: throw IllegalStateException("MEDIASTORE_INSERT_FAILED")
+                    pendingMediaUri = uri
+                    val outStream = contentResolver.openOutputStream(uri)
+                        ?: throw IllegalStateException("MEDIASTORE_STREAM_FAILED")
+                    outStream.use { output ->
+                        conn.inputStream.use { input ->
+                            while (true) {
+                                val read = input.read(buf)
+                                if (read <= 0) break
+                                totalBytes += read
+                                if (totalBytes > MAX_AUTHENTICATED_DOWNLOAD_BYTES) {
+                                    throw IllegalStateException("DOWNLOAD_TOO_LARGE")
+                                }
+                                output.write(buf, 0, read)
+                            }
+                            output.flush()
+                        }
+                    }
+                    val doneValues = ContentValues().apply {
+                        put(MediaStore.Downloads.IS_PENDING, 0)
+                    }
+                    contentResolver.update(uri, doneValues, null, null)
+                    pendingMediaUri = null
+                } else {
+                    @Suppress("DEPRECATION")
+                    val publicDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                    val dir = if (publicDir != null && (publicDir.exists() || publicDir.mkdirs()) && publicDir.canWrite()) {
+                        publicDir
+                    } else {
+                        getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir
+                    }
+                    val dst = File(dir, finalName)
+                    legacyTarget = dst
+                    FileOutputStream(dst).use { output ->
+                        conn.inputStream.use { input ->
+                            while (true) {
+                                val read = input.read(buf)
+                                if (read <= 0) break
+                                totalBytes += read
+                                if (totalBytes > MAX_AUTHENTICATED_DOWNLOAD_BYTES) {
+                                    throw IllegalStateException("DOWNLOAD_TOO_LARGE")
+                                }
+                                output.write(buf, 0, read)
+                            }
+                            output.flush()
+                        }
+                    }
+                    legacyTarget = null
+                }
+
+                val payload = JSONObject().apply {
+                    put("downloadId", downloadSeq)
+                    put("fileName", finalName)
+                    put("mimeType", finalMime)
+                    put("status", "completed")
+                }.toString()
+                if (!isDestroyed && !isFinishing) {
+                    dispatchJsCall("window.__lmcpOnNativeDownloadEvent", payload)
+                    runOnUiThread {
+                        if (!isDestroyed && !isFinishing) {
+                            Toast.makeText(this, getString(R.string.download_saved, finalName), Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                pendingMediaUri?.let { uri -> runCatching { contentResolver.delete(uri, null, null) } }
+                legacyTarget?.let { file -> runCatching { file.delete() } }
+                val payload = JSONObject().apply {
+                    put("downloadId", downloadSeq)
+                    put("fileName", finalName)
+                    put("mimeType", finalMime)
+                    put("status", "failed")
+                }.toString()
+                if (!isDestroyed && !isFinishing) {
+                    dispatchJsCall("window.__lmcpOnNativeDownloadEvent", payload)
+                    runOnUiThread {
+                        if (!isDestroyed && !isFinishing) {
+                            Toast.makeText(this, getString(R.string.download_failed), Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            } finally {
+                runCatching { conn?.disconnect() }
+            }
+        }.start()
+    }
+
     private fun enqueueSystemDownload(
         url: String,
         fileName: String,
         mimeType: String,
         userAgent: String? = null
     ): Boolean {
-        if (!EndpointPolicy.isAllowedNetworkUrl(url)) {
+        val cleanUrl = url.trim()
+        if (!isConsistentSafeHttpUrl(cleanUrl)) {
             runOnUiThread {
                 Toast.makeText(this, getString(R.string.download_failed), Toast.LENGTH_SHORT).show()
             }
             return false
         }
-        val safeName = WebViewMediaPolicy.resolveDownloadFileName(url, null, mimeType).let {
+        val safeName = WebViewMediaPolicy.resolveDownloadFileName(cleanUrl, null, mimeType).let {
             if (fileName.isNotBlank()) WebViewMediaPolicy.sanitizeFileName(fileName) else it
         }
-        val resolvedMime = WebViewMediaPolicy.normalizeDownloadMimeType(url, null, mimeType, safeName)
+        val resolvedMime = WebViewMediaPolicy.normalizeDownloadMimeType(cleanUrl, null, mimeType, safeName)
+        val trustedOrigin = WebViewMediaPolicy.selectTrustedAuthOrigin(cleanUrl, collectTrustedDeviceOrigins())
+        if (trustedOrigin != null) {
+            val matchedDevice = deviceStore.findDevice(origin = trustedOrigin)
+            downloadTrustedStreamNoRedirect(cleanUrl, safeName, resolvedMime, userAgent, matchedDevice)
+            return true
+        }
         return try {
             val dm = getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager ?: return false
-            val req = DownloadManager.Request(Uri.parse(url)).apply {
+            val req = DownloadManager.Request(Uri.parse(cleanUrl)).apply {
                 setTitle(safeName)
                 setMimeType(resolvedMime)
                 setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
                 setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, safeName)
-                val cookie = CookieManager.getInstance().getCookie(url)
-                if (!cookie.isNullOrBlank()) {
-                    addRequestHeader("Cookie", cookie)
-                }
                 if (!userAgent.isNullOrBlank()) {
                     addRequestHeader("User-Agent", userAgent)
-                }
-                val trustedOrigin = WebViewMediaPolicy.selectTrustedAuthOrigin(url, collectTrustedDeviceOrigins())
-                if (trustedOrigin != null) {
-                    val matchedDevice = deviceStore.findDevice(origin = trustedOrigin)
-                    if (matchedDevice != null) {
-                        if (matchedDevice.token.isNotBlank()) {
-                            addRequestHeader("Authorization", "Bearer ${matchedDevice.token}")
-                        }
-                        if (matchedDevice.peerToken.isNotBlank()) {
-                            addRequestHeader("x-peer-token", matchedDevice.peerToken)
-                        }
-                    }
                 }
             }
             val downloadId = dm.enqueue(req)
@@ -1497,7 +1664,7 @@ class MainActivity : ComponentActivity(), MobileBridge.HostActions {
             val color = try {
                 Color.parseColor(bgHex)
             } catch (_: Exception) {
-                Color.parseColor(if (isDark) "#111110" else "#F5F4F1")
+                Color.parseColor(if (isDark) "#151515" else "#FFFFFF")
             }
             rootContainer.setBackgroundColor(color)
             window.decorView.setBackgroundColor(color)
@@ -2111,7 +2278,7 @@ class MainActivity : ComponentActivity(), MobileBridge.HostActions {
     }
 
     override fun onDownloadUrl(url: String, fileName: String, mimeType: String): Boolean {
-        val safeName = sanitizeFileName(fileName)
+        val safeName = if (fileName.isNotBlank()) sanitizeFileName(fileName) else ""
         return enqueueSystemDownload(url, safeName, mimeType.ifBlank { "application/octet-stream" })
     }
 
@@ -2651,6 +2818,7 @@ class MainActivity : ComponentActivity(), MobileBridge.HostActions {
         private const val MAX_NATIVE_DROP_BYTES = 10 * 1024 * 1024
         private const val MAX_NATIVE_SHARE_ITEMS = 12
         private const val MAX_NATIVE_SHARE_BYTES = 100L * 1024L * 1024L
+        private const val MAX_AUTHENTICATED_DOWNLOAD_BYTES = 512L * 1024L * 1024L
         private const val SHARE_CACHE_TTL_MS = 2L * 60L * 60L * 1000L
         private const val SHARE_ROUTE_PREFIX = "__lmcp_share"
         private val SHARE_BATCH_ID_RE = Regex("^[a-f0-9]{16,32}$")

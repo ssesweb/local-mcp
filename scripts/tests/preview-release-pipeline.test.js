@@ -260,16 +260,22 @@ test("preview-release.yml & release.yml cover all 4 platforms, lock npm --tag pr
 
   assert.doesNotMatch(previewWf, /subosito\/flutter-action@v2/);
   assert.match(previewWf, /npm run client-core:build/);
-  assert.match(previewWf, /node mobile-rn\/scripts\/check-rn-i18n\.mjs/);
-  assert.match(previewWf, /npm --prefix mobile-rn run typecheck/);
-  assert.match(previewWf, /java-version:\s*"21"/);
+  assert.match(previewWf, /npm --prefix packages\/unified-ui run typecheck/);
+  assert.match(previewWf, /npm --prefix packages\/unified-ui test/);
+  assert.match(previewWf, /node scripts\/sync-android-assets\.mjs --ui unified/);
+  assert.match(previewWf, /java-version:\s*"17"/);
+  assert.match(previewWf, /gradle-version:\s*"8\.10\.2"/);
   assert.match(previewWf, /:app:verifyReleaseSigningConfig/);
-  assert.match(previewWf, /605034/);
-  assert.match(previewWf, /:app:assembleRelease -PreactNativeArchitectures=arm64-v8a/);
-  assert.match(previewWf, /mobile-rn\/android\/app\/build\/outputs\/apk\/release\/app-release\.apk/);
+  assert.match(previewWf, /605036/);
+  assert.match(previewWf, /gradle testReleaseUnitTest assembleRelease --no-daemon --build-cache --stacktrace/);
+  assert.match(previewWf, /android\/app\/build\/outputs\/apk\/release\/app-release\.apk/);
+  assert.match(previewWf, /80 \* 1024 \* 1024/);
   assert.match(previewWf, /liblocalmcp-node\.so libtsfunnel\.so libcloudflared\.so libfrpc\.so/);
-  assert.match(previewWf, /assets\/index\.android\.bundle/);
-  assert.match(previewWf, /assets\/workspace\/workspace-drawer\.html/);
+  assert.match(previewWf, /lib\/x86_64\//);
+  assert.match(previewWf, /assets\/web\/index\.html/);
+  assert.match(previewWf, /assets\/web\/connect\.html/);
+  assert.match(previewWf, /assets\/web\/assets\/theme-init\.js/);
+  assert.match(previewWf, /assets\/web\/assets\/icon\.svg/);
   assert.match(previewWf, /EDGEONE_PURGE_BASE_URL:/);
   assert.match(readFileSync(path.join(REPO_ROOT, "scripts", "sync-r2-mirror.mjs"), "utf8"), /warmEdgeOneCache\(/);
   const flutterWf = readFileSync(path.join(REPO_ROOT, ".github", "workflows", "flutter-mobile.yml"), "utf8");
@@ -803,6 +809,16 @@ test("preview release notes emit 3 structured user-facing sections, domain group
   });
   assert.equal(clientCoreChangelog.androidChanged, true);
   assert.equal(clientCoreChangelog.hotDeltaEligible, false);
+
+  const unifiedUiChangelog = buildPreviewChangelogNotes({
+    commits: [{ sha: "e5f6a7b", subject: "feat(unified-ui): 封装 Track B 手机端预览版 APK" }],
+    previewVersion: "0.3.1-beta.36",
+    shortSha: "e5f6a7b",
+    prevTag: "v0.3.1-beta.35",
+    changedFiles: ["packages/unified-ui/src/state/store.tsx"],
+  });
+  assert.equal(unifiedUiChangelog.androidChanged, true);
+  assert.equal(unifiedUiChangelog.hotDeltaEligible, false);
 
   const rnScopeFallback = buildPreviewChangelogNotes({
     commits: [{ sha: "d4e5f6a", subject: "fix(mobile-rn): 保持预览通道热启分享单次注入" }],

@@ -242,11 +242,12 @@ test("Android manifest, network security config, and Gradle build satisfy ultra-
   assert.match(previewReleaseWf, /ANDROID_VERSION_CODE/);
   assert.match(previewReleaseWf, /ANDROID_APP_SHA256_CERT_FINGERPRINTS/);
   assert.match(previewReleaseWf, /rm -f "\$\{RUNNER_TEMP\}\/localmcp-release\.jks"/);
-  assert.match(previewReleaseWf, /:app:assembleRelease -PreactNativeArchitectures=arm64-v8a/);
-  assert.match(previewReleaseWf, /check-rn-i18n\.mjs/);
-  assert.match(previewReleaseWf, /npm --prefix mobile-rn run typecheck/);
-  assert.match(previewReleaseWf, /assets\/workspace\/workspace-drawer\.html/);
-  assert.match(previewReleaseWf, /100 \* 1024 \* 1024/);
+  assert.match(previewReleaseWf, /testReleaseUnitTest\s+assembleRelease/);
+  assert.match(previewReleaseWf, /sync-android-assets\.mjs --ui unified/);
+  assert.match(previewReleaseWf, /npm --prefix packages\/unified-ui run typecheck/);
+  assert.match(previewReleaseWf, /assets\/web\/index\.html/);
+  assert.match(previewReleaseWf, /assets\/web\/connect\.html/);
+  assert.match(previewReleaseWf, /80 \* 1024 \* 1024/);
   assert.match(previewReleaseWf, /liblocalmcp-node\.so/);
 });
 

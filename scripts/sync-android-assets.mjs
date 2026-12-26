@@ -1,4 +1,5 @@
 import "../src/core/require-node24.js";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -23,6 +24,16 @@ const STATIC_PUBLIC_COPY_LIST = Object.freeze([
   "presets/windows.png",
 ]);
 
+const CONNECT_HTML_SUPPLEMENT_ASSETS = Object.freeze([
+  "theme-init.js",
+  "fonts/chakra-petch-500.woff2",
+  "fonts/chakra-petch-600.woff2",
+  "fonts/chakra-petch-700.woff2",
+  "icon.svg",
+  "favicon.png",
+  "favicon.ico",
+]);
+
 const BUNDLED_DIST_ASSETS = Object.freeze([
   "app.js",
   "workspace-kit.js",
@@ -35,6 +46,36 @@ function copyFileEnsured(src, dest) {
   fs.mkdirSync(path.dirname(dest), { recursive: true });
   fs.copyFileSync(src, dest);
   return fs.statSync(dest).size;
+}
+
+function listFilesRecursiveSorted(baseDir, relPrefix = "") {
+  if (!fs.existsSync(baseDir)) return [];
+  const entries = fs.readdirSync(baseDir, { withFileTypes: true });
+  const out = [];
+  for (const entry of entries) {
+    const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+    const full = path.join(baseDir, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...listFilesRecursiveSorted(full, rel));
+    } else if (entry.isFile()) {
+      out.push(rel);
+    }
+  }
+  return out.sort((a, b) => a.localeCompare(b));
+}
+
+function compactConnectHtml(connectSrc) {
+  if (!fs.existsSync(connectSrc)) {
+    throw new Error(`Missing Android shell onboarding page: ${connectSrc}`);
+  }
+  const connectCompact = fs
+    .readFileSync(connectSrc, "utf8")
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .join("\n");
+  return Buffer.from(connectCompact, "utf8");
 }
 
 function isWebBundleFresh({ publicDir, publicDistDir, uiDir }) {
@@ -53,12 +94,164 @@ function isWebBundleFresh({ publicDir, publicDistDir, uiDir }) {
   }
 }
 
+function buildUnifiedUiForAndroid(root, { silent = false } = {}) {
+  const stdio = silent ? "ignore" : "inherit";
+  const clientCoreBuildScript = path.join(root, "packages", "client-core", "scripts", "build.mjs");
+  execFileSync(process.execPath, [clientCoreBuildScript], {
+    cwd: root,
+    stdio,
+  });
+
+  const unifiedDir = path.join(root, "packages", "unified-ui");
+  const viteBinCandidates = [
+    path.join(unifiedDir, "node_modules", "vite", "bin", "vite.js"),
+    path.join(root, "node_modules", "vite", "bin", "vite.js"),
+  ];
+  const viteBin = viteBinCandidates.find((candidate) => fs.existsSync(candidate));
+  if (viteBin) {
+    execFileSync(process.execPath, [viteBin, "build"], {
+      cwd: unifiedDir,
+      stdio,
+    });
+  } else {
+    const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
+    execFileSync(npmCmd, ["--prefix", unifiedDir, "run", "build"], {
+      cwd: root,
+      stdio,
+      shell: process.platform === "win32",
+    });
+  }
+}
+
+export function resolveAndroidUiMode(argv = process.argv.slice(2), env = process.env) {
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = String(argv[i] || "").trim();
+    if (arg === "--ui" && argv[i + 1]) {
+      return String(argv[i + 1]).trim().toLowerCase() === "unified" ? "unified" : "legacy";
+    }
+    if (arg.startsWith("--ui=")) {
+      return arg.slice("--ui=".length).trim().toLowerCase() === "unified" ? "unified" : "legacy";
+    }
+  }
+  if (String(env?.LOCALMCP_ANDROID_UI || "").trim().toLowerCase() === "unified") {
+    return "unified";
+  }
+  return "legacy";
+}
+
+async function syncUnifiedAndroidAssets({ root, autoBuild, silent }) {
+  const publicDir = path.join(root, "src", "ui", "public");
+  const shellSrcDir = path.join(root, "android", "shell-src");
+  const unifiedDistDir = path.join(root, "packages", "unified-ui", "dist");
+  const outDir = path.join(root, "android", "app", "src", "main", "assets", "web");
+
+  if (autoBuild) {
+    buildUnifiedUiForAndroid(root, { silent });
+  }
+  const indexSrc = path.join(unifiedDistDir, "index.html");
+  if (!fs.existsSync(indexSrc)) {
+    throw new Error(
+      `Missing packages/unified-ui/dist/index.html; run \`npm --prefix packages/unified-ui run build\` first.`
+    );
+  }
+
+  const stageDir = `${outDir}.staging-${process.pid}`;
+  fs.rmSync(stageDir, { recursive: true, force: true });
+  fs.mkdirSync(stageDir, { recursive: true });
+
+  const filesManifest = [];
+  const hasher = createHash("sha256");
+
+  try {
+    const recordCopied = (relTarget, size, buf = null) => {
+      const normalized = relTarget.replace(/\\/g, "/");
+      filesManifest.push({ path: normalized, bytes: size });
+      hasher.update(normalized);
+      hasher.update("\0");
+      hasher.update(buf || fs.readFileSync(path.join(stageDir, normalized)));
+      hasher.update("\0");
+    };
+
+    const distFiles = listFilesRecursiveSorted(unifiedDistDir);
+    for (const rel of distFiles) {
+      const src = path.join(unifiedDistDir, rel);
+      const dest = path.join(stageDir, rel);
+      if (rel === "index.html") {
+        // Normalize root-relative /assets/ so deep-linked /remote/chat/<dev>/<eng>/session/<id> resolves cleanly
+        const normalizedHtml = fs
+          .readFileSync(src, "utf8")
+          .replace(/(\b(?:src|href)=["'])\.\/assets\//g, "$1/assets/");
+        const htmlBuf = Buffer.from(normalizedHtml, "utf8");
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.writeFileSync(dest, htmlBuf);
+        recordCopied(rel, htmlBuf.length, htmlBuf);
+      } else {
+        const sz = copyFileEnsured(src, dest);
+        recordCopied(rel, sz);
+      }
+    }
+
+    const connectBuf = compactConnectHtml(path.join(shellSrcDir, "connect.html"));
+    fs.writeFileSync(path.join(stageDir, "connect.html"), connectBuf);
+    recordCopied("connect.html", connectBuf.length, connectBuf);
+
+    for (const rel of CONNECT_HTML_SUPPLEMENT_ASSETS) {
+      const targetRel = path.posix.join("assets", rel);
+      const dest = path.join(stageDir, targetRel);
+      if (fs.existsSync(dest)) continue;
+      const src = path.join(publicDir, rel);
+      if (!fs.existsSync(src)) {
+        throw new Error(`Missing connect.html static dependency: ${src}`);
+      }
+      const sz = copyFileEnsured(src, dest);
+      recordCopied(targetRel, sz);
+    }
+
+    const totalBytes = filesManifest.reduce((sum, item) => sum + item.bytes, 0);
+    const bundleDigest = hasher.digest("hex").slice(0, 16);
+    const meta = {
+      uiMode: "unified",
+      sourceDigest: bundleDigest,
+      bundleDigest,
+      syncedAt: new Date().toISOString(),
+      fileCount: filesManifest.length,
+      totalBytes,
+      files: filesManifest,
+    };
+    fs.writeFileSync(
+      path.join(stageDir, ".android-assets-meta.json"),
+      JSON.stringify(meta, null, 2) + "\n",
+      "utf8"
+    );
+
+    fs.mkdirSync(path.dirname(outDir), { recursive: true });
+    fs.rmSync(outDir, { recursive: true, force: true });
+    fs.renameSync(stageDir, outDir);
+
+    if (!silent) {
+      console.log(
+        `Synced Android unified-ui web assets -> ${path.relative(root, outDir)} (${filesManifest.length} files, ${(totalBytes / 1024).toFixed(1)} KB, digest=${bundleDigest})`
+      );
+    }
+    return { outDir, ...meta };
+  } catch (err) {
+    fs.rmSync(stageDir, { recursive: true, force: true });
+    throw err;
+  }
+}
+
 export async function syncAndroidAssets({
   rootDir = DEFAULT_ROOT,
   autoBuild = true,
   silent = false,
+  uiMode,
 } = {}) {
   const root = path.resolve(rootDir);
+  const effectiveMode = uiMode || resolveAndroidUiMode();
+  if (effectiveMode === "unified") {
+    return syncUnifiedAndroidAssets({ root, autoBuild, silent });
+  }
+
   const uiDir = path.join(root, "src", "ui");
   const publicDir = path.join(uiDir, "public");
   const publicDistDir = path.join(uiDir, "public-dist");
@@ -93,18 +286,7 @@ export async function syncAndroidAssets({
     const indexSize = copyFileEnsured(indexSrc, path.join(stageDir, "index.html"));
     recordCopied("index.html", indexSize);
 
-    const connectSrc = path.join(shellSrcDir, "connect.html");
-    if (!fs.existsSync(connectSrc)) {
-      throw new Error(`Missing Android shell onboarding page: ${connectSrc}`);
-    }
-    const connectCompact = fs
-      .readFileSync(connectSrc, "utf8")
-      .replace(/\r\n/g, "\n")
-      .split("\n")
-      .map((line) => line.trim())
-      .filter(Boolean)
-      .join("\n");
-    const connectBuf = Buffer.from(connectCompact, "utf8");
+    const connectBuf = compactConnectHtml(path.join(shellSrcDir, "connect.html"));
     fs.writeFileSync(path.join(stageDir, "connect.html"), connectBuf);
     recordCopied("connect.html", connectBuf.length, connectBuf);
 
@@ -180,5 +362,6 @@ if (isCli) {
   await syncAndroidAssets({
     autoBuild: !process.argv.includes("--no-build"),
     silent: process.argv.includes("--silent"),
+    uiMode: resolveAndroidUiMode(),
   });
 }

@@ -50,6 +50,7 @@ data class DeviceRecord(
     companion object {
         fun fromJson(obj: JSONObject): DeviceRecord? {
             val id = obj.optString("deviceId", "").trim()
+                .ifEmpty { obj.optString("id", "").trim() }
             val rawOrigin = obj.optString("origin", "").trim()
             val origin = EndpointPolicy.normalizeOrigin(rawOrigin) ?: return null
             if (id.isEmpty()) return null
@@ -63,7 +64,9 @@ data class DeviceRecord(
                     if (item != null && !lanList.contains(item)) lanList.add(item)
                 }
             }
-            val alias = obj.optString("alias", "").trim().ifEmpty { id }
+            val alias = obj.optString("alias", "").trim()
+                .ifEmpty { obj.optString("name", "").trim() }
+                .ifEmpty { id }
             val rawLastWorking = obj.optString("lastWorkingOrigin", "").trim()
             val lastWorkingOrigin = if (rawLastWorking.isNotEmpty()) EndpointPolicy.normalizeOrigin(rawLastWorking) ?: "" else ""
             val pubEpJson = when {
@@ -91,15 +94,41 @@ data class DeviceRecord(
     }
 }
 
-class SecureDeviceStore(context: Context) {
-    private val appContext = context.applicationContext
-    private val storeFile = File(appContext.filesDir, "localmcp_devices_v1.enc")
+class SecureDeviceStore private constructor(
+    private val storeFile: File,
+    private val encryptor: (String) -> String,
+    private val decryptor: (String) -> String?,
+    private val flutterPrefsReader: () -> Pair<String?, String?>,
+    private val migrationFlagReader: () -> Boolean,
+    private val migrationFlagWriter: () -> Unit
+) {
+    constructor(context: Context) : this(
+        storeFile = File(context.applicationContext.filesDir, "localmcp_devices_v1.enc"),
+        encryptor = AndroidKeyStoreCodec::encryptPayload,
+        decryptor = AndroidKeyStoreCodec::decryptPayload,
+        flutterPrefsReader = {
+            val flutterSp = context.applicationContext.getSharedPreferences(FLUTTER_SHARED_PREFS_XML, Context.MODE_PRIVATE)
+            val rawDevices = flutterSp.getString(FLUTTER_KEY_DEVICES, null)
+                ?: flutterSp.getString(FLUTTER_KEY_DEVICES_BARE, null)
+            val rawActive = flutterSp.getString(FLUTTER_KEY_ACTIVE_DEVICE, null)
+                ?: flutterSp.getString(FLUTTER_KEY_ACTIVE_DEVICE_BARE, null)
+            rawDevices to rawActive
+        },
+        migrationFlagReader = {
+            val metaSp = context.applicationContext.getSharedPreferences(NATIVE_META_PREFS_XML, Context.MODE_PRIVATE)
+            metaSp.getBoolean(KEY_FLUTTER_MIGRATION_DONE_PREF, false)
+        },
+        migrationFlagWriter = {
+            val metaSp = context.applicationContext.getSharedPreferences(NATIVE_META_PREFS_XML, Context.MODE_PRIVATE)
+            metaSp.edit().putBoolean(KEY_FLUTTER_MIGRATION_DONE_PREF, true).apply()
+        }
+    )
+
     private val lock = Any()
 
     private var activeDeviceId: String = ""
     private val devices = LinkedHashMap<String, DeviceRecord>()
-    @Volatile
-    private var cachedSecretKey: SecretKey? = null
+    private var flutterMigrationDone: Boolean = false
     private var lastPersistedSignature: String = ""
 
     init {
@@ -142,6 +171,7 @@ class SecureDeviceStore(context: Context) {
             .sortedByDescending { it.lastActiveAt }
             .firstOrNull { dev ->
                 dev.origin.equals(normOrigin, ignoreCase = true) ||
+                    dev.lastWorkingOrigin.equals(normOrigin, ignoreCase = true) ||
                     dev.publicUrl.equals(normOrigin, ignoreCase = true) ||
                     dev.lanCandidates.any { it.equals(normOrigin, ignoreCase = true) }
             }
@@ -316,73 +346,74 @@ class SecureDeviceStore(context: Context) {
         removed
     }
 
-    private fun getOrCreateKey(): SecretKey {
-        cachedSecretKey?.let { return it }
-        val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        val existing = ks.getKey(KEY_ALIAS, null) as? SecretKey
-        if (existing != null) {
-            cachedSecretKey = existing
-            return existing
-        }
-        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
-        val spec = KeyGenParameterSpec.Builder(
-            KEY_ALIAS,
-            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
-        )
-            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-            .setKeySize(256)
-            .build()
-        generator.init(spec)
-        val created = generator.generateKey()
-        cachedSecretKey = created
-        return created
-    }
-
-    private fun encryptPayload(plainJson: String): String {
-        val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
-        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
-        val iv = cipher.iv
-        val ciphertext = cipher.doFinal(plainJson.toByteArray(StandardCharsets.UTF_8))
-        return JSONObject().apply {
-            put("v", 1)
-            put("iv", Base64.encodeToString(iv, Base64.NO_WRAP))
-            put("ct", Base64.encodeToString(ciphertext, Base64.NO_WRAP))
-        }.toString()
-    }
-
-    private fun decryptPayload(rawEnvelope: String): String? {
-        val env = JSONObject(rawEnvelope)
-        if (env.optInt("v", 0) != 1) return null
-        val iv = Base64.decode(env.optString("iv", ""), Base64.NO_WRAP)
-        val ct = Base64.decode(env.optString("ct", ""), Base64.NO_WRAP)
-        if (iv.size != 12 || ct.isEmpty()) return null
-        val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
-        cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(128, iv))
-        val plain = cipher.doFinal(ct)
-        return String(plain, StandardCharsets.UTF_8)
-    }
-
     private fun loadFromDisk() = synchronized(lock) {
-        if (!storeFile.exists()) return
-        try {
-            val raw = storeFile.readText(StandardCharsets.UTF_8)
-            val plain = decryptPayload(raw) ?: return
-            val root = JSONObject(plain)
-            activeDeviceId = root.optString("activeDeviceId", "")
-            val arr = root.optJSONArray("devices") ?: JSONArray()
-            devices.clear()
-            for (i in 0 until arr.length()) {
-                val item = arr.optJSONObject(i) ?: continue
-                val rec = DeviceRecord.fromJson(item) ?: continue
-                devices[rec.deviceId] = rec
+        devices.clear()
+        activeDeviceId = ""
+        var nativeDecryptFailed = false
+        var payloadMarkedMigrated = false
+        if (storeFile.exists()) {
+            try {
+                val raw = storeFile.readText(StandardCharsets.UTF_8)
+                val plain = decryptor(raw)
+                if (plain == null) {
+                    nativeDecryptFailed = true
+                } else {
+                    val root = JSONObject(plain)
+                    payloadMarkedMigrated = root.optBoolean(KEY_FLUTTER_MIGRATED_PAYLOAD, false)
+                    activeDeviceId = root.optString("activeDeviceId", "")
+                    val arr = root.optJSONArray("devices") ?: JSONArray()
+                    for (i in 0 until arr.length()) {
+                        val item = arr.optJSONObject(i) ?: continue
+                        val rec = DeviceRecord.fromJson(item) ?: continue
+                        devices[rec.deviceId] = rec
+                    }
+                }
+            } catch (_: Exception) {
+                devices.clear()
+                activeDeviceId = ""
+                nativeDecryptFailed = true
             }
-            if (activeDeviceId.isNotEmpty() && !devices.containsKey(activeDeviceId)) {
-                activeDeviceId = devices.values.maxByOrNull { it.lastActiveAt }?.deviceId ?: ""
+        }
+
+        // Fail-closed: never run Flutter fallback or overwrite localmcp_devices_v1.enc when decryption fails.
+        if (nativeDecryptFailed) {
+            flutterMigrationDone = false
+            return@synchronized
+        }
+
+        flutterMigrationDone = payloadMarkedMigrated || runCatching { migrationFlagReader() }.getOrDefault(false)
+
+        // One-shot non-destructive fallback import from FlutterSharedPreferences.xml (beta.29..35 upgrade safety):
+        // ONLY runs once and fills deviceIds not already present; never overwrites existing token/peerToken
+        // and never resurrects devices deleted via removeDevice().
+        var importedFromFlutter = false
+        var shouldPersist = false
+        if (!flutterMigrationDone) {
+            try {
+                val (rawFlutterDevices, rawFlutterActive) = flutterPrefsReader()
+                val (changed, nextActive) = mergeMissingFlutterDevices(
+                    target = devices,
+                    currentActiveId = activeDeviceId,
+                    rawFlutterDevicesJson = rawFlutterDevices,
+                    rawFlutterActiveId = rawFlutterActive
+                )
+                importedFromFlutter = changed
+                activeDeviceId = nextActive
+            } catch (_: Exception) {
             }
-        } catch (_: Exception) {
-            devices.clear()
-            activeDeviceId = ""
+            flutterMigrationDone = true
+            runCatching { migrationFlagWriter() }
+            shouldPersist = importedFromFlutter || storeFile.exists()
+        }
+
+        if (activeDeviceId.isNotEmpty() && !devices.containsKey(activeDeviceId)) {
+            activeDeviceId = devices.values.maxByOrNull { it.lastActiveAt }?.deviceId ?: ""
+        } else if (activeDeviceId.isEmpty() && devices.isNotEmpty()) {
+            activeDeviceId = devices.values.maxByOrNull { it.lastActiveAt }?.deviceId ?: ""
+        }
+
+        if (shouldPersist) {
+            persistToDiskLocked()
         }
     }
 
@@ -392,12 +423,13 @@ class SecureDeviceStore(context: Context) {
             devices.values.forEach { arr.put(it.toJson()) }
             val plain = JSONObject().apply {
                 put("activeDeviceId", activeDeviceId)
+                put(KEY_FLUTTER_MIGRATED_PAYLOAD, flutterMigrationDone)
                 put("devices", arr)
             }.toString()
             if (plain == lastPersistedSignature && storeFile.exists()) {
                 return
             }
-            val encrypted = encryptPayload(plain)
+            val encrypted = encryptor(plain)
             val tmp = File(storeFile.parentFile, "${storeFile.name}.tmp")
             tmp.writeText(encrypted, StandardCharsets.UTF_8)
             if (!tmp.renameTo(storeFile)) {
@@ -409,9 +441,118 @@ class SecureDeviceStore(context: Context) {
         }
     }
 
+    private object AndroidKeyStoreCodec {
+        @Volatile
+        private var cachedSecretKey: SecretKey? = null
+
+        private fun getOrCreateKey(): SecretKey {
+            cachedSecretKey?.let { return it }
+            val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            val existing = ks.getKey(KEY_ALIAS, null) as? SecretKey
+            if (existing != null) {
+                cachedSecretKey = existing
+                return existing
+            }
+            val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+            val spec = KeyGenParameterSpec.Builder(
+                KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build()
+            generator.init(spec)
+            val created = generator.generateKey()
+            cachedSecretKey = created
+            return created
+        }
+
+        fun encryptPayload(plainJson: String): String {
+            val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+            val iv = cipher.iv
+            val ciphertext = cipher.doFinal(plainJson.toByteArray(StandardCharsets.UTF_8))
+            return JSONObject().apply {
+                put("v", 1)
+                put("iv", Base64.encodeToString(iv, Base64.NO_WRAP))
+                put("ct", Base64.encodeToString(ciphertext, Base64.NO_WRAP))
+            }.toString()
+        }
+
+        fun decryptPayload(rawEnvelope: String): String? {
+            val env = JSONObject(rawEnvelope)
+            if (env.optInt("v", 0) != 1) return null
+            val iv = Base64.decode(env.optString("iv", ""), Base64.NO_WRAP)
+            val ct = Base64.decode(env.optString("ct", ""), Base64.NO_WRAP)
+            if (iv.size != 12 || ct.isEmpty()) return null
+            val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(128, iv))
+            val plain = cipher.doFinal(ct)
+            return String(plain, StandardCharsets.UTF_8)
+        }
+    }
+
     companion object {
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val KEY_ALIAS = "localmcp_device_store_v1"
         private const val AES_GCM_TRANSFORMATION = "AES/GCM/NoPadding"
+        private const val NATIVE_META_PREFS_XML = "localmcp_device_store_meta"
+        private const val KEY_FLUTTER_MIGRATION_DONE_PREF = "flutter_migration_v1_done"
+        private const val KEY_FLUTTER_MIGRATED_PAYLOAD = "flutterMigrated"
+        private const val FLUTTER_SHARED_PREFS_XML = "FlutterSharedPreferences"
+        private const val FLUTTER_KEY_DEVICES = "flutter.lmcp_flutter_devices_v1"
+        private const val FLUTTER_KEY_DEVICES_BARE = "lmcp_flutter_devices_v1"
+        private const val FLUTTER_KEY_ACTIVE_DEVICE = "flutter.lmcp_flutter_active_device_v1"
+        private const val FLUTTER_KEY_ACTIVE_DEVICE_BARE = "lmcp_flutter_active_device_v1"
+
+        internal fun createForTesting(
+            storeFile: File,
+            encryptor: (String) -> String = { "ENC:$it" },
+            decryptor: (String) -> String? = { raw ->
+                if (raw.startsWith("ENC:")) raw.removePrefix("ENC:") else null
+            },
+            flutterPrefsReader: () -> Pair<String?, String?> = { null to null },
+            migrationFlagReader: () -> Boolean = { false },
+            migrationFlagWriter: () -> Unit = {}
+        ): SecureDeviceStore = SecureDeviceStore(
+            storeFile = storeFile,
+            encryptor = encryptor,
+            decryptor = decryptor,
+            flutterPrefsReader = flutterPrefsReader,
+            migrationFlagReader = migrationFlagReader,
+            migrationFlagWriter = migrationFlagWriter
+        )
+
+        internal fun mergeMissingFlutterDevices(
+            target: LinkedHashMap<String, DeviceRecord>,
+            currentActiveId: String,
+            rawFlutterDevicesJson: String?,
+            rawFlutterActiveId: String?
+        ): Pair<Boolean, String> {
+            var changed = false
+            val cleanJson = rawFlutterDevicesJson?.trim().orEmpty()
+            if (cleanJson.isNotEmpty()) {
+                try {
+                    val arr = JSONArray(cleanJson)
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val rec = DeviceRecord.fromJson(obj) ?: continue
+                        if (!target.containsKey(rec.deviceId)) {
+                            target[rec.deviceId] = rec
+                            changed = true
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            var resolvedActive = currentActiveId.trim()
+            val candidateActive = rawFlutterActiveId?.trim().orEmpty()
+            if (resolvedActive.isEmpty() && candidateActive.isNotEmpty() && target.containsKey(candidateActive)) {
+                resolvedActive = candidateActive
+                changed = true
+            }
+            return changed to resolvedActive
+        }
     }
 }

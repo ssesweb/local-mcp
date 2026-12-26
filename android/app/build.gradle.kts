@@ -3,6 +3,14 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+val includeEmulatorAbi = (project.findProperty("lmcpIncludeEmulatorAbi")?.toString() ?: "false")
+    .trim()
+    .equals("true", ignoreCase = true)
+
+val allowDebugReleaseSigning = (project.findProperty("lmcpAllowDebugReleaseSigning")?.toString() ?: "false")
+    .trim()
+    .equals("true", ignoreCase = true)
+
 android {
     namespace = "net.localmcp.mobile"
     compileSdk = 35
@@ -11,8 +19,8 @@ android {
         applicationId = "net.localmcp.mobile"
         minSdk = 26
         targetSdk = 35
-        versionCode = System.getenv("ANDROID_VERSION_CODE")?.toIntOrNull() ?: 30000
-        versionName = System.getenv("ANDROID_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "0.3.0-preview"
+        versionCode = System.getenv("ANDROID_VERSION_CODE")?.toIntOrNull() ?: 605036
+        versionName = System.getenv("ANDROID_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "0.3.1-preview"
         val updateChannel = (System.getenv("ANDROID_UPDATE_CHANNEL") ?: "preview")
             .trim()
             .lowercase()
@@ -21,6 +29,9 @@ android {
         resourceConfigurations += listOf("en", "zh", "b+zh+Hant", "ja", "es", "ko", "fr", "de", "pt")
         ndk {
             abiFilters += listOf("arm64-v8a")
+            if (includeEmulatorAbi) {
+                abiFilters += "x86_64"
+            }
         }
     }
 
@@ -45,10 +56,10 @@ android {
                 "proguard-rules.pro"
             )
             val releaseSigning = signingConfigs.getByName("release")
-            signingConfig = if (releaseSigning.storeFile != null) {
-                releaseSigning
-            } else {
-                signingConfigs.getByName("debug")
+            if (releaseSigning.storeFile != null) {
+                signingConfig = releaseSigning
+            } else if (allowDebugReleaseSigning) {
+                signingConfig = signingConfigs.getByName("debug")
             }
         }
         debug {
@@ -80,6 +91,29 @@ android {
                 "DebugProbesKt.bin"
             )
         }
+    }
+}
+
+val verifyReleaseSigningConfig = tasks.register("verifyReleaseSigningConfig") {
+    doLast {
+        val releaseSigning = android.signingConfigs.getByName("release")
+        val allowDebug = (project.findProperty("lmcpAllowDebugReleaseSigning")?.toString() ?: "false")
+            .trim()
+            .equals("true", ignoreCase = true)
+        if (releaseSigning.storeFile?.isFile != true && !allowDebug) {
+            throw GradleException("Missing ANDROID_KEYSTORE_PATH for release build (fail-closed)")
+        }
+    }
+}
+
+tasks.configureEach {
+    if (
+        name == "validateSigningRelease" ||
+        name == "assembleRelease" ||
+        name == "bundleRelease" ||
+        name == "packageRelease"
+    ) {
+        dependsOn(verifyReleaseSigningConfig)
     }
 }
 

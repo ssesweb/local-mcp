@@ -263,13 +263,13 @@ test("Phase 3 RN CI workflow and preview-release.yml preserve OTA signing, sidec
   assert.match(rnWf, /ANDROID_APP_SHA256_CERT_FINGERPRINTS/);
   assert.match(rnWf, /rm -f "\$\{RUNNER_TEMP\}\/localmcp-rn-release\.jks"/);
 
-  // Preview release channel switched to RN while preserving downstream contract & fail-closed signing
+  // Preview release channel preserves downstream contract, monotonic versionCode >= 605036 & fail-closed signing
   assert.doesNotMatch(previewWf, /subosito\/flutter-action@v2/);
   assert.match(previewWf, /name:\s*preview-android/);
   assert.match(previewWf, /LocalMCP-android-preview\.apk/);
   assert.match(previewWf, /android-version\.json/);
   assert.match(previewWf, /LOCALMCP_UPDATE_MIRRORS:\s*\$\{\{\s*vars\.LOCALMCP_UPDATE_MIRRORS\s*\}\}/);
-  assert.match(previewWf, /"\$\{ANDROID_VER_CODE\}" -lt 605034/);
+  assert.match(previewWf, /"\$\{ANDROID_VER_CODE\}" -lt 605036/);
   assert.match(previewWf, /Missing ANDROID_KEYSTORE_BASE64 secret for non-dry-run preview release/);
   assert.match(previewWf, /"\$\{DRY_RUN\}" = "true"/);
 

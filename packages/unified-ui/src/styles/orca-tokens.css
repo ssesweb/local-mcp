@@ -1,0 +1,281 @@
+/*
+ * Adapted from stablyai/orca (src/renderer/src/assets/main.css).
+ * Copyright (c) 2026 Lovecast Inc. - MIT License.
+ * See root THIRD_PARTY_NOTICES.md for the full license text.
+ */
+
+@font-face {
+  font-family: "Geist";
+  src: url("../assets/fonts/Geist-Variable.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  color-scheme: light;
+  --workspace-tab-row-height: 32px;
+  --card-gutter: 6px;
+  --pane-card-gap: 6px;
+  --tab-strip-gap: 6px;
+  --tab-strip-inset: 6px;
+  --pill-height: 26px;
+  --split-tab-strip-height: 36px;
+  --pane-card-header-height: 24px;
+  --app-header-height: 36px;
+  --shell-card-inset: 6px;
+  --radius: 0.625rem;
+  --radius-sm: calc(var(--radius) * 0.6);
+  --radius-md: calc(var(--radius) * 0.8);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) * 1.4);
+  --radius-2xl: calc(var(--radius) * 1.8);
+  --shell-card-radius: var(--radius-md);
+
+  --app-font-family: "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", sans-serif;
+  --font-sans: var(--app-font-family);
+  --font-mono: "SF Mono", SFMono-Regular, "Cascadia Mono", "Cascadia Code", Menlo, Consolas, "Liberation Mono", ui-monospace, "Microsoft YaHei", "Meiryo", "Malgun Gothic", monospace;
+
+  --background: #ffffff;
+  --editor-surface: #ffffff;
+  --foreground: #0a0a0a;
+  --card: #ffffff;
+  --card-foreground: #0a0a0a;
+  --popover: #ffffff;
+  --popover-foreground: #0a0a0a;
+  --panel-surface: #ffffff;
+  --floating-surface: rgba(255, 255, 255, 0.92);
+  --dialog-surface: color-mix(in srgb, var(--background) 96%, transparent);
+
+  --primary: #171717;
+  --primary-foreground: #fafafa;
+  --secondary: #f5f5f5;
+  --secondary-foreground: #171717;
+  --muted: #f5f5f5;
+  --muted-foreground: #696969;
+  --accent: #f5f5f5;
+  --accent-foreground: #171717;
+  --destructive: #e40014;
+  --destructive-foreground: #ffffff;
+  --border: #e5e5e5;
+  --input: #e5e5e5;
+  --ring: #a1a1a1;
+
+  --floating-border-default: rgb(0 0 0 / 0.14);
+  --panel-border-default: rgb(0 0 0 / 0.2);
+  --menu-border-default: rgb(0 0 0 / 0.08);
+  --menu-separator-default: rgb(0 0 0 / 0.07);
+
+  --sidebar: #fafafa;
+  --sidebar-foreground: #0a0a0a;
+  --sidebar-primary: #171717;
+  --sidebar-primary-foreground: #fafafa;
+  --sidebar-accent: #f0f0f0;
+  --sidebar-accent-foreground: #171717;
+  --sidebar-border: #e5e5e5;
+  --sidebar-ring: #a1a1a1;
+
+  --worktree-sidebar: #f5f5f5;
+  --worktree-sidebar-foreground: #0a0a0a;
+  --worktree-sidebar-accent: #eaeaea;
+  --worktree-sidebar-accent-foreground: #171717;
+  --worktree-sidebar-border: #e5e5e5;
+  --worktree-sidebar-section-divider: #d4d4d8;
+  --worktree-sidebar-ring: #a1a1a1;
+  --shell-frame: var(--worktree-sidebar);
+
+  --tab-bar: var(--worktree-sidebar);
+  --tab-active-base: var(--background);
+  --tab-contrast-mix: 10%;
+  --tab-active: #ffffff;
+  --tab-strip-divider: var(--worktree-sidebar-border);
+  --strip-border: color-mix(in srgb, var(--foreground) 8%, transparent);
+  --toolbar-field: color-mix(in srgb, black 5%, var(--worktree-sidebar));
+  --pill-hover-mix: 5%;
+  --pill-active-bg: var(--tab-active);
+
+  --chat-content-max-width: 46rem;
+  --chat-canvas: var(--background);
+  --chat-foreground: color-mix(in srgb, var(--foreground) 88%, var(--chat-canvas));
+  --chat-foreground-strong: color-mix(in srgb, var(--foreground) 98%, var(--chat-canvas));
+  --chat-hint: color-mix(in srgb, var(--foreground) 64%, var(--chat-canvas));
+  --chat-user-surface: color-mix(in srgb, var(--foreground) 4%, var(--chat-canvas));
+  --chat-user-border: color-mix(in srgb, var(--foreground) 7%, var(--chat-canvas));
+  --chat-composer-surface: var(--background);
+  --chat-composer-border: color-mix(in srgb, var(--foreground) 12%, var(--chat-canvas));
+  --chat-code-surface: color-mix(in srgb, var(--foreground) 3.5%, var(--chat-canvas));
+  --chat-code-header: color-mix(in srgb, var(--foreground) 5.5%, var(--chat-canvas));
+  --chat-code-border: color-mix(in srgb, var(--foreground) 8%, var(--chat-canvas));
+  --chat-inline-code-surface: color-mix(in srgb, var(--foreground) 5.5%, var(--chat-canvas));
+  --chat-inline-code-border-color: color-mix(in srgb, var(--foreground) 9%, var(--chat-canvas));
+  --question-card-border: color-mix(in srgb, var(--foreground) 14%, var(--chat-canvas));
+  --question-option-border: color-mix(in srgb, var(--foreground) 14%, var(--chat-canvas));
+
+  --status-success: #147638;
+  --status-success-background: color-mix(in srgb, var(--status-success) 10%, transparent);
+  --status-success-border: color-mix(in srgb, var(--status-success) 25%, transparent);
+  --status-warning: #ca8a04;
+  --status-warning-text: color-mix(in srgb, var(--status-warning) 72%, var(--foreground));
+  --status-warning-background: color-mix(in srgb, var(--status-warning) 10%, transparent);
+  --status-warning-border: color-mix(in srgb, var(--status-warning) 28%, transparent);
+  --status-info: #2563eb;
+  --agent-working: #eab308;
+  --agent-working-text: #b45309;
+  --agent-question: #ea580c;
+  --agent-question-text: #c2410c;
+  --unread: #3b82f6;
+
+  --callout-note: #0969da;
+  --callout-tip: #1a7f37;
+  --callout-important: #8250df;
+  --callout-warning: #9a6700;
+  --callout-caution: #cf222e;
+
+  --git-decoration-added: #1a7f37;
+  --git-decoration-modified: #9a6700;
+  --git-decoration-deleted: #cf222e;
+  --diff-added: var(--git-decoration-added);
+  --diff-removed: var(--git-decoration-deleted);
+  --diff-added-background: color-mix(in srgb, var(--diff-added) 11%, transparent);
+  --diff-added-gutter: color-mix(in srgb, var(--diff-added) 22%, transparent);
+  --diff-removed-background: color-mix(in srgb, var(--diff-removed) 10%, transparent);
+  --diff-removed-gutter: color-mix(in srgb, var(--diff-removed) 20%, transparent);
+
+  --terminal-bg: #121214;
+  --terminal-fg: #e6e6e8;
+  --terminal-muted: #8a8a92;
+
+  --syn-keyword: #cf222e;
+  --syn-string: #0a3069;
+  --syn-comment: #6e7781;
+  --syn-number: #0550ae;
+  --syn-type: #953800;
+  --syn-func: #8250df;
+  --syn-attr: #116329;
+
+  --shadow-floating: 0 12px 32px rgb(0 0 0 / 0.14), 0 2px 8px rgb(0 0 0 / 0.08);
+  --split-divider: #9ca3af;
+}
+
+.dark {
+  color-scheme: dark;
+  --background: #0a0a0a;
+  --editor-surface: #1e1e1e;
+  --foreground: #f0f0f0;
+  --card: #171717;
+  --card-foreground: #f0f0f0;
+  --popover: #171717;
+  --popover-foreground: #f0f0f0;
+  --panel-surface: rgb(31 31 35);
+  --floating-surface: rgba(23, 23, 23, 0.94);
+  --dialog-surface: rgba(23, 23, 23, 0.97);
+
+  --primary: #e5e5e5;
+  --primary-foreground: #171717;
+  --secondary: #262626;
+  --secondary-foreground: #f0f0f0;
+  --muted: #262626;
+  --muted-foreground: #acacac;
+  --accent: #404040;
+  --accent-foreground: #f0f0f0;
+  --destructive: #ff6568;
+  --destructive-foreground: #450a0a;
+  --border: rgb(255 255 255 / 0.08);
+  --input: rgb(255 255 255 / 0.15);
+  --ring: #737373;
+
+  --floating-border-default: rgb(255 255 255 / 0.14);
+  --panel-border-default: rgb(255 255 255 / 0.2);
+  --menu-border-default: rgb(255 255 255 / 0.1);
+  --menu-separator-default: rgb(255 255 255 / 0.1);
+
+  --sidebar: #171717;
+  --sidebar-foreground: #f0f0f0;
+  --sidebar-primary: #e5e5e5;
+  --sidebar-primary-foreground: #171717;
+  --sidebar-accent: #262626;
+  --sidebar-accent-foreground: #f0f0f0;
+  --sidebar-border: rgb(255 255 255 / 0.08);
+  --sidebar-ring: #525252;
+
+  /* Orca signature lifted worktree sidebar and outer shell frame in dark mode */
+  --worktree-sidebar: #2a2a2a;
+  --worktree-sidebar-foreground: #f0f0f0;
+  --worktree-sidebar-accent: #353535;
+  --worktree-sidebar-accent-foreground: #f0f0f0;
+  --worktree-sidebar-border: rgb(255 255 255 / 0.08);
+  --worktree-sidebar-section-divider: rgb(255 255 255 / 0.14);
+  --worktree-sidebar-ring: #737373;
+  --shell-frame: var(--worktree-sidebar);
+
+  --tab-bar: #1a1a1a;
+  --tab-active-base: var(--background);
+  --tab-contrast-mix: 18%;
+  --tab-active: color-mix(in srgb, var(--foreground) 11%, var(--background));
+  --tab-strip-divider: rgb(255 255 255 / 0.14);
+  --strip-border: color-mix(in srgb, var(--foreground) 7%, transparent);
+  --toolbar-field: #262626;
+  --pill-hover-mix: 6%;
+  --pill-active-bg: var(--tab-active);
+
+  --chat-canvas: color-mix(in srgb, var(--foreground) 5%, var(--background));
+  --chat-foreground: color-mix(in srgb, var(--foreground) 90%, var(--chat-canvas));
+  --chat-foreground-strong: color-mix(in srgb, var(--foreground) 98%, var(--chat-canvas));
+  --chat-hint: color-mix(in srgb, var(--foreground) 64%, var(--chat-canvas));
+  --chat-user-surface: color-mix(in srgb, var(--foreground) 7%, var(--chat-canvas));
+  --chat-user-border: color-mix(in srgb, var(--foreground) 7%, var(--chat-canvas));
+  --chat-composer-surface: color-mix(in srgb, var(--foreground) 4%, var(--chat-canvas));
+  --chat-composer-border: color-mix(in srgb, var(--foreground) 10%, var(--chat-canvas));
+  --chat-code-surface: color-mix(in srgb, var(--foreground) 3.5%, var(--chat-canvas));
+  --chat-code-header: color-mix(in srgb, var(--foreground) 6.5%, var(--chat-canvas));
+  --chat-code-border: color-mix(in srgb, var(--foreground) 9%, var(--chat-canvas));
+  --chat-inline-code-surface: color-mix(in srgb, var(--foreground) 7%, var(--chat-canvas));
+  --chat-inline-code-border-color: color-mix(in srgb, var(--foreground) 10%, var(--chat-canvas));
+  --question-card-border: color-mix(in srgb, var(--foreground) 16%, var(--chat-canvas));
+  --question-option-border: color-mix(in srgb, var(--foreground) 12%, var(--chat-canvas));
+
+  --status-success: #86efac;
+  --status-success-background: color-mix(in srgb, var(--status-success) 11%, transparent);
+  --status-success-border: color-mix(in srgb, var(--status-success) 25%, transparent);
+  --status-warning: #eab308;
+  --status-warning-text: #fde047;
+  --status-warning-background: color-mix(in srgb, var(--status-warning) 12%, transparent);
+  --status-warning-border: color-mix(in srgb, var(--status-warning) 26%, transparent);
+  --status-info: #60a5fa;
+  --agent-working: #eab308;
+  --agent-working-text: #facc15;
+  --agent-question: #f97316;
+  --agent-question-text: #fdba74;
+  --unread: #60a5fa;
+
+  --callout-note: #4493f8;
+  --callout-tip: #3fb950;
+  --callout-important: #ab7df8;
+  --callout-warning: #d29922;
+  --callout-caution: #f85149;
+
+  --git-decoration-added: #81b88b;
+  --git-decoration-modified: #e2c08d;
+  --git-decoration-deleted: #c74e39;
+  --diff-added: var(--git-decoration-added);
+  --diff-removed: var(--git-decoration-deleted);
+  --diff-added-background: color-mix(in srgb, var(--diff-added) 16%, transparent);
+  --diff-added-gutter: color-mix(in srgb, var(--diff-added) 30%, transparent);
+  --diff-removed-background: color-mix(in srgb, var(--diff-removed) 18%, transparent);
+  --diff-removed-gutter: color-mix(in srgb, var(--diff-removed) 32%, transparent);
+
+  --terminal-bg: #121212;
+  --terminal-fg: #e8e8ea;
+  --terminal-muted: #8a8a92;
+
+  --syn-keyword: #ff7b72;
+  --syn-string: #a5d6ff;
+  --syn-comment: #8b949e;
+  --syn-number: #79c0ff;
+  --syn-type: #ffa657;
+  --syn-func: #d2a8ff;
+  --syn-attr: #7ee787;
+
+  --shadow-floating: 0 18px 48px -8px rgb(0 0 0 / 0.72), 0 4px 14px rgb(0 0 0 / 0.4), inset 0 1px 0 rgb(255 255 255 / 0.06);
+  --split-divider: #71717a;
+}

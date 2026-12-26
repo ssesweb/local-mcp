@@ -1,0 +1,18 @@
+{
+  "name": "@localmcp/unified-ui",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Single-codebase unified Desktop, Web, and Mobile UI for LocalMCP adapted from stablyai/orca (MIT License).",
+  "scripts": {
+    "dev": "vite --port 24987",
+    "build": "vite build",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.mjs",
+    "preview:live": "node scripts/preview-live.mjs"
+  },
+  "devDependencies": {
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0"
+  }
+}

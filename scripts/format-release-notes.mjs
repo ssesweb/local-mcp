@@ -353,8 +353,8 @@ function classifyPreviewDomain(scope = "", text = "", type = "") {
     return "platform";
   }
   if (
-    /^(?:ui|ux|style|css|layout|theme|i18n|mobile|mobile-rn|client-core)$/.test(s) ||
-    /\b(?:ui|ux|css|markdown|lightbox|indexeddb|service worker|sw\.js|pull-to-refresh|swipe|drag|toast|modal|drawer|tab|icon|font|browser-pane|right-pane|viewport)\b|界面|交互|拖拽|聚光|横滑|手势|列表|卡片|滚动|动效|灯箱|图标|字体|布局|弹窗|抽屉|置顶|浏览器标签|刷新|底色|复选框|截断|行高|跳变|右栏|缓存/.test(t)
+    /^(?:ui|ux|style|css|layout|theme|i18n|mobile|mobile-rn|client-core|unified-ui)$/.test(s) ||
+    /\b(?:ui|ux|css|markdown|lightbox|indexeddb|service worker|sw\.js|pull-to-refresh|swipe|drag|toast|modal|drawer|tab|icon|font|browser-pane|right-pane|viewport|unified-ui)\b|界面|交互|拖拽|聚光|横滑|手势|列表|卡片|滚动|动效|灯箱|图标|字体|布局|弹窗|抽屉|置顶|浏览器标签|刷新|底色|复选框|截断|行高|跳变|右栏|缓存/.test(t)
   ) {
     return "ui";
   }
@@ -380,14 +380,15 @@ function detectUpgradeFlags({ changedFiles = [], androidChanged = null, hotDelta
               f.startsWith("android/") ||
               f.startsWith("mobile/") ||
               f.startsWith("mobile-rn/") ||
-              f.startsWith("packages/client-core/")
+              f.startsWith("packages/client-core/") ||
+              f.startsWith("packages/unified-ui/")
           )
         : (Array.isArray(commits) ? commits : []).some((c) => {
             const scope = typeof c === "string" ? "" : String(c?.scope || "");
             const subj = typeof c === "string" ? c : String(c?.subject || "");
             return (
-              /^(?:android|apk|mobile|mobile-rn|client-core)$/i.test(scope) ||
-              /\b(?:android|apk|flutter|mobile-rn|react\s*native|client-core|MainActivity\.kt|AppUpdater\.kt|LmcpNativeModule\.kt|LmcpWorkspaceHost\.kt)\b/i.test(subj)
+              /^(?:android|apk|mobile|mobile-rn|client-core|unified-ui)$/i.test(scope) ||
+              /\b(?:android|apk|flutter|mobile-rn|react\s*native|client-core|unified-ui|MainActivity\.kt|AppUpdater\.kt|LmcpNativeModule\.kt|LmcpWorkspaceHost\.kt)\b/i.test(subj)
             );
           });
   let resolvedHot = false;
@@ -400,6 +401,7 @@ function detectUpgradeFlags({ changedFiles = [], androidChanged = null, hotDelta
         f.startsWith("mobile/") ||
         f.startsWith("mobile-rn/") ||
         f.startsWith("packages/client-core/") ||
+        f.startsWith("packages/unified-ui/") ||
         f === "desktop/main.cjs" ||
         f.startsWith("desktop/build/") ||
         f === "package.json" ||

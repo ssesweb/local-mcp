@@ -56,16 +56,35 @@ object EndpointPolicy {
         return false
     }
 
+    private data class ParsedUriParts(val scheme: String, val host: String, val port: Int)
+
+    private fun parseUriParts(clean: String): ParsedUriParts? {
+        try {
+            val uri = Uri.parse(clean)
+            if (uri != null) {
+                val scheme = uri.scheme?.lowercase(Locale.US) ?: return null
+                val host = uri.host?.trim()?.lowercase(Locale.US).orEmpty()
+                return ParsedUriParts(scheme, host, uri.port)
+            }
+        } catch (_: Exception) {
+        }
+        return try {
+            val jUri = java.net.URI(clean)
+            val scheme = jUri.scheme?.lowercase(Locale.US) ?: return null
+            val host = jUri.host?.trim()?.lowercase(Locale.US).orEmpty()
+            ParsedUriParts(scheme, host, jUri.port)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun isAllowedNetworkUrl(rawUrl: String?): Boolean {
         val clean = rawUrl?.trim() ?: return false
         if (clean.isEmpty()) return false
-        val uri = try {
-            Uri.parse(clean)
-        } catch (_: Exception) {
-            return false
-        }
-        val scheme = uri.scheme?.lowercase(Locale.US) ?: return false
-        val host = uri.host ?: return false
+        val parts = parseUriParts(clean) ?: return false
+        val scheme = parts.scheme
+        val host = parts.host
+        if (host.isEmpty() && scheme != "data" && scheme != "blob" && scheme != "about") return false
         return when (scheme) {
             "https", "wss" -> true
             "http", "ws" -> isPrivateOrLoopbackHost(host)
@@ -77,18 +96,14 @@ object EndpointPolicy {
     fun normalizeOrigin(rawUrl: String?): String? {
         val clean = rawUrl?.trim() ?: return null
         if (clean.isEmpty()) return null
-        val uri = try {
-            Uri.parse(clean)
-        } catch (_: Exception) {
-            return null
-        }
-        val scheme = uri.scheme?.lowercase(Locale.US) ?: return null
-        val rawHost = uri.host?.trim()?.lowercase(Locale.US) ?: return null
+        val parts = parseUriParts(clean) ?: return null
+        val scheme = parts.scheme
+        val rawHost = parts.host
         if (rawHost.isEmpty()) return null
         if (scheme == "http" && !isPrivateOrLoopbackHost(rawHost)) return null
         if (scheme != "http" && scheme != "https") return null
         val host = if (rawHost.contains(':') && !rawHost.startsWith("[")) "[$rawHost]" else rawHost
-        val port = uri.port
+        val port = parts.port
         val defaultPort = if (scheme == "https") 443 else 80
         val portSuffix = if (port > 0 && port != defaultPort) ":$port" else ""
         return "$scheme://$host$portSuffix"

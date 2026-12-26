@@ -1,0 +1,558 @@
+/*
+ * Adapted from stablyai/orca (src/renderer/src/assets/main.css and native-chat-markdown.css).
+ * Copyright (c) 2026 Lovecast Inc. - MIT License.
+ * See root THIRD_PARTY_NOTICES.md for the full license text.
+ */
+
+@import "tailwindcss";
+@import "./orca-tokens.css";
+
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-panel-surface: var(--panel-surface);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-worktree-sidebar: var(--worktree-sidebar);
+  --color-worktree-sidebar-foreground: var(--worktree-sidebar-foreground);
+  --color-worktree-sidebar-accent: var(--worktree-sidebar-accent);
+  --color-worktree-sidebar-border: var(--worktree-sidebar-border);
+  --color-shell-frame: var(--shell-frame);
+  --color-chat-canvas: var(--chat-canvas);
+  --color-chat-user-surface: var(--chat-user-surface);
+  --color-chat-user-border: var(--chat-user-border);
+  --color-chat-composer-surface: var(--chat-composer-surface);
+  --color-chat-composer-border: var(--chat-composer-border);
+  --color-chat-code-surface: var(--chat-code-surface);
+  --color-chat-code-header: var(--chat-code-header);
+  --color-chat-code-border: var(--chat-code-border);
+  --color-status-success: var(--status-success);
+  --color-status-warning: var(--status-warning);
+  --color-status-info: var(--status-info);
+  --color-callout-note: var(--callout-note);
+  --font-sans: var(--app-font-family);
+  --font-mono: var(--font-mono);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  border-color: var(--border);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  overscroll-behavior: none;
+  background: var(--shell-frame);
+  color: var(--foreground);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  letter-spacing: 0.01em;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+button,
+input,
+textarea,
+select {
+  font-family: inherit;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Signature Orca Shell Frame + Floating Rounded Workspace Card */
+.app-shell-frame {
+  display: flex;
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+  background: var(--shell-frame);
+  color: var(--worktree-sidebar-foreground);
+}
+
+@media (min-width: 768px) {
+  .app-shell-frame {
+    padding-top: var(--shell-card-inset);
+    padding-right: var(--shell-card-inset);
+    padding-bottom: var(--shell-card-inset);
+  }
+}
+
+.orca-shell-card {
+  display: flex;
+  flex: 1 1 0%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--background);
+  color: var(--foreground);
+}
+
+@media (min-width: 768px) {
+  .orca-shell-card {
+    border-radius: var(--shell-card-radius);
+    border: 1px solid var(--sidebar-border);
+    box-shadow: 0 1px 2px rgb(0 0 0 / 0.08);
+  }
+}
+
+.orca-scrollbar {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--foreground) 26%, transparent) transparent;
+}
+
+.orca-scrollbar::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.orca-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.orca-scrollbar::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--foreground) 26%, transparent);
+  border-radius: 9999px;
+}
+
+.orca-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--foreground) 40%, transparent);
+}
+
+.orca-scroll-fade {
+  mask-image: linear-gradient(to bottom, black 0%, black calc(100% - 18px), transparent 100%);
+  -webkit-mask-image: linear-gradient(to bottom, black 0%, black calc(100% - 18px), transparent 100%);
+}
+
+.orca-sidebar-scrollbar {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--worktree-sidebar-foreground) 16%, transparent) transparent;
+}
+
+.orca-sidebar-scrollbar::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+.orca-sidebar-scrollbar::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--worktree-sidebar-foreground) 16%, transparent);
+  border-radius: 9999px;
+}
+
+.orca-resize-handle {
+  position: relative;
+  width: 6px;
+  flex: 0 0 6px;
+  cursor: col-resize;
+  touch-action: none;
+  z-index: 20;
+}
+
+.orca-resize-handle::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 2px;
+  width: 2px;
+  border-radius: 2px;
+  background: transparent;
+  transition: background-color 140ms ease;
+}
+
+.orca-resize-handle:hover::after,
+.orca-resize-handle[data-dragging="true"]::after {
+  background: color-mix(in srgb, var(--foreground) 28%, transparent);
+}
+
+.orca-row-resize-handle {
+  position: relative;
+  height: 7px;
+  flex: 0 0 7px;
+  cursor: row-resize;
+  touch-action: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.orca-row-resize-handle::after {
+  content: "";
+  width: 100%;
+  height: 1px;
+  background: var(--worktree-sidebar-section-divider);
+  transition: background-color 140ms ease, height 140ms ease;
+}
+
+.orca-row-resize-handle:hover::after,
+.orca-row-resize-handle[data-dragging="true"]::after {
+  height: 2px;
+  background: color-mix(in srgb, var(--worktree-sidebar-foreground) 35%, transparent);
+}
+
+.engine-brand-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  line-height: 0;
+}
+
+.engine-brand-icon svg {
+  display: block;
+}
+
+.engine-brand-icon.is-mono {
+  color: var(--foreground);
+}
+
+.bot-avatar-shell {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  position: relative;
+  border-radius: 9999px;
+}
+
+.bot-avatar-shell svg {
+  display: block;
+}
+
+/* Orca Settings View Shell */
+.settings-view-shell {
+  display: flex;
+  flex: 1 1 0%;
+  min-width: 0;
+  min-height: 0;
+  background: var(--shell-frame);
+}
+
+.settings-card-surface {
+  background: var(--background);
+  border: 1px solid var(--sidebar-border);
+  border-radius: var(--shell-card-radius);
+}
+
+/* Orca Editorial GFM Markdown */
+.orca-markdown {
+  font-size: 14px;
+  line-height: 1.62;
+  color: var(--chat-foreground);
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.orca-markdown > :first-child {
+  margin-top: 0;
+}
+
+.orca-markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.orca-markdown p {
+  margin: 0.55em 0;
+}
+
+.orca-markdown h1,
+.orca-markdown h2,
+.orca-markdown h3,
+.orca-markdown h4,
+.orca-markdown h5,
+.orca-markdown h6 {
+  color: var(--chat-foreground-strong);
+  font-weight: 600;
+  letter-spacing: -0.012em;
+  margin: 1.05em 0 0.42em;
+  line-height: 1.32;
+}
+
+.orca-markdown h1 { font-size: 1.32rem; }
+.orca-markdown h2 { font-size: 1.14rem; border-bottom: 1px solid var(--border); padding-bottom: 0.25rem; }
+.orca-markdown h3 { font-size: 1.02rem; }
+.orca-markdown h4 { font-size: 0.94rem; }
+
+.orca-markdown ul,
+.orca-markdown ol {
+  margin: 0.48em 0;
+  padding-left: 1.45em;
+}
+
+.orca-markdown ul { list-style: disc; }
+.orca-markdown ol { list-style: decimal; }
+.orca-markdown li { margin: 0.22em 0; }
+.orca-markdown li > input[type="checkbox"] {
+  margin-right: 0.45em;
+  accent-color: var(--primary);
+}
+
+.orca-markdown blockquote {
+  margin: 0.65em 0;
+  padding: 0.3em 0.85em;
+  border-left: 3px solid color-mix(in srgb, var(--foreground) 22%, transparent);
+  color: var(--muted-foreground);
+}
+
+.orca-markdown a {
+  color: var(--callout-note);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.orca-markdown hr {
+  border: 0;
+  border-top: 1px solid var(--border);
+  margin: 1em 0;
+}
+
+.orca-markdown code:not(pre code) {
+  font-family: var(--font-mono);
+  font-size: 0.86em;
+  padding: 0.1em 0.38em;
+  border-radius: 5px;
+  background: var(--chat-inline-code-surface);
+  border: 1px solid var(--chat-inline-code-border-color);
+  color: var(--chat-foreground-strong);
+}
+
+.orca-code-block {
+  margin: 0.7em 0;
+  border: 1px solid var(--chat-code-border);
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--chat-code-surface);
+}
+
+.orca-code-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.32rem 0.72rem;
+  background: var(--chat-code-header);
+  border-bottom: 1px solid var(--chat-code-border);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+
+.orca-code-pre {
+  margin: 0;
+  padding: 0.72rem 0.88rem;
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.54;
+  tab-size: 2;
+}
+
+.orca-table-wrap {
+  margin: 0.7em 0;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.orca-markdown table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.orca-markdown th,
+.orca-markdown td {
+  padding: 0.45rem 0.68rem;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  vertical-align: top;
+}
+
+.orca-markdown th {
+  font-weight: 600;
+  background: var(--muted);
+  color: var(--foreground);
+}
+
+.orca-markdown tr:last-child td {
+  border-bottom: 0;
+}
+
+/* GitHub Callouts */
+.orca-callout {
+  margin: 0.65em 0;
+  padding: 0.62rem 0.85rem;
+  border-radius: 8px;
+  border-left: 3px solid var(--callout-color, var(--callout-note));
+  background: color-mix(in srgb, var(--callout-color, var(--callout-note)) 9%, transparent);
+}
+
+.orca-callout-title {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--callout-color, var(--callout-note));
+  margin-bottom: 0.25rem;
+}
+
+/* Diff Syntax Coloring */
+.diff-line-add {
+  background: var(--diff-added-background);
+}
+.diff-gutter-add {
+  background: var(--diff-added-gutter);
+  color: var(--diff-added);
+}
+.diff-line-del {
+  background: var(--diff-removed-background);
+}
+.diff-gutter-del {
+  background: var(--diff-removed-gutter);
+  color: var(--diff-removed);
+}
+.diff-line-hunk {
+  background: color-mix(in srgb, var(--callout-note) 10%, transparent);
+  color: var(--callout-note);
+}
+
+/* Syntax Token Classes */
+.syn-keyword { color: var(--syn-keyword); }
+.syn-string { color: var(--syn-string); }
+.syn-comment { color: var(--syn-comment); font-style: italic; }
+.syn-number { color: var(--syn-number); }
+.syn-type { color: var(--syn-type); }
+.syn-func { color: var(--syn-func); }
+.syn-attr { color: var(--syn-attr); }
+
+/* Streaming Cursor & Status Animations */
+@keyframes orca-cursor-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.25; }
+}
+
+.orca-stream-cursor {
+  display: inline-block;
+  width: 6px;
+  height: 14px;
+  margin-left: 3px;
+  vertical-align: -2px;
+  border-radius: 1.5px;
+  background: var(--foreground);
+  animation: orca-cursor-pulse 950ms ease-in-out infinite;
+}
+
+@keyframes orca-sheet-up {
+  from { transform: translateY(100%); }
+  to { transform: translateY(0); }
+}
+
+.orca-sheet-animate {
+  animation: orca-sheet-up 210ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes orca-drawer-in {
+  from { transform: translateX(100%); }
+  to { transform: translateX(0); }
+}
+
+.orca-drawer-animate {
+  animation: orca-drawer-in 210ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes orca-fade-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.orca-popover-animate {
+  animation: orca-fade-in 140ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Mobile Touch Safety, Native Safe Area & Soft Keyboard Fold */
+:root {
+  --effective-safe-bottom: max(var(--safe-bottom, 0px), env(safe-area-inset-bottom, 0px));
+}
+
+html[data-native-ime-open="1"] {
+  --effective-safe-bottom: 0px;
+}
+
+.pb-safe {
+  padding-bottom: max(0.35rem, max(var(--safe-bottom, 0px), env(safe-area-inset-bottom, 0px)));
+}
+
+html[data-native-ime-open="1"] .pb-safe {
+  padding-bottom: 0px;
+}
+
+.pb-safe-tabs {
+  padding-bottom: max(var(--safe-bottom, 0px), env(safe-area-inset-bottom, 0px));
+}
+
+html[data-native-ime-open="1"] .pb-safe-tabs {
+  padding-bottom: 0px;
+}
+
+.pb-safe-composer {
+  padding-bottom: max(0.5rem, max(var(--safe-bottom, 0px), env(safe-area-inset-bottom, 0px)));
+}
+
+html[data-native-ime-open="1"] .pb-safe-composer {
+  padding-bottom: 0.375rem;
+}
+
+@media (max-width: 767px) {
+  .orca-touch-target {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .orca-shell-card {
+    border-radius: 0;
+    border: 0;
+  }
+}
+
+/* Live Preview Floating Surface Shadow */
+.orca-floating {
+  box-shadow: var(--shadow-floating);
+}
+
+/* Orca QR Vector Card */
+.orca-qr-frame svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}

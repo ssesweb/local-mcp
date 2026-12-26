@@ -1,0 +1,30 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "jsx": "react-jsx",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "allowJs": true,
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "noUnusedLocals": false,
+    "noUnusedParameters": false,
+    "typeRoots": ["./node_modules/@types", "../../node_modules/@types"],
+    "baseUrl": ".",
+    "paths": {
+      "@/*": ["./src/*"],
+      "@localmcp/client-core": ["../client-core/dist/index.d.ts"],
+      "@localmcp/client-core/i18n": ["../client-core/dist/i18n/runtime.d.ts"],
+      "@localmcp/client-core/home-list": ["../client-core/dist/orchestration/home-list.d.ts"],
+      "@localmcp/client-core/chat-chrome": ["../client-core/dist/contracts/chat-chrome.d.ts"],
+      "@localmcp/client-core/transport": ["../client-core/dist/runtime/transport.d.ts"],
+      "@localmcp/client-core/theme": ["../client-core/dist/theme/tokens.d.ts"],
+      "@localmcp/client-core/migration": ["../client-core/dist/migration/device-store-migration.d.ts"]
+    }
+  },
+  "include": ["src/**/*.ts", "src/**/*.tsx", "src/**/*.d.ts"]
+}
