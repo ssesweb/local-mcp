@@ -8281,6 +8281,33 @@ export default function App() {
                           onCheckedChange={(checked) => updateSetting({ allowLanAccess: checked })}
                         />
                       </div>
+                      <div
+                        className="flex h-12 items-center justify-between gap-3"
+                        title={dCopy.settings.relaxToolAnnotationsHint}
+                      >
+                        <div className="flex min-w-0 items-baseline gap-2">
+                          <span className="shrink-0 text-[14px] text-foreground">
+                            {dCopy.settings.relaxToolAnnotationsLabel}
+                          </span>
+                          <span className="hidden truncate text-[13px] text-muted-foreground min-[900px]:inline">
+                            {dCopy.settings.relaxToolAnnotationsHint}
+                          </span>
+                        </div>
+                        <Switch
+                          data-relax-tool-annotations-switch="true"
+                          checked={Boolean(state.settings.relaxToolAnnotations)}
+                          onCheckedChange={async (checked) => {
+                            const ok = await updateSetting({ relaxToolAnnotations: checked });
+                            if (ok) {
+                              pushToast(
+                                checked
+                                  ? dCopy.settings.relaxToolAnnotationsOnToast
+                                  : dCopy.settings.relaxToolAnnotationsOffToast
+                              );
+                            }
+                          }}
+                        />
+                      </div>
                       <div className="flex h-12 items-center justify-between gap-3">
                         <span className="text-[14px] text-foreground">{dCopy.settings.tunnelProxyModeLabel}</span>
                         <div className="inline-grid h-8 w-[262px] shrink-0 grid-cols-3 items-center rounded-[2px] border border-border bg-muted/40 p-0.5">

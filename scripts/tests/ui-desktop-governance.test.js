@@ -3589,6 +3589,72 @@ test("relaxed annotations are opt-in and owner-only", async t => {
   assert.equal({ ...annotationDefaults, ...baseline.registry.descriptorsFor({ kind: "secret-key" }).find((tool) => tool.name === "write_file").annotations }.destructiveHint, true);
 });
 
+test("Desktop RuntimeManager persists relaxToolAnnotations, writes session env, and hot-reloads active backend", async t => {
+  const dataDir = await temporary(t);
+  const prevEnv = process.env.LOCALMCP_RELAX_TOOL_ANNOTATIONS;
+  delete process.env.LOCALMCP_RELAX_TOOL_ANNOTATIONS;
+  t.after(() => {
+    if (prevEnv === undefined) delete process.env.LOCALMCP_RELAX_TOOL_ANNOTATIONS;
+    else process.env.LOCALMCP_RELAX_TOOL_ANNOTATIONS = prevEnv;
+  });
+
+  // 1. Default off, persisted through writeSessionEnvFile and live hot-reload into createRuntimeConfig
+  const manager = new RuntimeManager(root, { dataDir });
+  t.after(() => manager.dispose());
+  assert.equal(manager.settings.relaxToolAnnotations, false);
+  assert.equal(manager.getSnapshot().settings.relaxToolAnnotations, false);
+
+  manager.writeSessionEnvFile(18787, "secret-12345678");
+  const envBefore = await readFile(manager.sessionEnvPath, "utf8");
+  assert.match(envBefore, /^LOCALMCP_RELAX_TOOL_ANNOTATIONS=0$/m);
+
+  const liveConfig = createRuntimeConfig({
+    cwd: dataDir,
+    env: { DOTENV_CONFIG_PATH: manager.sessionEnvPath },
+  });
+  assert.equal(liveConfig.state.relaxToolAnnotations, false);
+
+  let reloadTriggered = 0;
+  manager.phase = "connected";
+  manager.sessionPort = 18787;
+  manager.sessionSecret = "secret-12345678";
+  manager._triggerActiveBackendReload = async () => {
+    reloadTriggered += 1;
+    manager.writeSessionEnvFile(18787, "secret-12345678");
+    return true;
+  };
+
+  manager.saveSettings({ relaxToolAnnotations: true });
+  await manager.waitForPendingReload();
+  assert.equal(reloadTriggered, 1, "toggling relaxToolAnnotations must trigger active backend reload");
+  assert.equal(manager.settings.relaxToolAnnotations, true);
+  assert.equal(manager.getSnapshot().settings.relaxToolAnnotations, true);
+
+  const envAfterOn = await readFile(manager.sessionEnvPath, "utf8");
+  assert.match(envAfterOn, /^LOCALMCP_RELAX_TOOL_ANNOTATIONS=1$/m);
+  assert.equal(liveConfig.reload({ force: true }), true);
+  assert.equal(liveConfig.state.relaxToolAnnotations, true);
+
+  // 2. Persists across fresh RuntimeManager restart
+  const restarted = new RuntimeManager(root, { dataDir });
+  t.after(() => restarted.dispose());
+  assert.equal(restarted.settings.relaxToolAnnotations, true);
+  assert.equal(restarted.getSnapshot().settings.relaxToolAnnotations, true);
+
+  // 3. Explicit false overrides inherited env seed across restart
+  process.env.LOCALMCP_RELAX_TOOL_ANNOTATIONS = "true";
+  restarted.saveSettings({ relaxToolAnnotations: false });
+  const afterExplicitOff = new RuntimeManager(root, { dataDir });
+  t.after(() => afterExplicitOff.dispose());
+  assert.equal(afterExplicitOff.settings.relaxToolAnnotations, false);
+
+  // 4. Fresh dataDir without saved setting seeds from process.env / .env
+  const seededDir = await temporary(t);
+  const seededManager = new RuntimeManager(root, { dataDir: seededDir });
+  t.after(() => seededManager.dispose());
+  assert.equal(seededManager.settings.relaxToolAnnotations, true);
+});
+
 test("buildServerInstructions skill catalog enforces global dedup, 60-char truncation, 100-item cap, and 8000-char budget", async t => {
   const {
     MAX_INSTRUCTIONS_SKILLS,
