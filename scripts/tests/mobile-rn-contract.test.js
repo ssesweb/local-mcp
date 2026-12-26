@@ -257,6 +257,10 @@ test("Phase 3 RN CI workflow and preview-release.yml preserve OTA signing, sidec
   assert.match(rnWf, /:app:verifyReleaseSigningConfig/);
   assert.match(rnWf, /:app:assembleRelease -PreactNativeArchitectures=arm64-v8a/);
   assert.match(rnWf, /100 \* 1024 \* 1024/);
+  assert.equal(rnWf.includes('printf \'%s\\n\' "${APK_ENTRIES}" | grep -q'), false);
+  assert.match(rnWf, /APK_ENTRIES_FILE="\$\{RUNNER_TEMP\}\/apk-entries\.txt"/);
+  assert.match(rnWf, /unzip -l "\$\{OUT_APK\}" > "\$\{APK_ENTRIES_FILE\}"/);
+  assert.match(rnWf, /grep -q "lib\/arm64-v8a\/\$\{SO\}\$" "\$\{APK_ENTRIES_FILE\}"/);
   assert.match(rnWf, /liblocalmcp-node\.so libtsfunnel\.so libcloudflared\.so libfrpc\.so/);
   assert.match(rnWf, /assets\/index\.android\.bundle/);
   assert.match(rnWf, /assets\/workspace\/workspace-drawer\.html/);

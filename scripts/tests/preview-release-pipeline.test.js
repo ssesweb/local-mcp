@@ -270,6 +270,11 @@ test("preview-release.yml & release.yml cover all 4 platforms, lock npm --tag pr
   assert.match(previewWf, /gradle testReleaseUnitTest assembleRelease --no-daemon --build-cache --stacktrace/);
   assert.match(previewWf, /android\/app\/build\/outputs\/apk\/release\/app-release\.apk/);
   assert.match(previewWf, /80 \* 1024 \* 1024/);
+  assert.equal(previewWf.includes('printf \'%s\\n\' "${APK_ENTRIES}" | grep -q'), false);
+  assert.match(previewWf, /APK_ENTRIES_FILE="\$\{RUNNER_TEMP\}\/apk-entries\.txt"/);
+  assert.match(previewWf, /unzip -l "\$\{OUT_APK\}" > "\$\{APK_ENTRIES_FILE\}"/);
+  assert.match(previewWf, /grep -q "lib\/x86_64\/" "\$\{APK_ENTRIES_FILE\}"/);
+  assert.match(previewWf, /grep -q "lib\/arm64-v8a\/\$\{SO\}\$" "\$\{APK_ENTRIES_FILE\}"/);
   assert.match(previewWf, /liblocalmcp-node\.so libtsfunnel\.so libcloudflared\.so libfrpc\.so/);
   assert.match(previewWf, /lib\/x86_64\//);
   assert.match(previewWf, /assets\/web\/index\.html/);

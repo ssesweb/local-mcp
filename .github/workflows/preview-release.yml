@@ -504,19 +504,21 @@ jobs:
             exit 1
           fi
 
-          APK_ENTRIES=$(unzip -l "${OUT_APK}")
-          if printf '%s\n' "${APK_ENTRIES}" | grep -q "lib/x86_64/"; then
+          APK_ENTRIES_FILE="${RUNNER_TEMP}/apk-entries.txt"
+          trap 'rm -f "${APK_ENTRIES_FILE}"' EXIT
+          unzip -l "${OUT_APK}" > "${APK_ENTRIES_FILE}"
+          if grep -q "lib/x86_64/" "${APK_ENTRIES_FILE}"; then
             echo "Unexpected x86_64 native library bundled in release APK (must be arm64-v8a only)" >&2
             exit 1
           fi
           for SO in liblocalmcp-node.so libtsfunnel.so libcloudflared.so libfrpc.so; do
-            if ! printf '%s\n' "${APK_ENTRIES}" | grep -q "lib/arm64-v8a/${SO}$"; then
+            if ! grep -q "lib/arm64-v8a/${SO}$" "${APK_ENTRIES_FILE}"; then
               echo "Missing required arm64-v8a Go sidecar inside APK: lib/arm64-v8a/${SO}" >&2
               exit 1
             fi
           done
           for ASSET in assets/web/index.html assets/web/connect.html assets/web/assets/theme-init.js assets/web/assets/icon.svg; do
-            if ! printf '%s\n' "${APK_ENTRIES}" | grep -q "${ASSET}$"; then
+            if ! grep -q "${ASSET}$" "${APK_ENTRIES_FILE}"; then
               echo "Missing required unified-ui web asset inside APK: ${ASSET}" >&2
               exit 1
             fi
