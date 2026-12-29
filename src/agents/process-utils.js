@@ -1,5 +1,6 @@
 import { execFile, spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -7,6 +8,19 @@ import { buildSilentCliEnv, childEnvironment } from "../core/config.js";
 
 const execFileAsync = promisify(execFile);
 const PLATFORM = os.platform();
+
+const WIN_CODEX_NATIVE_TARGET_BY_ARCH = Object.freeze({
+  x64: Object.freeze({
+    targetTriple: "x86_64-pc-windows-msvc",
+    platformPackage: "@openai/codex-win32-x64",
+    packageLeaf: "codex-win32-x64",
+  }),
+  arm64: Object.freeze({
+    targetTriple: "aarch64-pc-windows-msvc",
+    platformPackage: "@openai/codex-win32-arm64",
+    packageLeaf: "codex-win32-arm64",
+  }),
+});
 
 const KNOWN_NPM_CLI_PACKAGES = {
   codex: "@openai/codex",
@@ -119,12 +133,98 @@ function resolveNodeEntryFromNpmCmdShim(cmdPath, binName) {
   // Fallback: inspect standard npm .cmd wrapper ("%dp0%\node_modules\...\entry.js")
   try {
     const raw = readFileSync(cmdPath, "utf8");
-    const match = raw.match(/%dp0%\\([^"\r\n]+\.(?:mjs|cjs|js))"?/i);
+    const match = raw.match(/(?:%dp0%|%~dp0)[\\/]([^"\r\n]+\.(?:mjs|cjs|js))"?/i);
     if (match?.[1]) {
-      const candidate = path.resolve(binDir, match[1]);
+      const candidate = path.resolve(binDir, match[1].replace(/[\\/]+/g, path.sep));
       if (existsSync(candidate)) return candidate;
     }
   } catch {}
+  return "";
+}
+
+function findNpmCodexPackageRoot(entryPath, existsSyncFn = existsSync) {
+  let dir = path.dirname(entryPath);
+  for (let depth = 0; depth < 3; depth += 1) {
+    const pkgJsonPath = path.join(dir, "package.json");
+    if (existsSyncFn(pkgJsonPath)) {
+      try {
+        const pkg = JSON.parse(readFileSync(pkgJsonPath, "utf8"));
+        if (pkg?.name === "@openai/codex") return dir;
+      } catch {}
+      break;
+    }
+    const parent = path.dirname(dir);
+    if (!parent || parent === dir) break;
+    dir = parent;
+  }
+  return "";
+}
+
+function resolveNativeCodexBinFromNpmEntry(
+  entryPath,
+  { platform = PLATFORM, arch = process.arch, existsSyncFn = existsSync } = {}
+) {
+  if (platform !== "win32") return "";
+  const target = WIN_CODEX_NATIVE_TARGET_BY_ARCH[String(arch || "").toLowerCase()];
+  if (!target) return "";
+  const cleanEntry = String(entryPath || "").trim();
+  if (!cleanEntry || !/\.(?:cjs|mjs|js)$/i.test(cleanEntry)) return "";
+  const pkgRoot = findNpmCodexPackageRoot(cleanEntry, existsSyncFn);
+  if (!pkgRoot) return "";
+
+  const roots = [pkgRoot];
+  try {
+    const realRoot = realpathSync(pkgRoot);
+    if (realRoot && !roots.includes(realRoot)) roots.push(realRoot);
+  } catch {}
+
+  const vendorRoots = [];
+  const pushVendor = (dir) => {
+    if (dir && !vendorRoots.includes(dir)) vendorRoots.push(dir);
+  };
+  for (const root of roots) {
+    try {
+      const req = createRequire(path.join(root, "package.json"));
+      const platformPkgJson = req.resolve(`${target.platformPackage}/package.json`);
+      pushVendor(path.join(path.dirname(platformPkgJson), "vendor"));
+    } catch {}
+    pushVendor(path.join(root, "node_modules", "@openai", target.packageLeaf, "vendor"));
+    pushVendor(path.join(path.dirname(root), target.packageLeaf, "vendor"));
+    pushVendor(path.join(root, "vendor"));
+  }
+
+  for (const vendorRoot of vendorRoots) {
+    for (const subDir of ["bin", "codex"]) {
+      const candidate = path.join(vendorRoot, target.targetTriple, subDir, "codex.exe");
+      if (existsSyncFn(candidate)) return candidate;
+    }
+  }
+  return "";
+}
+
+/**
+ * On Windows, resolve an npm-installed `@openai/codex` wrapper (`codex.cmd`/`.bat` or
+ * `bin/codex.js`) directly to its bundled native `codex.exe` so callers bypass `codex.js`
+ * (which spawns `codex.exe` without `windowsHide: true`, causing blank conhost windows).
+ */
+export function resolveNpmCodexNativeBin(
+  binPath,
+  { platform = PLATFORM, arch = process.arch, existsSyncFn = existsSync } = {}
+) {
+  if (platform !== "win32") return "";
+  const clean = String(binPath || "").trim();
+  if (!clean) return "";
+  if (/\.(?:cjs|mjs|js)$/i.test(clean)) {
+    return resolveNativeCodexBinFromNpmEntry(clean, { platform, arch, existsSyncFn });
+  }
+  if (/\.(cmd|bat)$/i.test(clean)) {
+    const pathApi = path.win32;
+    const name = pathApi.basename(clean, pathApi.extname(clean)).toLowerCase();
+    if (name !== "codex") return "";
+    const nodeEntry = resolveNodeEntryFromNpmCmdShim(clean, name);
+    if (!nodeEntry) return "";
+    return resolveNativeCodexBinFromNpmEntry(nodeEntry, { platform, arch, existsSyncFn });
+  }
   return "";
 }
 
@@ -168,9 +268,13 @@ export function resolveCliInvocation(
   bin,
   args = [],
   baseEnv = childEnvironment(),
-  { platform = PLATFORM } = {}
+  { platform = PLATFORM, arch = process.arch } = {}
 ) {
   const env = { ...buildSilentCliEnv(baseEnv), FORCE_COLOR: "0" };
+  const nativeCodexBin = resolveNpmCodexNativeBin(bin, { platform, arch });
+  if (nativeCodexBin) {
+    return { bin: nativeCodexBin, args: [...args], env };
+  }
   const needsElectronNode = shouldInjectElectronRunAsNode();
   const nodeExec = needsElectronNode ? resolveElectronNodeExecPath() : process.execPath;
   const electronNodeEnv = needsElectronNode ? { ...env, ELECTRON_RUN_AS_NODE: "1" } : env;

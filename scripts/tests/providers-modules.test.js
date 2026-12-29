@@ -77,7 +77,12 @@ import {
   supportsZCodeAppServer,
   syncZCodeTasksIndex,
 } from "../../src/agents/providers/zcode.js";
-import { resolveElectronNodeExecPath, shouldInjectElectronRunAsNode } from "../../src/agents/process-utils.js";
+import {
+  resolveCliInvocation,
+  resolveElectronNodeExecPath,
+  resolveNpmCodexNativeBin,
+  shouldInjectElectronRunAsNode,
+} from "../../src/agents/process-utils.js";
 import { createAgentHub } from "../../src/agents/hub.js";
 import { scanZCodeSessions } from "../../src/ui/sessions/zcode.js";
 import {
@@ -4233,4 +4238,213 @@ test("matchDesktopWindow recognizes Windows WorkBuddy-app process name", () => {
     { window_id: 101, pid: 22012, app_name: "WorkBuddy-app.exe", title: "WorkBuddy", bounds: { width: 1200, height: 800 }, is_on_screen: true },
   ]);
   assert.equal(matched?.pid, 22012);
+});
+
+test("Windows unwraps npm @openai/codex codex.cmd and bin/codex.js directly to native codex.exe to prevent blank conhost popups", async (t) => {
+  const { probeCodexBinVersion, pickNewestCodexBin } = await import("../../src/agents/providers/bin-resolve.js");
+  const root = await realpath(await makeTempDir(t));
+
+  // 1. Nested optionalDependency layout (@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe)
+  const npmBin = path.join(root, "npm-nested");
+  const codexPkgDir = path.join(npmBin, "node_modules", "@openai", "codex");
+  const codexJs = path.join(codexPkgDir, "bin", "codex.js");
+  const platformPkgDir = path.join(codexPkgDir, "node_modules", "@openai", "codex-win32-x64");
+  const nativeX64Exe = path.join(platformPkgDir, "vendor", "x86_64-pc-windows-msvc", "bin", "codex.exe");
+  await mkdir(path.dirname(codexJs), { recursive: true });
+  await mkdir(path.dirname(nativeX64Exe), { recursive: true });
+  await writeFile(
+    path.join(codexPkgDir, "package.json"),
+    JSON.stringify({ name: "@openai/codex", version: "0.177.3", bin: { codex: "bin/codex.js" } }),
+    "utf8"
+  );
+  await writeFile(codexJs, "// wrapper\n", "utf8");
+  await writeFile(
+    path.join(platformPkgDir, "package.json"),
+    JSON.stringify({ name: "@openai/codex-win32-x64", version: "0.177.3" }),
+    "utf8"
+  );
+  await writeFile(nativeX64Exe, "MZ", "utf8");
+  const codexCmd = path.join(npmBin, "codex.cmd");
+  await writeFile(codexCmd, '@ECHO off\r\n"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n', "utf8");
+
+  assert.equal(resolveNpmCodexNativeBin(codexCmd, { platform: "win32", arch: "x64" }), nativeX64Exe);
+  assert.equal(resolveNpmCodexNativeBin(codexJs, { platform: "win32", arch: "x64" }), nativeX64Exe);
+  // Non-Windows platforms and mismatched architectures fall back cleanly
+  assert.equal(resolveNpmCodexNativeBin(codexCmd, { platform: "darwin", arch: "x64" }), "");
+  assert.equal(resolveNpmCodexNativeBin(codexCmd, { platform: "linux", arch: "x64" }), "");
+  assert.equal(resolveNpmCodexNativeBin(codexCmd, { platform: "win32", arch: "arm64" }), "");
+
+  // resolveCliInvocation bypasses Node + codex.js and avoids injecting ELECTRON_RUN_AS_NODE on native codex.exe
+  const invFromCmd = resolveCliInvocation(codexCmd, ["app-server"], {}, { platform: "win32", arch: "x64" });
+  assert.equal(invFromCmd.bin, nativeX64Exe);
+  assert.deepEqual(invFromCmd.args, ["app-server"]);
+  assert.equal(invFromCmd.env.ELECTRON_RUN_AS_NODE, undefined);
+
+  const invFromJs = resolveCliInvocation(codexJs, ["exec", "--json"], {}, { platform: "win32", arch: "x64" });
+  assert.equal(invFromJs.bin, nativeX64Exe);
+  assert.deepEqual(invFromJs.args, ["exec", "--json"]);
+  assert.equal(invFromJs.env.ELECTRON_RUN_AS_NODE, undefined);
+
+  // probeCodexBinVersion probes native codex.exe instead of raw codex.cmd (preventing EINVAL on Node 24)
+  const probedTargets = [];
+  const probedVer = probeCodexBinVersion(codexCmd, {
+    platform: "win32",
+    arch: "x64",
+    execFileSyncFn: (target, args) => {
+      probedTargets.push({ target, args });
+      return "codex-cli 0.177.3\n";
+    },
+  });
+  assert.equal(probedTargets.length, 1);
+  assert.equal(probedTargets[0].target, nativeX64Exe);
+  assert.deepEqual(probedTargets[0].args, ["--version"]);
+  assert.deepEqual(probedVer, { major: 0, minor: 177, patch: 3, prerelease: [] });
+
+  // pickNewestCodexBin unwraps npm codex.cmd even when no bundled extraCandidates exist
+  const soloNpm = pickNewestCodexBin(
+    { path: codexCmd, onPath: true, source: "path" },
+    [],
+    { platform: "win32", arch: "x64" }
+  );
+  assert.deepEqual(soloNpm, { path: nativeX64Exe, onPath: true, source: "path" });
+
+  // pickNewestCodexBin compares real npm codex.exe version vs older/newer Desktop codex.exe
+  const olderDesktopExe = path.join(root, "desktop-old", "codex.exe");
+  const newerDesktopExe = path.join(root, "desktop-new", "codex.exe");
+  await mkdir(path.dirname(olderDesktopExe), { recursive: true });
+  await mkdir(path.dirname(newerDesktopExe), { recursive: true });
+  await writeFile(olderDesktopExe, "MZ", "utf8");
+  await writeFile(newerDesktopExe, "MZ", "utf8");
+
+  const keptNewerNpm = pickNewestCodexBin(
+    { path: codexCmd, onPath: true, source: "path" },
+    [olderDesktopExe],
+    {
+      platform: "win32",
+      arch: "x64",
+      execFileSyncFn: (target) => (target === nativeX64Exe ? "codex-cli 0.177.3\n" : "codex-cli 0.177.1\n"),
+    }
+  );
+  assert.deepEqual(keptNewerNpm, { path: nativeX64Exe, onPath: true, source: "path" });
+
+  const upgradedToDesktop = pickNewestCodexBin(
+    { path: codexCmd, onPath: true, source: "path" },
+    [newerDesktopExe],
+    {
+      platform: "win32",
+      arch: "x64",
+      execFileSyncFn: (target) => (target === nativeX64Exe ? "codex-cli 0.177.3\n" : "codex-cli 0.180.0\n"),
+    }
+  );
+  assert.equal(upgradedToDesktop.path, newerDesktopExe);
+  assert.equal(upgradedToDesktop.source, "host_bundled_newer");
+
+  // createCodexAdapter().probe() exposes unwrapped native codex.exe while preserving onPath=true
+  const isolatedHome = path.join(root, "home");
+  await mkdir(isolatedHome, { recursive: true });
+  const adapter = createCodexAdapter({
+    homeDir: isolatedHome,
+    env: { PATH: npmBin, Path: npmBin, LOCALAPPDATA: path.join(root, "Local"), ProgramFiles: path.join(root, "PF") },
+    platform: "win32",
+    arch: "x64",
+  });
+  const adapterProbe = adapter.probe();
+  assert.equal(adapterProbe.executable, nativeX64Exe);
+  assert.equal(adapterProbe.cliInstalled, true);
+  assert.match(String(adapterProbe.nextStep || ""), /codex login/);
+
+  // createJsonlRpcProcess (used by engine-quota.js & codex-rpc.js) invokes native codex.exe directly on win32
+  if (process.platform === "win32" && (process.arch === "x64" || process.arch === "arm64")) {
+    const { EventEmitter } = await import("node:events");
+    const { PassThrough } = await import("node:stream");
+    const { createJsonlRpcProcess } = await import("../../src/agents/providers/jsonl-rpc.js");
+    const archKey = process.arch;
+    const archTriple = archKey === "arm64" ? "aarch64-pc-windows-msvc" : "x86_64-pc-windows-msvc";
+    const archPkgLeaf = archKey === "arm64" ? "codex-win32-arm64" : "codex-win32-x64";
+    const hostExe = path.join(codexPkgDir, "node_modules", "@openai", archPkgLeaf, "vendor", archTriple, "bin", "codex.exe");
+    await mkdir(path.dirname(hostExe), { recursive: true });
+    await writeFile(path.join(codexPkgDir, "node_modules", "@openai", archPkgLeaf, "package.json"), JSON.stringify({ name: `@openai/${archPkgLeaf}` }), "utf8");
+    await writeFile(hostExe, "MZ", "utf8");
+    const rpcCalls = [];
+    const rpc = createJsonlRpcProcess({
+      bin: codexCmd,
+      args: ["app-server"],
+      cwd: root,
+      spawnImpl: (opts) => {
+        rpcCalls.push(opts);
+        const child = Object.assign(new EventEmitter(), {
+          pid: 99999,
+          stdin: new PassThrough(),
+          stdout: new PassThrough(),
+          stderr: new PassThrough(),
+          kill() {},
+        });
+        return child;
+      },
+    });
+    assert.equal(rpcCalls.length, 1);
+    assert.equal(rpcCalls[0].command, hostExe);
+    assert.deepEqual(rpcCalls[0].args, ["app-server"]);
+    assert.equal(rpcCalls[0].env.ELECTRON_RUN_AS_NODE, undefined);
+    await rpc.close();
+  }
+
+  // 2. Hoisted arm64 optionalDependency + legacy vendor/<triple>/codex/codex.exe layout
+  const hoistedBin = path.join(root, "npm-hoisted");
+  const hoistedCodexDir = path.join(hoistedBin, "node_modules", "@openai", "codex");
+  const hoistedCodexJs = path.join(hoistedCodexDir, "bin", "codex.js");
+  const hoistedArmDir = path.join(hoistedBin, "node_modules", "@openai", "codex-win32-arm64");
+  const legacyArmExe = path.join(hoistedArmDir, "vendor", "aarch64-pc-windows-msvc", "codex", "codex.exe");
+  await mkdir(path.dirname(hoistedCodexJs), { recursive: true });
+  await mkdir(path.dirname(legacyArmExe), { recursive: true });
+  await writeFile(
+    path.join(hoistedCodexDir, "package.json"),
+    JSON.stringify({ name: "@openai/codex", version: "0.100.0", bin: { codex: "bin/codex.js" } }),
+    "utf8"
+  );
+  await writeFile(hoistedCodexJs, "// wrapper\n", "utf8");
+  await writeFile(
+    path.join(hoistedArmDir, "package.json"),
+    JSON.stringify({ name: "@openai/codex-win32-arm64", version: "0.100.0" }),
+    "utf8"
+  );
+  await writeFile(legacyArmExe, "MZ", "utf8");
+  const hoistedCmd = path.join(hoistedBin, "codex.cmd");
+  await writeFile(hoistedCmd, '@ECHO off\r\n"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n', "utf8");
+  assert.equal(resolveNpmCodexNativeBin(hoistedCmd, { platform: "win32", arch: "arm64" }), legacyArmExe);
+
+  // 3. Monolithic legacy @openai/codex/vendor/<triple>/codex/codex.exe fallback
+  const monoBin = path.join(root, "npm-mono");
+  const monoCodexDir = path.join(monoBin, "node_modules", "@openai", "codex");
+  const monoCodexJs = path.join(monoCodexDir, "bin", "codex.js");
+  const monoExe = path.join(monoCodexDir, "vendor", "x86_64-pc-windows-msvc", "codex", "codex.exe");
+  await mkdir(path.dirname(monoCodexJs), { recursive: true });
+  await mkdir(path.dirname(monoExe), { recursive: true });
+  await writeFile(
+    path.join(monoCodexDir, "package.json"),
+    JSON.stringify({ name: "@openai/codex", version: "0.90.0", bin: { codex: "bin/codex.js" } }),
+    "utf8"
+  );
+  await writeFile(monoCodexJs, "// wrapper\n", "utf8");
+  await writeFile(monoExe, "MZ", "utf8");
+  const monoCmd = path.join(monoBin, "codex.cmd");
+  await writeFile(monoCmd, '@ECHO off\r\n"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n', "utf8");
+  assert.equal(resolveNpmCodexNativeBin(monoCmd, { platform: "win32", arch: "x64" }), monoExe);
+
+  // 4. Missing native vendor codex.exe falls back gracefully to Node + bin/codex.js
+  const brokenBin = path.join(root, "npm-broken");
+  const brokenCodexDir = path.join(brokenBin, "node_modules", "@openai", "codex");
+  const brokenCodexJs = path.join(brokenCodexDir, "bin", "codex.js");
+  await mkdir(path.dirname(brokenCodexJs), { recursive: true });
+  await writeFile(
+    path.join(brokenCodexDir, "package.json"),
+    JSON.stringify({ name: "@openai/codex", version: "0.177.3", bin: { codex: "bin/codex.js" } }),
+    "utf8"
+  );
+  await writeFile(brokenCodexJs, "// wrapper\n", "utf8");
+  const brokenCmd = path.join(brokenBin, "codex.cmd");
+  await writeFile(brokenCmd, '@ECHO off\r\n"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n', "utf8");
+  assert.equal(resolveNpmCodexNativeBin(brokenCmd, { platform: "win32", arch: "x64" }), "");
+  const fallbackInv = resolveCliInvocation(brokenCmd, ["app-server"], {}, { platform: "win32", arch: "x64" });
+  assert.deepEqual(fallbackInv.args, [brokenCodexJs, "app-server"]);
 });

@@ -6,6 +6,7 @@ import path from "node:path";
 import { normalizeWslPathForHost, stripWindowsVerbatimPrefix } from "../../core/config.js";
 import { pushViaCua } from "../cua-push.js";
 import { inferEngineFromBinNames } from "../embedded-runtimes.js";
+import { resolveNpmCodexNativeBin } from "../process-utils.js";
 import {
   ISSUE_CODES,
   createStructuredError,
@@ -239,19 +240,23 @@ export function compareCliSemver(a, b) {
   return 0;
 }
 
-export function probeCodexBinVersion(binPath, { env = process.env, execFileSyncFn = execFileSync, onProbeError = null } = {}) {
+export function probeCodexBinVersion(
+  binPath,
+  { env = process.env, execFileSyncFn = execFileSync, onProbeError = null, platform = PLATFORM, arch = process.arch } = {}
+) {
   const clean = String(binPath || "").trim();
   if (!clean) return null;
+  const target = resolveNpmCodexNativeBin(clean, { platform, arch }) || clean;
   let sig = "";
   try {
-    const st = statSync(clean);
+    const st = statSync(target);
     sig = `${st.size}:${st.mtimeMs}`;
   } catch (err) {
     onProbeError?.(err);
     return null;
   }
   if (execFileSyncFn === execFileSync) {
-    const hit = codexVersionProbeCache.get(clean);
+    const hit = codexVersionProbeCache.get(target);
     if (hit && hit.sig === sig) {
       if (hit.failureCode) onProbeError?.({ code: hit.failureCode });
       return hit.version;
@@ -260,7 +265,7 @@ export function probeCodexBinVersion(binPath, { env = process.env, execFileSyncF
   let version = null;
   let failureCode = "";
   try {
-    const out = execFileSyncFn(clean, ["--version"], {
+    const out = execFileSyncFn(target, ["--version"], {
       encoding: "utf8",
       env,
       timeout: 1500,
@@ -277,7 +282,7 @@ export function probeCodexBinVersion(binPath, { env = process.env, execFileSyncF
       const oldest = codexVersionProbeCache.keys().next().value;
       if (oldest !== undefined) codexVersionProbeCache.delete(oldest);
     }
-    codexVersionProbeCache.set(clean, { sig, version, failureCode });
+    codexVersionProbeCache.set(target, { sig, version, failureCode });
   }
   if (failureCode) onProbeError?.({ code: failureCode });
   return version;
@@ -286,37 +291,50 @@ export function probeCodexBinVersion(binPath, { env = process.env, execFileSyncF
 export function pickNewestCodexBin(
   primaryResult,
   extraCandidates = [],
-  { env = process.env, execFileSyncFn = execFileSync, probeVersionFn = probeCodexBinVersion } = {}
+  {
+    env = process.env,
+    execFileSyncFn = execFileSync,
+    probeVersionFn = probeCodexBinVersion,
+    platform = PLATFORM,
+    arch = process.arch,
+  } = {}
 ) {
-  const primaryPath = String(primaryResult?.path || "").trim();
-  if (!primaryPath) return primaryResult;
+  const rawPrimaryPath = String(primaryResult?.path || "").trim();
+  if (!rawPrimaryPath) return primaryResult;
+  const nativePrimaryPath = resolveNpmCodexNativeBin(rawPrimaryPath, { platform, arch });
+  const effectivePrimary = nativePrimaryPath
+    ? { ...primaryResult, path: nativePrimaryPath }
+    : primaryResult;
+  const primaryPath = effectivePrimary.path;
   const alts = Array.from(new Set(extraCandidates.map((p) => String(p || "").trim()).filter(Boolean))).filter((p) => {
     if (p.toLowerCase() === primaryPath.toLowerCase()) return false;
     return existsSync(p);
   });
-  if (alts.length === 0) return primaryResult;
+  if (alts.length === 0) return effectivePrimary;
   let primaryProbeError = null;
   const primaryVer = probeVersionFn(primaryPath, {
     env,
     execFileSyncFn,
+    platform,
+    arch,
     onProbeError: (err) => { primaryProbeError = err; },
   });
   if (!primaryVer && !["ENOENT", "EACCES", "EPERM", "ENOEXEC"].includes(primaryProbeError?.code)) {
-    return primaryResult;
+    return effectivePrimary;
   }
   let bestPath = primaryPath;
   let bestVer = primaryVer;
   let selectedAlternative = false;
   for (const cand of alts) {
-    const ver = probeVersionFn(cand, { env, execFileSyncFn });
+    const ver = probeVersionFn(cand, { env, execFileSyncFn, platform, arch });
     if (!ver || (bestVer && compareCliSemver(ver, bestVer) <= 0)) continue;
     bestPath = cand;
     bestVer = ver;
     selectedAlternative = true;
   }
-  if (!selectedAlternative) return primaryResult;
+  if (!selectedAlternative) return effectivePrimary;
   return {
-    ...primaryResult,
+    ...effectivePrimary,
     path: bestPath,
     source: primaryVer ? "host_bundled_newer" : "host_bundled_verified",
   };

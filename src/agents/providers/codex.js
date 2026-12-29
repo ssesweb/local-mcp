@@ -73,13 +73,17 @@ export function createCodexAdapter({
   desktopDispatch: desktopDispatchOverride,
   env: envOverride,
   homeDir: homeDirOverride,
+  platform: platformOverride,
+  arch: archOverride,
 } = {}) {
   const winState = createWindowProbeState("codex", { cuaClient });
   const effectiveEnv = envOverride || process.env;
   const effectiveHome = homeDirOverride || os.homedir();
+  const effectivePlatform = platformOverride || PLATFORM;
+  const effectiveArch = archOverride || process.arch;
   const codexExtraCandidates = () => [
-    ...findBundledCodexCandidates({ home: effectiveHome, env: effectiveEnv }),
-    path.join(effectiveHome, ".codex", "bin", PLATFORM === "win32" ? "codex.exe" : "codex"),
+    ...findBundledCodexCandidates({ platform: effectivePlatform, home: effectiveHome, env: effectiveEnv }),
+    path.join(effectiveHome, ".codex", "bin", effectivePlatform === "win32" ? "codex.exe" : "codex"),
   ];
   const resolveBaseCodexBin = createBinResolver({
     findBinOverride,
@@ -87,11 +91,16 @@ export function createCodexAdapter({
     extraCandidates: codexExtraCandidates,
     env: effectiveEnv,
     home: effectiveHome,
+    platform: effectivePlatform,
   });
   const resolveCodexBin = () => {
     const base = resolveBaseCodexBin();
     if (typeof findBinOverride === "function" || !base?.path) return base;
-    return pickNewestCodexBin(base, codexExtraCandidates(), { env: effectiveEnv });
+    return pickNewestCodexBin(base, codexExtraCandidates(), {
+      env: effectiveEnv,
+      platform: effectivePlatform,
+      arch: effectiveArch,
+    });
   };
   const findBin = () => resolveCodexBin().path;
   const runExecCli = typeof execCliOverride === "function" ? execCliOverride : execCliCommand;
@@ -146,7 +155,10 @@ export function createCodexAdapter({
       supported = Boolean(probeQueueOverride(bin));
     } else {
       try {
-        const resolved = resolveCliInvocation(bin, ["queue", "--help"], childEnvironment(effectiveEnv));
+        const resolved = resolveCliInvocation(bin, ["queue", "--help"], childEnvironment(effectiveEnv), {
+          platform: effectivePlatform,
+          arch: effectiveArch,
+        });
         const out = execFileSync(resolved.bin, resolved.args, {
           encoding: "utf8",
           timeout: 2500,
@@ -221,7 +233,7 @@ export function createCodexAdapter({
       const desktopExe =
         typeof findBinOverride === "function"
           ? ""
-          : findBundledAppExecutable("codex", { home: effectiveHome, env: effectiveEnv });
+          : findBundledAppExecutable("codex", { platform: effectivePlatform, home: effectiveHome, env: effectiveEnv });
       const dataDir = path.join(effectiveHome, ".codex");
       const appServerReady = Boolean(
         appServerOption === true ||
