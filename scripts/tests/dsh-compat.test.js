@@ -6,7 +6,7 @@ import path from "node:path";
 import zlib from "node:zlib";
 
 import { isActiveSpawnedTask, spawnAsyncCli } from "../../src/agents/providers/cli-runner.js";
-import { parseDshLine, resolveDshHeadlessCredsPatchArgs } from "../../src/agents/providers/dsh.js";
+import { createDshAdapter, parseDshLine, resolveDshHeadlessCredsPatchArgs } from "../../src/agents/providers/dsh.js";
 import { resolveAndReadSession } from "../../src/agents/session-read.js";
 import { resolveSessionTaskCalibration, resolveTaskSessionAlias } from "../../src/ui/sessions/controller-helpers.js";
 import { loadDshSessionDetail, parseSingleDshZstd } from "../../src/ui/sessions/dsh.js";
@@ -319,4 +319,108 @@ test("Issue #141: parseDshLine and spawnAsyncCli surface dsh_desktop_required on
   assert.equal(failedTask?.issue, "dsh_desktop_required");
   assert.equal(failedTask?.error?.issue, "dsh_desktop_required");
   assert.match(failedTask?.statusMessage || "", /DeepSeek Harness Desktop/i);
+});
+
+function createDshTestStore() {
+  const tasks = new Map();
+  const read = (taskId) => ({ ...(tasks.get(taskId) || {}), taskId, status: "working" });
+  return {
+    getTask: (taskId) => (taskId ? read(taskId) : null),
+    updateTask: (taskId, patch) => {
+      const next = { ...read(taskId), ...patch };
+      tasks.set(taskId, next);
+      return { ...next };
+    },
+    appendTaskOutput: () => {},
+  };
+}
+
+async function makeDshProbeHome(t) {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "dsh-probe-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dshHome = path.join(dir, ".dsh");
+  await mkdir(dshHome, { recursive: true });
+  // Mark the CLI as authenticated so dispatch() exercises the headless fallback instead of CUA.
+  await writeFile(path.join(dshHome, ".credentials.yaml"), "version: 1\nrefs:\n  DEEPSEEK_API_KEY: test\n", "utf8");
+  return { dir, dshHome };
+}
+
+test("Issue #150: a slow DSH HTTP probe is retried once and the dsh_cli fallback reports why HTTP RPC was skipped", async (t) => {
+  const { dir, dshHome } = await makeDshProbeHome(t);
+
+  const rpcMethods = [];
+  const hangingFetch = (url, init) => {
+    rpcMethods.push(String(url).split("/api/")[1]);
+    return new Promise((_resolve, reject) => {
+      init.signal.addEventListener("abort", () => {
+        reject(Object.assign(new Error("This operation was aborted"), { name: "AbortError" }));
+      });
+    });
+  };
+  const spawnCalls = [];
+  const dsh = createDshAdapter({
+    homeDir: dir,
+    dshHome,
+    env: {},
+    findBin: () => "/opt/fake/dsh",
+    serverUrls: ["http://127.0.0.1:41999"],
+    probeTimeoutMs: 20,
+    fetchImpl: hangingFetch,
+    spawnCli: (opts) => {
+      spawnCalls.push(opts);
+      return { pid: process.pid };
+    },
+  });
+
+  const res = await dsh.dispatch({ prompt: "hi", cwd: dir, taskId: "tsk_dsh_probe_timeout", store: createDshTestStore() });
+
+  assert.equal(res.transport, "dsh_cli");
+  assert.match(res.fallbackReason, /^dsh_http_probe_timeout: /);
+  assert.match(res.fallbackReason, /timed out after 20ms/);
+  // The cheap probe is used (never the session-count-sized list) and retried exactly once.
+  assert.deepEqual(rpcMethods, ["workspace/list", "workspace/list"]);
+  assert.equal(spawnCalls.length, 1);
+});
+
+test("Issue #150: DSH probes with workspace/list and only falls back to session/list when the host lacks it", async (t) => {
+  const { dir, dshHome } = await makeDshProbeHome(t);
+
+  const rpcMethods = [];
+  const reply = (value) =>
+    new Response(JSON.stringify({ type: "server-response", result: { ok: true, value } }), { status: 200 });
+  const fetchImpl = async (url) => {
+    const method = String(url).split("/api/")[1];
+    rpcMethods.push(method);
+    if (method === "workspace/list") {
+      // Simulate an older DSH build that does not expose the lightweight RPC.
+      return new Response("unknown method", { status: 404 });
+    }
+    if (method === "session/list") return reply({ items: [] });
+    if (method === "workspace/create") return reply({ workspace: { workspaceId: "ws-probe-1", path: dir } });
+    if (method === "session/create") return reply({ sessionId: "session-11111111-2222-3333-4444-555555555555" });
+    if (method === "session/events") return reply({ records: [] });
+    if (method === "session/prompt") return reply({ accepted: true });
+    return reply({});
+  };
+  const dsh = createDshAdapter({
+    homeDir: dir,
+    dshHome,
+    env: {},
+    findBin: () => "/opt/fake/dsh",
+    serverUrls: ["http://127.0.0.1:41998"],
+    probeTimeoutMs: 200,
+    fetchImpl,
+  });
+
+  await dsh.refreshProbe();
+  assert.equal(dsh.probe().transport, "dsh_http");
+  assert.deepEqual(
+    rpcMethods.slice(0, 2),
+    ["workspace/list", "session/list"],
+    "probe should try workspace/list first and only then the heavier session/list"
+  );
+
+  const res = await dsh.dispatch({ prompt: "hi", cwd: dir, taskId: "tsk_dsh_probe_compat", store: createDshTestStore() });
+  assert.equal(res.transport, "dsh_http");
+  assert.equal(res.fallbackReason, undefined);
 });

@@ -435,6 +435,16 @@ const DSH_COOKIE_CACHE = new Map();
 const DSH_COOKIE_TTL_MS = 3600_000;
 const DSH_COOKIE_REFRESH_MARGIN_MS = 5 * 60_000;
 
+// The probe RPC must stay cheap regardless of how many sessions DSH holds, so it never
+// enumerates `session/list` (which scales with the session count) unless the host build
+// has no `workspace/list`. A slow probe is retried once instead of being swallowed.
+const DSH_PROBE_METHOD = "workspace/list";
+const DSH_PROBE_FALLBACK_METHOD = "session/list";
+const DSH_PROBE_DEFAULT_TIMEOUT_MS = 2500;
+const DSH_PROBE_POSITIVE_TTL_MS = 5000;
+const DSH_PROBE_FAILURE_TTL_MS = 2000;
+const DSH_PROBE_MISS_TTL_MS = 5000;
+
 function getDshCookieCacheKey(authority, secretBuf) {
   const secretHash = createHash("sha256").update(secretBuf).digest("hex");
   return `${authority}\0${secretHash}`;
@@ -645,6 +655,10 @@ function resolveDshSessionCwd(sessionId, dshHome) {
   return resolveDshSessionMeta(sessionId, dshHome, { includePreset: false }).cwd;
 }
 
+function isDshRpcTimeout(err) {
+  return err?.name === "AbortError" || err?.code === "ABORT_ERR" || err?.dshRpcTimeout === true;
+}
+
 export async function callDshRpc(server, method, args, runFetch, { timeoutMs = 8000 } = {}) {
   const canMint = !server.cookie && Buffer.isBuffer(server.secret) && server.secret.byteLength === 32 && Boolean(server.authority);
   const cacheKey = canMint ? getDshCookieCacheKey(server.authority, server.secret) : "";
@@ -679,6 +693,13 @@ export async function callDshRpc(server, method, args, runFetch, { timeoutMs = 8
           payload: { args },
         }),
       });
+    } catch (err) {
+      if (!isDshRpcTimeout(err)) throw err;
+      const timeoutError = new Error(`DSH HTTP RPC ${method} timed out after ${timeoutMs}ms`);
+      timeoutError.code = "DSH_RPC_TIMEOUT";
+      timeoutError.dshRpcTimeout = true;
+      timeoutError.cause = err;
+      throw timeoutError;
     } finally {
       clearTimeout(timer);
     }
@@ -873,6 +894,7 @@ export function createDshAdapter({
   fetchImpl: fetchOverride,
   probeServer: probeServerOverride,
   serverUrls: serverUrlsOverride,
+  probeTimeoutMs: probeTimeoutOverride,
   dshHome: dshHomeOverride,
   cuaClient,
   checkQuarantine,
@@ -901,6 +923,14 @@ export function createDshAdapter({
 
   let cachedServer = null;
   let cachedServerAt = 0;
+  let cachedServerTtl = DSH_PROBE_POSITIVE_TTL_MS;
+  // Last probe round that reached a live candidate but got no usable answer. Kept so the
+  // headless CLI fallback can report why HTTP RPC was not used instead of degrading silently.
+  let lastProbeFailure = null;
+  const probeTimeoutMs =
+    Number.isFinite(probeTimeoutOverride) && probeTimeoutOverride > 0
+      ? Math.trunc(probeTimeoutOverride)
+      : DSH_PROBE_DEFAULT_TIMEOUT_MS;
 
   const buildServerDescriptor = async (entry) => {
     const raw = typeof entry === "string" ? entry.trim() : String(entry?.url || entry?.baseUrl || "").trim();
@@ -940,6 +970,30 @@ export function createDshAdapter({
     return { baseUrl, authority, secret, cookie };
   };
 
+  const probeDshEndpoint = async (desc) => {
+    const callOnce = (method) => callDshRpc(desc, method, { _request: {} }, runFetch, { timeoutMs: probeTimeoutMs });
+    const callWithRetry = async (method) => {
+      try {
+        return await callOnce(method);
+      } catch (err) {
+        if (!isDshRpcTimeout(err)) throw err;
+        // One immediate retry: the previous attempt may have raced a busy DSH host.
+        return await callOnce(method);
+      }
+    };
+    try {
+      return await callWithRetry(DSH_PROBE_METHOD);
+    } catch (err) {
+      // Older DSH builds answer "unknown method" (RPC error or HTTP 404) for the cheap probe,
+      // so fall back to the heavier listing instead of declaring the endpoint dead.
+      const unsupported =
+        !isDshRpcTimeout(err) &&
+        (typeof err?.dshRpcCode === "string" || /\b404\b/.test(String(err?.message || "")));
+      if (!unsupported) throw err;
+      return await callWithRetry(DSH_PROBE_FALLBACK_METHOD);
+    }
+  };
+
   const probeDshServer = async ({ force = false } = {}) => {
     if (typeof probeServerOverride === "function") {
       const res = await probeServerOverride();
@@ -953,7 +1007,7 @@ export function createDshAdapter({
       return null;
     }
     const now = Date.now();
-    if (!force && now - cachedServerAt < 5000) return cachedServer;
+    if (!force && now - cachedServerAt < cachedServerTtl) return cachedServer;
 
     const candidates = [];
     if (Array.isArray(serverUrlsOverride)) {
@@ -964,6 +1018,7 @@ export function createDshAdapter({
       candidates.push(...await discoverDshLoopbackUrls());
     }
 
+    const failures = [];
     for (const candidate of candidates) {
       const desc = await buildServerDescriptor(candidate);
       if (!desc) continue;
@@ -971,17 +1026,29 @@ export function createDshAdapter({
         continue;
       }
       try {
-        await callDshRpc(desc, "session/list", { _request: {} }, runFetch, { timeoutMs: 800 });
+        await probeDshEndpoint(desc);
         cachedServer = desc;
         cachedServerAt = Date.now();
+        cachedServerTtl = DSH_PROBE_POSITIVE_TTL_MS;
+        lastProbeFailure = null;
         return cachedServer;
-      } catch {
-        // Not a live/authenticated DSH RPC endpoint.
+      } catch (err) {
+        failures.push({ timedOut: isDshRpcTimeout(err), message: String(err?.message || err || "") });
       }
     }
 
     cachedServer = null;
     cachedServerAt = Date.now();
+    // A known-live-but-slow host is retried quickly; a machine without any DSH endpoint keeps
+    // the longer miss window so loopback discovery does not run on every call.
+    cachedServerTtl = failures.length ? DSH_PROBE_FAILURE_TTL_MS : DSH_PROBE_MISS_TTL_MS;
+    lastProbeFailure = failures.length
+      ? {
+          code: failures.some((item) => item.timedOut) ? "dsh_http_probe_timeout" : "dsh_http_probe_failed",
+          message: failures.map((item) => item.message).filter(Boolean).join("; "),
+          at: cachedServerAt,
+        }
+      : null;
     return null;
   };
 
@@ -1056,7 +1123,9 @@ export function createDshAdapter({
           : transport === "cua_ui"
           ? "DeepSeek Harness window ready (CUA UI)"
           : bin
-          ? `DSH CLI detected (${path.basename(bin)})`
+          ? `DSH CLI detected (${path.basename(bin)})${
+              lastProbeFailure ? `; HTTP RPC unusable (${lastProbeFailure.message})` : ""
+            }`
           : desktopExe
           ? "DeepSeek Harness Desktop installed (open window to enable HTTP RPC / CUA UI)"
           : "DSH CLI not installed",
@@ -1200,6 +1269,9 @@ export function createDshAdapter({
         remoteStopSupported: true,
         transport: "dsh_cli",
         foregroundVisible: false,
+        ...(lastProbeFailure
+          ? { fallbackReason: `${lastProbeFailure.code}: ${lastProbeFailure.message}` }
+          : {}),
       };
     },
     async steer({ targetId = "", message, title = "", cwd, model = "", taskId, store } = {}) {
